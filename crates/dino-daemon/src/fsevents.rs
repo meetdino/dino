@@ -5,7 +5,7 @@
 //! (kFSEventStreamCreateFlagWatchRoot), and for that keeps the folder and every folder above it
 //! open in dinod for as long as it's watched, removed from disk or not: 21 worktrees were 151 open
 //! folders, and with the sessions' own, dinod ran out ("Too many open files"). A watched folder
-//! going is told from what FSEvents says anyway ([`ROOT_CHANGED`]).
+//! being removed is told from what FSEvents says anyway ([`ROOT_CHANGED`]).
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_char, c_void};
@@ -72,8 +72,11 @@ type OnChanges = Box<dyn Fn(&[(PathBuf, u32)]) + Send + Sync>;
 /// Events were lost (FSEvents' MustScanSubDirs, UserDropped, KernelDropped): anything under the
 /// watched paths may have changed.
 pub(crate) const LOST: u32 = 0x1 | 0x2 | 0x4;
-/// A watched folder itself was removed. (One moved away says nothing: FSEvents follows paths, and
-/// nothing changed in it.) The bit of FSEvents' RootChanged, which isn't asked for.
+/// A watched folder itself is gone: said with a change FSEvents reports at the folder's own path
+/// once it isn't there. Removing it is one (its entries go first). Moving it away is one only
+/// where each file is reported (`Watch`, `Folders::files`): where folders are (`Folders::new`), a
+/// move changes the folder above, which isn't watched, and nothing is said. The bit of FSEvents'
+/// RootChanged, which isn't asked for.
 pub(crate) const ROOT_CHANGED: u32 = 0x20;
 
 struct Shared {
@@ -136,7 +139,7 @@ extern "C" fn changed(_stream: *const c_void, info: *mut c_void, count: usize, p
     let paths = unsafe { std::slice::from_raw_parts(paths as *const *const c_char, count) };
     let flags = unsafe { std::slice::from_raw_parts(flags, count) };
     let mut batch: Vec<(PathBuf, u32)> = paths.iter().zip(flags).map(|(&p, &f)| (PathBuf::from(unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()), f)).collect();
-    // A watched folder's own entries changed (what removing it says too) and it isn't there.
+    // A change at a watched folder's own path, and it isn't there.
     for (p, f) in &mut batch {
         if shared.roots.contains(p.as_path()) && !p.is_dir() {
             *f |= ROOT_CHANGED;
