@@ -5,8 +5,8 @@
 # commands into the user's ~/.bash_history and cut it to bash's default 500 lines.
 #   scripts/test-home.sh <test program> [args...]   cargo's runner here (.cargo/config.toml)
 #   scripts/test-home.sh --swift <command> [args...]   the app's tests (scripts/check.sh)
-# As cargo's runner, `cargo run` and anything else not built as a test (outside target/…/deps)
-# runs as it is. --swift moves Foundation's home folder too (NSHomeDirectory,
+# As cargo's runner, `cargo run` and anything else not built as a test (outside the folders cargo
+# builds tests into, below) runs as it is. --swift moves Foundation's home folder too (NSHomeDirectory,
 # homeDirectoryForCurrentUser), which goes by CFFIXED_USER_HOME, not HOME. UserDefaults still
 # writes the user's own ~/Library/Preferences: a test leaves them alone.
 set -u
