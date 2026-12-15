@@ -169,21 +169,11 @@ impl Lab {
         panic!("{pid} never had {n} children");
     }
 
-    /// Waits until `pid` has become (or still is) `name`.
-    pub fn wait_named(&self, pid: u32, name: &str) {
-        for _ in 0..300 {
-            if procinfo::process(pid).is_some_and(|p| p.name == name) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("{pid} never became {name}");
-    }
-
-    /// Waits until `pid` has given itself the title `title` (`process.title`), as a Node program
-    /// does once it runs: until then it's only `node`, nothing says which program it is, and no
-    /// scan could know it. Becoming `node` (exec) is long before that when the disk is slow: Node
-    /// takes seconds to page itself in when it isn't cached and the disk is busy, as after a build.
+    /// Waits until `pid`'s first argument is `title`: a program's own (`node`, once exec'd), or
+    /// the title it has given itself (`process.title`), as a Node program does once it runs:
+    /// until then it's only `node`, nothing says which program it is, and no scan could know it.
+    /// Becoming `node` (exec) is long before that when the disk is slow: Node takes seconds to
+    /// page itself in when it isn't cached and the disk is busy, as after a build.
     pub fn wait_titled(&self, pid: u32, title: &str) {
         for _ in 0..3000 {
             if procinfo::args_and_env(pid).is_some_and(|(args, _)| args.first().is_some_and(|a| a.trim_end() == title)) {
