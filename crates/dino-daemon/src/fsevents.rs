@@ -4,8 +4,10 @@
 //! A stream holds nothing open. FSEvents can also say when a watched folder itself moves
 //! (kFSEventStreamCreateFlagWatchRoot), and for that keeps the folder and every folder above it
 //! open in dinod for as long as it's watched, removed from disk or not: 21 worktrees were 151 open
-//! folders, and with the sessions' own, dinod ran out ("Too many open files"). A watched folder
-//! being removed is told from what FSEvents says anyway ([`ROOT_CHANGED`]).
+//! folders, and with the sessions' own, dinod ran out ("Too many open files"). Short of them,
+//! FSEvents can't make a stream with that flag, and on its way out it may close descriptor 0,
+//! whoever's that is by then (macOS 27): dinod was killed for it when that was one macOS guards.
+//! A watched folder being removed is told from what FSEvents says anyway ([`ROOT_CHANGED`]).
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_char, c_void};
