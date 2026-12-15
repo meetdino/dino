@@ -288,9 +288,14 @@ impl Lab {
             doomed.extend(procs.values().filter(|p| p.parent == parent).map(|p| p.pid));
             i += 1;
         }
+        // Node by its program, not its name: on Linux that's its main thread's, "MainThread" from
+        // Node 24.
+        let node = self.node.as_ref().and_then(|n| n.canonicalize().ok());
+        let runs_node = |p: u32| node.as_ref().is_some_and(|n| procinfo::exe_of(p).is_some_and(|e| Path::new(&e) == n));
         for p in doomed {
-            // Only a process this lab started (a pid could have been reused): its name is one of ours.
-            if procs.get(&p).is_some_and(|x| NAMES.contains(&x.name.as_str()) || x.name == "node") {
+            // Only a process this lab started (a pid could have been reused): its name is one of
+            // ours, or it runs the lab's Node.
+            if procs.get(&p).is_some_and(|x| NAMES.contains(&x.name.as_str())) || runs_node(p) {
                 unsafe { libc::kill(p as i32, libc::SIGKILL) };
             }
         }
