@@ -502,13 +502,18 @@ mod tests {
     #[test]
     fn cached_runs_rustc_itself_when_sccache_fails() {
         let dir = tmp("cached");
-        let fake = |name: &str, body: &str| {
-            use std::os::unix::fs::PermissionsExt;
+        // A program with these bytes, written by a shell rather than by this process. On Linux a
+        // program can't be run while a file is open to write it, and a test thread starting a
+        // program shares this process's open files with it until it runs: the file written here
+        // would fail to run now and then ("Text file busy"), and `cached` would say None.
+        let program = |name: &str, bytes: &[u8]| {
             let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut sh = Command::new("/bin/sh").args(["-c", "cat > \"$0\" && chmod 755 \"$0\""]).arg(&p).stdin(Stdio::piped()).spawn().unwrap();
+            sh.stdin.take().unwrap().write_all(bytes).unwrap();
+            assert!(sh.wait().unwrap().success());
             p
         };
+        let fake = |name: &str, body: &str| program(name, format!("#!/bin/sh\n{body}\n").as_bytes());
         let rustc: OsString = "/usr/bin/true".into();
         // sccache's own failure: none, so rustc runs instead.
         let broken = fake("sc-broken", "echo 'sccache: error: Server startup failed' >&2; exit 2");
@@ -522,8 +527,7 @@ mod tests {
         std::fs::write(dir.join("garbage"), [0u8, 1, 2, 3]).unwrap();
         assert_eq!(cached(&dir.join("garbage"), &rustc, &[]), None);
         // A file that isn't a program, marked as one: sh is handed it, and gives up.
-        let garbage = fake("garbage-x", "");
-        std::fs::write(&garbage, b"garbage\0\x01\x02").unwrap();
+        let garbage = program("garbage-x", b"garbage\0\x01\x02");
         assert_eq!(cached(&garbage, &rustc, &[]), None);
         let gone = fake("sc-127", "exit 127");
         assert_eq!(cached(&gone, &rustc, &[]), None);
