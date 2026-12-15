@@ -158,14 +158,16 @@ impl Marks {
         let mut seen = self.seen.lock().unwrap();
         for (p, flags) in batch {
             if flags & LOST != 0 {
+                // A worktree going may be among what was lost.
                 self.lost.fetch_add(1, Ordering::Relaxed);
+                self.listed.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             let p = p.to_string_lossy();
             match within(&lookup.worktrees, p.trim_end_matches('/')) {
                 Some(w) => {
                     *seen.entry(w.to_string()).or_default() += 1;
-                    // The worktree's own folder went (or came back): watched on its own.
+                    // The worktree's own folder went: watched on its own.
                     if flags & ROOT_CHANGED != 0 {
                         self.listed.fetch_add(1, Ordering::Relaxed);
                     }
@@ -525,5 +527,6 @@ mod tests {
         assert_eq!(marks.listed.load(Ordering::Relaxed), 5, "a HEAD, a branch, a new worktree: not the lock");
         marks.folders(&[ev("/r/.claude/worktrees/", 0x1)]);
         assert_eq!(marks.lost.load(Ordering::Relaxed), 1);
+        assert_eq!(marks.listed.load(Ordering::Relaxed), 6, "what was lost may have been a worktree going");
     }
 }

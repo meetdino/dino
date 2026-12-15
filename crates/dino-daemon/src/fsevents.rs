@@ -1,6 +1,15 @@
 //! Files changing under a folder, from macOS's FSEvents: the kernel tells dinod, so nothing is
 //! polled and an idle folder costs nothing. Changes collect in the watch until taken.
+//!
+//! A stream holds nothing open. FSEvents can also say when a watched folder itself moves
+//! (kFSEventStreamCreateFlagWatchRoot), and for that keeps the folder and every folder above it
+//! open in dinod for as long as it's watched, removed from disk or not: 21 worktrees were 151 open
+//! folders, and with the sessions' own, dinod ran out ("Too many open files"). Short of them,
+//! FSEvents can't make a stream with that flag, and on its way out it may close descriptor 0,
+//! whoever's that is by then (macOS 27): dinod was killed for it when that was one macOS guards.
+//! A watched folder being removed is told from what FSEvents says anyway ([`ROOT_CHANGED`]).
 
+use std::collections::HashSet;
 use std::ffi::{CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -46,7 +55,6 @@ unsafe extern "C" {
 
 const SINCE_NOW: u64 = u64::MAX;
 const NO_DEFER: u32 = 0x2;
-const WATCH_ROOT: u32 = 0x4;
 const FILE_EVENTS: u32 = 0x10;
 const UTF8: u32 = 0x0800_0100;
 /// At most this many changed paths are kept between looks; more only says "many".
@@ -66,11 +74,17 @@ type OnChanges = Box<dyn Fn(&[(PathBuf, u32)]) + Send + Sync>;
 /// Events were lost (FSEvents' MustScanSubDirs, UserDropped, KernelDropped): anything under the
 /// watched paths may have changed.
 pub(crate) const LOST: u32 = 0x1 | 0x2 | 0x4;
-/// A watched folder itself was moved or removed (FSEvents' RootChanged).
+/// A watched folder itself is gone: said with a change FSEvents reports at the folder's own path
+/// once it isn't there. Removing it is one (its entries go first). Moving it away is one only
+/// where each file is reported (`Watch`, `Folders::files`): where folders are (`Folders::new`), a
+/// move changes the folder above, which isn't watched, and nothing is said. The bit of FSEvents'
+/// RootChanged, which isn't asked for.
 pub(crate) const ROOT_CHANGED: u32 = 0x20;
 
 struct Shared {
     on: OnChanges,
+    /// The folders watched.
+    roots: HashSet<PathBuf>,
 }
 
 pub(crate) struct Watch {
@@ -126,14 +140,20 @@ extern "C" fn changed(_stream: *const c_void, info: *mut c_void, count: usize, p
     let shared = unsafe { &*(info as *const Shared) };
     let paths = unsafe { std::slice::from_raw_parts(paths as *const *const c_char, count) };
     let flags = unsafe { std::slice::from_raw_parts(flags, count) };
-    let batch: Vec<(PathBuf, u32)> = paths.iter().zip(flags).map(|(&p, &f)| (PathBuf::from(unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()), f)).collect();
+    let mut batch: Vec<(PathBuf, u32)> = paths.iter().zip(flags).map(|(&p, &f)| (PathBuf::from(unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()), f)).collect();
+    // A change at a watched folder's own path, and it isn't there.
+    for (p, f) in &mut batch {
+        if shared.roots.contains(p.as_path()) && !p.is_dir() {
+            *f |= ROOT_CHANGED;
+        }
+    }
     (shared.on)(&batch);
 }
 
 /// A started stream over `roots` (canonical), or why not.
 fn stream(roots: &[PathBuf], latency: f64, flags: u32, on: OnChanges) -> anyhow::Result<Stream> {
     let what = || roots.first().map_or_else(|| "no folders".to_string(), |r| r.display().to_string());
-    let shared = Arc::new(Shared { on });
+    let shared = Arc::new(Shared { on, roots: roots.iter().cloned().collect() });
     let paths = roots.iter().map(|r| CString::new(r.to_string_lossy().as_bytes())).collect::<Result<Vec<_>, _>>()?;
     // SAFETY: plain CoreFoundation/FSEvents calls with valid arguments. The strings and the array
     // are released once the stream has its own copies. FSEvents retains `shared` through the
@@ -194,7 +214,7 @@ impl Watch {
             }
             poke();
         };
-        let stream = stream(std::slice::from_ref(&root), 1.0, NO_DEFER | WATCH_ROOT | FILE_EVENTS, Box::new(on))?;
+        let stream = stream(std::slice::from_ref(&root), 1.0, NO_DEFER | FILE_EVENTS, Box::new(on))?;
         Ok(Watch { stream, changes, root })
     }
 
@@ -218,12 +238,12 @@ impl Folders {
     /// Watch `roots` (canonical) and everything under them; `on` gets the folders that changed,
     /// about once a second at most while they keep changing.
     pub(crate) fn new(roots: &[PathBuf], on: impl Fn(&[(PathBuf, u32)]) + Send + Sync + 'static) -> anyhow::Result<Folders> {
-        Ok(Folders { stream: stream(roots, 1.0, NO_DEFER | WATCH_ROOT, Box::new(on))? })
+        Ok(Folders { stream: stream(roots, 1.0, NO_DEFER, Box::new(on))? })
     }
 
     /// `new`, with each file that changed rather than its folder.
     pub(crate) fn files(roots: &[PathBuf], on: impl Fn(&[(PathBuf, u32)]) + Send + Sync + 'static) -> anyhow::Result<Folders> {
-        Ok(Folders { stream: stream(roots, 1.0, NO_DEFER | WATCH_ROOT | FILE_EVENTS, Box::new(on))? })
+        Ok(Folders { stream: stream(roots, 1.0, NO_DEFER | FILE_EVENTS, Box::new(on))? })
     }
 
     /// Hands over now what macOS holds back for the latency: back once every change made before
@@ -266,6 +286,92 @@ mod tests {
             paths.iter().any(|p| p.ends_with("a.txt"))
         });
         assert!(seen, "a.txt not seen in 30 s: {paths:?}");
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The folders this process has open that are `dir` or in it.
+    fn open_in(dir: &Path) -> Vec<PathBuf> {
+        let mut open = Vec::new();
+        for fd in 0..4096 {
+            let mut buf = [0u8; libc::PATH_MAX as usize];
+            // SAFETY: F_GETPATH fills a PATH_MAX buffer for a descriptor that's open, else fails.
+            if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } == 0 {
+                let path = PathBuf::from(std::ffi::CStr::from_bytes_until_nul(&buf).unwrap().to_string_lossy().into_owned());
+                if path.starts_with(dir) {
+                    open.push(path);
+                }
+            }
+        }
+        open
+    }
+
+    /// Watched folders aren't held open, nor the folders above them: dinod watches a folder for
+    /// every worktree, and ran out of open files holding them.
+    #[test]
+    fn holds_no_folder_open() {
+        let dir = std::env::temp_dir().join(format!("dino-fsevents-open-{}", std::process::id()));
+        let roots: Vec<PathBuf> = (0..8).map(|i| dir.join(format!("{i}/wt"))).collect();
+        roots.iter().for_each(|r| std::fs::create_dir_all(r).unwrap());
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let roots: Vec<PathBuf> = roots.iter().map(|r| std::fs::canonicalize(r).unwrap()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let folders = Folders::new(&roots, move |_| {
+            let _ = tx.lock().unwrap().send(());
+        })
+        .unwrap();
+        let files = Folders::files(&roots, |_| {}).unwrap();
+        let watch = Watch::new(&roots[0], || {}).unwrap();
+        // Watching by now: a change is seen.
+        let seen = (0..30).any(|i| {
+            std::fs::write(roots[1].join("a.txt"), format!("hi {i}")).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok()
+        });
+        assert!(seen, "no change seen in 30 s");
+        assert_eq!(open_in(&dir), Vec::<PathBuf>::new(), "folders held open while watched");
+        drop((folders, files, watch));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A watched folder removed is said with [`ROOT_CHANGED`]; one that's changed in isn't.
+    #[test]
+    fn says_a_watched_folder_is_gone() {
+        let dir = std::env::temp_dir().join(format!("dino-fsevents-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let (gone, stays) = (dir.join("gone"), dir.join("stays"));
+        for d in [&gone, &stays] {
+            std::fs::create_dir_all(d.join("src")).unwrap();
+            std::fs::write(d.join(".git"), "gitdir: elsewhere\n").unwrap();
+        }
+        let got: Arc<Mutex<Vec<(PathBuf, u32)>>> = Arc::default();
+        let (g, (tx, rx)) = (got.clone(), std::sync::mpsc::channel());
+        let tx = Mutex::new(tx);
+        let w = Folders::new(&[gone.clone(), stays.clone()], move |b| {
+            g.lock().unwrap().extend(b.iter().cloned());
+            let _ = tx.lock().unwrap().send(());
+        })
+        .unwrap();
+        let said = |root: &Path| got.lock().unwrap().iter().any(|(p, f)| p == root && f & ROOT_CHANGED != 0);
+        // Watching by now: a change in each is seen.
+        let seen = (0..30).any(|i| {
+            std::fs::write(stays.join("a.txt"), format!("hi {i}")).unwrap();
+            std::fs::write(gone.join("a.txt"), format!("hi {i}")).unwrap();
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(1));
+            let got = got.lock().unwrap();
+            [&stays, &gone].iter().all(|d| got.iter().any(|(p, _)| p == *d))
+        });
+        assert!(seen, "changes not seen in 30 s: {:?}", got.lock().unwrap());
+        assert!(!said(&gone) && !said(&stays), "both are there: {:?}", got.lock().unwrap());
+        std::fs::remove_dir_all(&gone).unwrap();
+        let since = Instant::now();
+        while !said(&gone) && since.elapsed() < std::time::Duration::from_secs(30) {
+            w.flush();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(said(&gone), "its going not said in 30 s: {:?}", got.lock().unwrap());
+        assert!(!said(&stays), "the other is still there: {:?}", got.lock().unwrap());
         drop(w);
         let _ = std::fs::remove_dir_all(&dir);
     }
