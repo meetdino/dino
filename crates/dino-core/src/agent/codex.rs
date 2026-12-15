@@ -792,6 +792,51 @@ impl Agent for Codex {
 mod tests {
     use super::*;
 
+    /// This test program as the shared server of Codex home `home`: its record names it.
+    fn serve(home: &Path) {
+        let me = procinfo::process(std::process::id()).unwrap();
+        let dir = home.join("app-server-daemon");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (s, us) = (me.started_us / 1_000_000, me.started_us % 1_000_000);
+        let record = format!(r#"{{"pid":{},"processIdentity":{{"bootId":"B","uniqueId":1,"startSeconds":{s},"startMicroseconds":{us}}}}}"#, me.pid);
+        std::fs::write(dir.join("daemon.pid"), record).unwrap();
+    }
+
+    /// A conversation is in the shared server while the server holds its lock, not while a file
+    /// of that name is there: a Codex dino runs on its own takes one too, and killed (dinod going
+    /// down with it), leaves it behind. Taken for the server's, its resume went without the
+    /// provider it was saved with, and Codex refused it ("model provider dino … no longer
+    /// configured").
+    #[test]
+    fn in_the_server_only_while_it_holds_the_lock() {
+        let home = std::env::temp_dir().join(format!("dino-codex-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
+        let id = "01a27a98-611e-78c0-8293-000000000001";
+        let lock = home.join(format!("thread-writer-locks/{id}.lock"));
+        let held = std::fs::File::create(&lock).unwrap();
+        assert!(!attached::in_server(&home, id), "no server running");
+        serve(&home);
+        assert!(attached::in_server(&home, id));
+        assert_eq!(attached::loaded_in(&home).into_iter().map(|l| l.id).collect::<Vec<_>>(), [id]);
+        // Let go of without its file: what a killed Codex leaves.
+        drop(held);
+        assert!(lock.exists());
+        assert!(!attached::in_server(&home, id), "a lock file left behind");
+        assert!(attached::loaded_in(&home).is_empty());
+        // Held by a Codex on its own, not the server.
+        let mut other = Command::new("/bin/sh").arg("-c").arg("exec 3<\"$0\"; exec sleep 30").arg(&lock).spawn().unwrap();
+        let since = Instant::now();
+        while !procinfo::open_files(other.id()).iter().any(|f| f.ends_with(&format!("{id}.lock"))) && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(procinfo::open_files(other.id()).iter().any(|f| f.ends_with(&format!("{id}.lock"))), "the other has it open");
+        assert!(!attached::in_server(&home, id), "another Codex's");
+        let _ = other.kill();
+        let _ = other.wait();
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     /// What Codex 0.160.1's shared server has loaded: a lock file for each, named for it; one a
     /// subagent's or a headless run's isn't a terminal's. Each has its folder once its rollout is
     /// written (with its first prompt), found in the day's folder its id says it began on.
@@ -818,9 +863,14 @@ mod tests {
         let sub = id(since * 1000 + 700, "cd2-b4cb-000000000002");
         write(&its, r#""vscode""#);
         write(&sub, r#"{"subagent":{"thread_spawn":{}}}"#);
+        // Each held open by the server, as it does while it has them loaded; one only there isn't.
+        serve(&home.join(".codex"));
+        let mut held = vec![];
         for f in [format!("{its}.lock"), format!("{fresh}.lock"), format!("{sub}.lock"), ".coordination.lock".into(), "not-an-id.lock".into()] {
-            std::fs::write(locks.join(f), "").unwrap();
+            held.push(std::fs::File::create(locks.join(f)).unwrap());
         }
+        let left = id(since * 1000 + 800, "cd2-b4cb-000000000003");
+        std::fs::write(locks.join(format!("{left}.lock")), "").unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         let mut loaded = attached::loaded_in(&home.join(".codex"));
         loaded.sort_by(|a, b| a.id.cmp(&b.id));
@@ -846,15 +896,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let here = root.join("proj");
         std::fs::create_dir_all(&here).unwrap();
-        let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 - 60_000;
+        // Longer ago than a Codex waits for its server: the server (this test, just started) is
+        // one that came up under them, not one they waited for.
+        let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 - attached::WAIT - 60_000;
         let id = |at_ms: u64, tail: &str| format!("{:08x}-{:04x}-7{tail}", at_ms >> 16, at_ms & 0xffff);
         let homes = [root.join("a"), root.join("b")];
         let ids = [id(started + 300, "cd2-b4cb-000000000001"), id(started + 400, "cd2-b4cb-000000000002")];
+        let mut held = vec![];
         for (home, id) in homes.iter().zip(&ids) {
             std::fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
+            serve(home);
             let lock = std::fs::File::create(home.join(format!("thread-writer-locks/{id}.lock"))).unwrap();
             // Loaded as it began (a file made earlier than its last change is said to be born then).
             lock.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(attached::begun_ms(id).unwrap())).unwrap();
+            held.push(lock);
         }
         let tui = |pid: u32, home: &Path, started_ms: u64| attached::Tui { pid, home: home.into(), started_ms, cwd: Some(attached::resolved(&here)), open: None, told: None, picks: false };
         let apart = attach(&[tui(1, &homes[0], started), tui(2, &homes[1], started + 100)], &[]);
