@@ -67,7 +67,10 @@ pub(crate) fn seed(d: &Daemon, id: &str, before: Option<&str>, started_at: u64, 
 
 /// What the sessions dinod is restoring carried so far, by id, with the conversation it was read
 /// for: `seed` takes each from here rather than look through every call for it.
-static AHEAD: Mutex<Option<HashMap<String, (Option<String>, SoFar)>>> = Mutex::new(None);
+static AHEAD: Mutex<Option<Ahead>> = Mutex::new(None);
+
+/// Session id → the conversation it was read for, and what it carried.
+type Ahead = HashMap<String, (Option<String>, SoFar)>;
 
 /// Before dinod restores `sessions` (id, started at, conversation): what they carried so far, in
 /// one look for all of them. Weeks of calls, read once for each session, kept dinod from answering

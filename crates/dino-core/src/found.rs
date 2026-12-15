@@ -455,16 +455,24 @@ mod tests {
         assert!(!asking("qwen", approval), "an agent dino can't read this way says nothing");
     }
 
+    /// A stand-in for a program named `name`, in `dir`: a shell under that name, which waits for a
+    /// line on its input. Not a coreutils program such as `tail` or `sleep`: Ubuntu's (uutils, from
+    /// 25.10) refuse to run under a name other than their own.
+    fn stand_in(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        let _ = std::fs::remove_file(&p);
+        std::os::unix::fs::symlink("/bin/sh", &p).unwrap();
+        p
+    }
+
     /// An agent under the foreground (a wrapper's child) is found by its command, asked of the
     /// kernel: here a stand-in named `amp`, started by a shell that waits for it.
     #[test]
     fn inside_finds_an_agent_under_the_foreground() {
         let dir = std::env::temp_dir().join(format!("dino-inside-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let amp = dir.join("amp");
-        let _ = std::fs::remove_file(&amp);
-        std::os::unix::fs::symlink("/usr/bin/tail", &amp).unwrap();
-        let mut sh = Command::new("/bin/sh").arg("-c").arg(format!("{} -f /dev/null; true", amp.display())).spawn().unwrap();
+        let amp = stand_in(&dir, "amp");
+        let mut sh = Command::new("/bin/sh").arg("-c").arg(format!("{} -c 'read line'; true", amp.display())).stdin(Stdio::piped()).spawn().unwrap();
         let fg = sh.id();
         let since = Instant::now();
         let mut found = None;
@@ -481,7 +489,7 @@ mod tests {
         let f = found.expect("the stand-in is found");
         assert_eq!(f.agent, "amp");
         assert_ne!(f.pid, Some(fg), "the shell's child, not the shell");
-        assert_eq!(f.args, ["-f", "/dev/null"], "its arguments, read of the kernel");
+        assert_eq!(f.args, ["-c", "read line"], "its arguments, read of the kernel");
     }
 
     /// A plain `python3` in a dino shell is no agent: Hermes runs under Python too, and is told by
@@ -491,10 +499,8 @@ mod tests {
     fn a_plain_python_is_no_agent() {
         let dir = std::env::temp_dir().join(format!("dino-python-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let python = dir.join("python3");
-        let _ = std::fs::remove_file(&python);
-        std::os::unix::fs::symlink("/bin/sleep", &python).unwrap();
-        let mut sh = Command::new("/bin/sh").arg("-c").arg(format!("{} 30; true", python.display())).spawn().unwrap();
+        let python = stand_in(&dir, "python3");
+        let mut sh = Command::new("/bin/sh").arg("-c").arg(format!("{} -c 'read line'; true", python.display())).stdin(Stdio::piped()).spawn().unwrap();
         let fg = sh.id();
         let since = Instant::now();
         while crate::procinfo::children_of(fg).is_empty() && since.elapsed() < Duration::from_secs(5) {

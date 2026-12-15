@@ -317,7 +317,9 @@ mod tests {
         assert_eq!(code, 1);
         assert!(out.contains("devbox has no folder /no/such"), "{out}");
 
-        let codex = Program::Agent { bin: "codex", name: "Codex" };
+        // An agent no machine has: the login shell adds the machine's own PATH (macOS's
+        // /etc/paths.d), and where Homebrew had put a real Codex there, that one ran.
+        let codex = Program::Agent { bin: "dino-test-no-such-agent", name: "Codex" };
         let (code, out) = run(&remote_command("devbox", "", &codex, &[]), &home);
         assert_eq!(code, 127);
         assert!(out.contains("Codex isn't installed on devbox"), "{out}");

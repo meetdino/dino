@@ -93,12 +93,14 @@ fn lists_exactly_the_agents_a_person_could_take_over() {
         want.push((p, "pi", "pi-1".into()));
         let keep = "setTimeout(()=>{},600000)".to_string();
         let q = lab.spawn(Fake { exec: Some((node.clone(), vec!["node".into(), "-e".into(), keep.clone()])), ..tty("zsh") });
-        lab.wait_named(q, "node");
+        // Running Node: by its first argument, which is what dino reads. Not its name: on Linux
+        // that's its main thread's, and Node 24 names it "MainThread".
+        lab.wait_titled(q, "node");
         lab.qwen_session(q, "q-1", &work);
         want.push((q, "qwen", "q-1".into()));
         // Qwen run once: `-p`.
         let q2 = lab.spawn(Fake { exec: Some((node, vec!["node".into(), "-e".into(), keep, "-p".into(), "hi".into()])), ..tty("zsh") });
-        lab.wait_named(q2, "node");
+        lab.wait_titled(q2, "node");
         lab.qwen_session(q2, "q-2", &work);
         never.push(q2);
         (Some(p), Some(q))

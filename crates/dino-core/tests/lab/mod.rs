@@ -169,21 +169,11 @@ impl Lab {
         panic!("{pid} never had {n} children");
     }
 
-    /// Waits until `pid` has become (or still is) `name`.
-    pub fn wait_named(&self, pid: u32, name: &str) {
-        for _ in 0..300 {
-            if procinfo::process(pid).is_some_and(|p| p.name == name) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("{pid} never became {name}");
-    }
-
-    /// Waits until `pid` has given itself the title `title` (`process.title`), as a Node program
-    /// does once it runs: until then it's only `node`, nothing says which program it is, and no
-    /// scan could know it. Becoming `node` (exec) is long before that when the disk is slow: Node
-    /// takes seconds to page itself in when it isn't cached and the disk is busy, as after a build.
+    /// Waits until `pid`'s first argument is `title`: a program's own (`node`, once exec'd), or
+    /// the title it has given itself (`process.title`), as a Node program does once it runs:
+    /// until then it's only `node`, nothing says which program it is, and no scan could know it.
+    /// Becoming `node` (exec) is long before that when the disk is slow: Node takes seconds to
+    /// page itself in when it isn't cached and the disk is busy, as after a build.
     pub fn wait_titled(&self, pid: u32, title: &str) {
         for _ in 0..3000 {
             if procinfo::args_and_env(pid).is_some_and(|(args, _)| args.first().is_some_and(|a| a.trim_end() == title)) {
@@ -298,9 +288,14 @@ impl Lab {
             doomed.extend(procs.values().filter(|p| p.parent == parent).map(|p| p.pid));
             i += 1;
         }
+        // Node by its program, not its name: on Linux that's its main thread's, "MainThread" from
+        // Node 24.
+        let node = self.node.as_ref().and_then(|n| n.canonicalize().ok());
+        let runs_node = |p: u32| node.as_ref().is_some_and(|n| procinfo::exe_of(p).is_some_and(|e| Path::new(&e) == n));
         for p in doomed {
-            // Only a process this lab started (a pid could have been reused): its name is one of ours.
-            if procs.get(&p).is_some_and(|x| NAMES.contains(&x.name.as_str()) || x.name == "node") {
+            // Only a process this lab started (a pid could have been reused): its name is one of
+            // ours, or it runs the lab's Node.
+            if procs.get(&p).is_some_and(|x| NAMES.contains(&x.name.as_str())) || runs_node(p) {
                 unsafe { libc::kill(p as i32, libc::SIGKILL) };
             }
         }
