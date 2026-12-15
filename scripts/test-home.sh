@@ -16,9 +16,10 @@ if [ "$1" = --swift ]; then
     swift=1
     shift
 else
-    # cargo builds test programs into target/<profile>/deps.
+    # cargo builds test programs into target/<profile>/deps, and from 1.100 into
+    # target/<profile>/build/<package>/<hash>/out.
     case "${1%/*}" in
-    */deps) ;;
+    */deps | */build/*/out) ;;
     *) exec "$@" ;;
     esac
 fi
