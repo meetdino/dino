@@ -351,9 +351,9 @@ pub fn lid_watchdog(pid: i32) {
 }
 
 /// launchd starts dinod with 256 files open at most (its soft limit), and each session holds a
-/// few (its terminal), each tab attached to one a socket, each repo watched one for every folder
-/// above it: some 40 sessions with their tabs open ran out ("Too many open files"), and dinod
-/// couldn't write their settings or start its build cache. Up to 10240 (macOS's OPEN_MAX), or the
+/// few (its terminal), each tab attached to one a socket, each connection to the proxy one: some
+/// 40 sessions with their tabs open ran out ("Too many open files"), and dinod couldn't write
+/// their settings or start its build cache. Up to 10240 (macOS's OPEN_MAX), or the
 /// hard limit if that's lower, never unlimited: what dinod starts has the same, and a program
 /// that closes every descriptor up to its limit would never finish.
 fn raise_open_files() {

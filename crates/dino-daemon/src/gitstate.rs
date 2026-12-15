@@ -165,7 +165,7 @@ impl Marks {
             match within(&lookup.worktrees, p.trim_end_matches('/')) {
                 Some(w) => {
                     *seen.entry(w.to_string()).or_default() += 1;
-                    // The worktree's own folder went (or came back): watched on its own.
+                    // The worktree's own folder went: watched on its own.
                     if flags & ROOT_CHANGED != 0 {
                         self.listed.fetch_add(1, Ordering::Relaxed);
                     }
