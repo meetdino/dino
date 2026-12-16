@@ -556,8 +556,9 @@ impl Stats {
         let mut spent = vec![];
         for k in keys {
             let l = self.limited(k)?;
-            // One its organization turned off isn't back at any time it says.
-            if l.kind != fallback::Kind::TurnedOff {
+            // One its organization turned off isn't back at any time it says, nor one whose sign-in
+            // was refused (see `accounts::signed_out`).
+            if !matches!(l.kind, fallback::Kind::TurnedOff | fallback::Kind::Outage) {
                 spent.push((l.resets_at.unwrap_or(l.retry_at), k));
             }
         }
@@ -705,6 +706,7 @@ impl Proxy {
             checking: Arc::default(),
             account_names: Arc::default(),
             chosen: Arc::default(),
+            codex: Arc::default(),
             plans: Arc::default(),
             chains: Arc::default(),
             budget: budget.clone(),
@@ -755,41 +757,54 @@ impl Proxy {
         self.state.free_wake.notify_one();
     }
 
-    /// Route `key` is spent (or down) and nothing of the user's own stands in: for the Claude
-    /// account Claude Code's calls go to first (its own sign-in, or the one chosen), none of their
-    /// other Claude accounts has room (see `accounts::spent`). `switch`: its calls go through
-    /// here, where another account can sign them.
+    /// Route `key` is spent (or down) and nothing of the user's own stands in: for the account an
+    /// agent's calls go to first (its own sign-in, or the one chosen), none of their other accounts
+    /// of that provider has room (see `accounts::spent`). `switch`: its calls go through here,
+    /// where another account can sign them.
     pub fn spent(&self, key: &str, switch: bool) -> Option<fallback::Limited> {
         let l = self.stats.limited(key)?;
-        let chosen = self.state.chosen.read().unwrap().clone();
-        let others = accounts::others(&self.keys.read().unwrap());
-        let own = key.starts_with("anthropic#") && !accounts::is_key(key) && l.name == fallback::CLAUDE;
-        let first = own || chosen.is_some_and(|c| accounts::key(&c) == key && others.iter().any(|(_, t)| *t == c));
+        let provider = if key.starts_with("chatgpt#") { "chatgpt" } else { "anthropic" };
+        let (others, chosen) = self.spares(provider);
+        let own = self.is_own(provider, key, &l);
+        let first = own || chosen.is_some_and(|c| c == key && others.contains(&c));
         if !switch || !first {
             return Some(l);
         }
         let now = fallback::now();
         let room = |limited: Option<fallback::Limited>, quota: Option<Quota>| accounts::spent(limited.as_ref(), quota.as_ref(), now).is_none();
-        // Room on another: one of the added accounts, or Claude Code's own when another goes first.
-        let other = others.iter().map(|(_, t)| accounts::key(t)).any(|k| k != key && room(self.stats.limited(&k), self.stats.quota(&k)));
-        let own_room = !own && room(self.own_limited(), self.stats.quota("anthropic"));
+        // Room on another: one of the added accounts, or the agent's own when another goes first.
+        let other = others.iter().any(|k| k != key && room(self.stats.limited(k), self.stats.quota(k)));
+        let own_room = !own && room(self.own_limited(provider), self.stats.quota(provider));
         (!other && !own_room).then_some(l)
     }
 
-    /// Claude Code's own sign-in, spent until when, if a call found it so.
-    fn own_limited(&self) -> Option<fallback::Limited> {
-        self.stats
-            .limited_routes()
-            .into_iter()
-            .filter(|(k, l)| k.starts_with("anthropic#") && !accounts::is_key(k) && l.name == fallback::CLAUDE)
-            .filter_map(|(k, _)| self.stats.limited(&k))
-            .max_by_key(|l| l.retry_at)
+    /// The keys of the agent's other accounts with `provider` ("anthropic", "chatgpt"), in order,
+    /// and the one chosen to answer first.
+    fn spares(&self, provider: &str) -> (Vec<String>, Option<String>) {
+        if provider == "chatgpt" {
+            let (list, chosen) = self.state.codex.read().unwrap().clone();
+            return (list.into_iter().map(|a| a.key).collect(), chosen);
+        }
+        let others = accounts::others(&self.keys.read().unwrap()).into_iter().map(|(_, t)| accounts::key(&t)).collect();
+        (others, self.state.chosen.read().unwrap().as_deref().map(accounts::key))
+    }
+
+    /// Route `key`, found spent as `l`, is the agent's own sign-in with `provider`: Claude Code's
+    /// subscription, or Codex's ChatGPT login.
+    fn is_own(&self, provider: &str, key: &str, l: &fallback::Limited) -> bool {
+        let name = if provider == "chatgpt" { "ChatGPT" } else { fallback::CLAUDE };
+        key.starts_with(&format!("{provider}#")) && !accounts::is_key(key) && l.name == name
+    }
+
+    /// The agent's own sign-in with `provider`, spent until when, if a call found it so.
+    fn own_limited(&self, provider: &str) -> Option<fallback::Limited> {
+        self.stats.limited_routes().into_iter().filter(|(k, l)| self.is_own(provider, k, l)).filter_map(|(k, _)| self.stats.limited(&k)).max_by_key(|l| l.retry_at)
     }
 
     /// The user's Claude accounts as they stand: Claude Code's own (signed in with a
     /// subscription), spent until when, if it was found so; and each other account's, by token.
     pub fn claude_accounts(&self, tokens: &[&str]) -> (Option<fallback::Limited>, Vec<Option<fallback::Limited>>) {
-        (self.own_limited(), tokens.iter().map(|t| self.stats.limited(&accounts::key(t))).collect())
+        (self.own_limited("anthropic"), tokens.iter().map(|t| self.stats.limited(&accounts::key(t))).collect())
     }
 
     /// The user's Claude accounts as calls find them, for the state: each one's number (1 for
@@ -810,6 +825,28 @@ impl Proxy {
             (*n, l, self.stats.quota(&k), names.get(&k).cloned())
         }));
         Some(out)
+    }
+
+    /// Codex's ChatGPT accounts as calls find them, as `claude_accounts_now` has Claude's: its own
+    /// login first (1), then the others dinod holds, in order; dinod names them. `None` with no
+    /// other account.
+    pub fn codex_accounts_now(&self) -> Option<Vec<AccountNow>> {
+        let (others, _) = self.state.codex.read().unwrap().clone();
+        if others.is_empty() {
+            return None;
+        }
+        let mut out = vec![(1, self.own_limited("chatgpt"), self.stats.quota("chatgpt"), None)];
+        out.extend(others.into_iter().map(|a| (a.n, self.stats.limited(&a.key), self.stats.quota(&a.key), None)));
+        Some(out)
+    }
+
+    /// Codex's other ChatGPT accounts, in the order they're tried (see `accounts::codex_key`,
+    /// `accounts::codex_sign`), and the key of the one chosen to answer first (`None`: Codex's own
+    /// login). From each session's next turn, one signs Codex's calls to ChatGPT when it's the one
+    /// chosen, or while the ones tried before it are spent; Codex's own login is passed on as it
+    /// came otherwise.
+    pub fn set_codex_accounts(&self, accounts: Vec<accounts::Spare>, chosen: Option<String>) {
+        *self.state.codex.write().unwrap() = (accounts, chosen);
     }
 
     /// What the user named their other Claude accounts, by token: a session one of them answers
@@ -994,6 +1031,9 @@ pub(crate) struct AppState {
     account_names: Arc<RwLock<HashMap<String, String>>>,
     /// The token of the Claude account chosen to answer first (see `Proxy::set_chosen_account`).
     chosen: Arc<RwLock<Option<String>>>,
+    /// Codex's other ChatGPT accounts, in order, and the key of the one chosen to answer first (see
+    /// `Proxy::set_codex_accounts`).
+    codex: Arc<RwLock<(Vec<accounts::Spare>, Option<String>)>>,
     /// Coding plans, by id (see `plan`).
     plans: Arc<RwLock<plan::Plans>>,
     /// What each session falls back to, by session id (see `fallback`).
@@ -1186,12 +1226,20 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
     // The user's other Claude accounts, for Claude Code's own calls to Anthropic signed in with a
     // subscription: one signs them when it's the one chosen, or while the ones tried before it are
     // spent.
-    let accounts: Vec<accounts::Spare> =
-        if subscription && signed_as.is_none() { accounts::others(&st.keys.read().unwrap()).into_iter().map(|(n, t)| claude_spare(&st, n, &t)).collect() } else { vec![] };
+    // Codex's own calls to ChatGPT, signed in with its ChatGPT login: likewise, with the user's other
+    // ChatGPT accounts (see `Proxy::set_codex_accounts`).
+    let codex = provider == "chatgpt" && is_model_call && parts.headers.contains_key("authorization");
+    let (accounts, chosen): (Vec<accounts::Spare>, Option<String>) = if subscription && signed_as.is_none() {
+        (accounts::others(&st.keys.read().unwrap()).into_iter().map(|(n, t)| claude_spare(&st, n, &t)).collect(), st.chosen.read().unwrap().as_ref().map(|c| accounts::key(c)))
+    } else if codex {
+        st.codex.read().unwrap().clone()
+    } else {
+        (vec![], None)
+    };
     // The one the user chose to answer first, when it's one of them (see `Proxy::set_chosen_account`):
-    // the call's route is that account's, signed with its token, and Claude Code's own sign-in is
-    // one it goes on with while it's spent. `None`: Claude Code's own, as it signed the call.
-    let home: Signer = st.chosen.read().unwrap().as_ref().map(|c| accounts::key(c)).and_then(|k| accounts.iter().find(|s| s.key == k).cloned());
+    // the call's route is that account's, signed as it, and the agent's own sign-in is one it goes
+    // on with while it's spent. `None`: the agent's own, as it signed the call.
+    let home: Signer = chosen.and_then(|k| accounts.iter().find(|s| s.key == k).cloned());
     // Every account that can sign the call, in the order they're tried: the first, the ones after
     // it, then from the top (Claude Code's own) to the ones before it.
     let order: Vec<Signer> = {
@@ -1200,13 +1248,16 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
         all[at..].iter().chain(&all[..at]).cloned().collect()
     };
     let own_key = primary.as_ref().map(|p| p.key.clone()).unwrap_or_default();
+    // The agent's own sign-in as the session names it: "Claude", "ChatGPT".
+    let own_name = primary.as_ref().map(|p| p.tag.name.clone()).unwrap_or_default();
     let primary = match (&home, primary) {
         (Some(a), Some(p)) => Some(Primary { key: a.key.clone(), tag: RouteTag { path: p.tag.path, name: a.name.clone() } }),
         (_, p) => p,
     };
-    // Each account as fallbacks track it, and as the session names it: Claude Code's own as "Claude".
+    // Each account as fallbacks track it, and as the session names it: the agent's own as "Claude"
+    // or "ChatGPT".
     let key_of = |s: &Signer| s.as_ref().map_or_else(|| own_key.clone(), |a| a.key.clone());
-    let name_of = |s: &Signer| s.as_ref().map_or_else(|| fallback::CLAUDE.to_string(), |a| a.name.clone());
+    let name_of = |s: &Signer| s.as_ref().map_or_else(|| own_name.clone(), |a| a.name.clone());
     // Where the windows of a call it signs are kept.
     let signed_key = signed_as.as_ref().map(|(_, t)| accounts::key(t));
     let quota_of = |s: &Signer| quota_key(&provider, s.as_ref().map(|a| a.key.as_str()).or(signed_key.as_deref()));
@@ -1342,7 +1393,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                 let sent = model.clone().unwrap_or_default();
                 for using in codex::fallbacks(&[&rejected, &sent]) {
                     let Some(retry) = codex::with_model(&body, &using) else { continue };
-                    match send(retry, None).await {
+                    match send(retry, account.as_ref()).await {
                         Ok(r) if r.status().is_success() => {
                             log(format_args!("{session} chatgpt: {rejected} rejected, using {using}"));
                             let sub = codex::Substitute { rejected: rejected.clone(), using: using.clone(), said: error_message(&text), since: fallback::now() };
@@ -1363,11 +1414,16 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
             // until one answers.
             if !accounts.is_empty()
                 && primary.is_some()
-                && let Some(t) = fallback::classify(status.as_u16(), &headers, &text).filter(|t| matches!(t.kind, fallback::Kind::Quota | fallback::Kind::TurnedOff))
+                && let Some(t) = fallback::classify(status.as_u16(), &headers, &text)
+                    .filter(|t| matches!(t.kind, fallback::Kind::Quota | fallback::Kind::TurnedOff))
+                    .or_else(|| accounts::signed_out(status.as_u16(), codex && account.is_some()))
             {
                 let (key, name) = (key_of(&account), name_of(&account));
                 st.stats.mark_limited(&key, &name, &t);
-                st.stats.refusals.lock().unwrap().insert(key.clone(), Refusal { status, headers: headers.clone(), text: text.clone() });
+                // Another account's sign-in refused is never passed on: the agent would take it for its own.
+                if t.kind != fallback::Kind::Outage {
+                    st.stats.refusals.lock().unwrap().insert(key.clone(), Refusal { status, headers: headers.clone(), text: text.clone() });
+                }
                 record_quota(&st.stats, &quota_of(&account), &headers);
                 for next in order.iter().filter(|s| **s != account && spare(s)) {
                     let (next_key, next_name) = (key_of(next), name_of(next));
@@ -1384,7 +1440,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                             let t2 = read_capped(r, MAX_BODY).await.unwrap_or_default();
                             log(format_args!("{session} {next_name} -> {s2}"));
                             record_quota(&st.stats, &quota_key(&provider, next.as_ref().map(|a| a.key.as_str())), &h2);
-                            if let Some(tr) = fallback::classify(s2.as_u16(), &h2, &t2) {
+                            if let Some(tr) = fallback::classify(s2.as_u16(), &h2, &t2).or_else(|| accounts::signed_out(s2.as_u16(), codex && next.is_some())) {
                                 st.stats.mark_limited(&next_key, &next_name, &tr);
                                 if tr.kind == fallback::Kind::Quota {
                                     st.stats.refusals.lock().unwrap().insert(next_key, Refusal { status: s2, headers: h2, text: t2 });
@@ -1512,7 +1568,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
             match other {
                 Some((name, p, Some(spent))) if s.fallback.as_ref().is_none_or(|f| f.name != name) => {
                     s.fallback = Some(fallback::OnFallback {
-                        route: "anthropic".into(),
+                        route: provider.clone(),
                         name,
                         model: model.clone().unwrap_or_default(),
                         from: p.key.clone(),
@@ -3347,6 +3403,139 @@ mod tests {
         assert_eq!(proxy.stats.session("codex-sub").substitute, None);
         *codex::tests::CACHE.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// ChatGPT's answer when an account's Codex limit is spent (as Codex gets it): no Retry-After,
+    /// the reset in the body.
+    fn codex_spent(reset: u64) -> String {
+        reply(
+            "429 Too Many Requests",
+            "",
+            &format!(r#"{{"error":{{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":{reset},"resets_in_seconds":3600}}}}"#),
+        )
+    }
+
+    /// Codex's other ChatGPT accounts, as Claude Code's other Claude accounts: with one Codex login,
+    /// its calls go out as they came. With others, when the one answering is at its limit the same
+    /// call goes on at once signed as the next (its token and its ChatGPT account), the session says
+    /// which, and windows are each account's own; a spare whose sign-in is refused is passed over;
+    /// a turn stays on its account; back on Codex's own as the next turn starts after its reset;
+    /// one chosen answers first; with every one spent, Codex gets the refusal of the one back first.
+    #[test]
+    fn codex_goes_on_with_its_other_chatgpt_accounts() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicBool;
+        let (own_back, two_spent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (o, t) = (own_back.clone(), two_spent.clone());
+        let spent_until = fallback::now() + 3600;
+        let windows = move |used: u32| format!("x-codex-primary-used-percent: {used}\r\nx-codex-primary-window-minutes: 300\r\nx-codex-primary-reset-at: {}\r\n", spent_until + 900);
+        let (base, from) = stand_in(move |req| {
+            let answer = |text: &str, used: u32| {
+                reply(
+                    "200 OK",
+                    &windows(used),
+                    &format!(
+                        r#"{{"id":"r","object":"response","status":"completed","output":[{{"type":"message","content":[{{"type":"output_text","text":"{text}"}}]}}],"usage":{{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}}"#
+                    ),
+                )
+            };
+            if req.contains("authorization: bearer own-at") {
+                if o.load(Ordering::Relaxed) { answer("OWN", 3) } else { codex_spent(spent_until) }
+            } else if req.contains("authorization: bearer two-at") && req.contains("chatgpt-account-id: acct-two") {
+                if t.load(Ordering::Relaxed) { codex_spent(spent_until + 7200) } else { answer("TWO", 41) }
+            } else if req.contains("authorization: bearer three-at") {
+                reply("401 Unauthorized", "", r#"{"error":{"message":"Your authentication token has been invalidated.","code":"token_invalidated"}}"#)
+            } else {
+                reply("400 Bad Request", "", r#"{"error":{"message":"not signed as anyone this test knows"}}"#)
+            }
+        });
+        let base = base.trim_end_matches("/api/anthropic").to_string();
+        STAND_INS.lock().unwrap().extend([("cx".into(), "chatgpt".into(), base.clone()), ("cx-one".into(), "chatgpt".into(), base)]);
+        let proxy = Proxy::start(HashMap::new()).unwrap();
+        let here = format!("127.0.0.1:{}", proxy.port);
+        let turn = json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]);
+        let tool = json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}, {"type": "function_call_output", "call_id": "c", "output": "ok"}]);
+        let ask = |session: &str, input: &Value| {
+            let path = proxy.base_url(session, "chatgpt").strip_prefix(&format!("http://{here}")).unwrap().to_string() + "/codex/responses";
+            let body = json!({"model": "gpt-5.5", "input": input, "stream": false}).to_string();
+            let mut c = std::net::TcpStream::connect(&here).unwrap();
+            write!(c, "POST {path} HTTP/1.1\r\nHost: {here}\r\nAuthorization: Bearer own-at\r\nChatGPT-Account-Id: acct-own\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut out = String::new();
+            let _ = c.read_to_string(&mut out);
+            out
+        };
+        let wait = || std::time::Duration::from_secs(5);
+        let signed = |req: &str| {
+            let h = |name: &str| req.lines().find_map(|l| l.strip_prefix(name)).unwrap_or_default().to_string();
+            (h("authorization: "), h("chatgpt-account-id: "))
+        };
+        let asked = |n: usize| (0..n).map(|_| signed(&from.recv_timeout(wait()).unwrap()).0).collect::<Vec<_>>();
+        let nothing_more = || assert!(from.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+        let spare = |n: u32, id: &str, access: &str, account: &str| accounts::Spare {
+            n,
+            key: accounts::codex_key(id),
+            name: format!("ChatGPT account {n}"),
+            sign: accounts::codex_sign(access, Some(account)),
+        };
+
+        // One Codex login: its call goes out as it came, and its refusal reaches Codex.
+        let out = ask("cx-one", &turn);
+        assert!(out.starts_with("HTTP/1.1 429") && out.contains("usage_limit_reached"), "{out}");
+        assert_eq!(signed(&from.recv_timeout(wait()).unwrap()), ("bearer own-at".to_string(), "acct-own".to_string()));
+        nothing_more();
+        assert!(proxy.codex_accounts_now().is_none());
+
+        // Two more: its own is spent (not known yet), account 2 answers the same call, signed as itself.
+        proxy.stats.limited.lock().unwrap().clear();
+        proxy.set_codex_accounts(vec![spare(2, "two", "two-at", "acct-two"), spare(3, "three", "three-at", "acct-three")], None);
+        let out = ask("cx", &turn);
+        assert!(out.starts_with("HTTP/1.1 200") && out.contains("TWO"), "{out}");
+        assert_eq!(signed(&from.recv_timeout(wait()).unwrap()).0, "bearer own-at");
+        assert_eq!(signed(&from.recv_timeout(wait()).unwrap()), ("bearer two-at".to_string(), "acct-two".to_string()), "its token and its ChatGPT account, not Codex's");
+        nothing_more();
+        let f = proxy.stats.session("cx").fallback.expect("says which account answers");
+        assert_eq!((f.route.as_str(), f.name.as_str(), f.from_name.as_str(), f.resets_at, f.account), ("chatgpt", "ChatGPT account 2", "ChatGPT", Some(spent_until), Some(2)));
+        let own = proxy.stats.limited_routes().into_iter().find(|(k, _)| k.starts_with("chatgpt#") && !accounts::is_key(k)).unwrap().0;
+        assert!(proxy.spent(&own, true).is_none() && proxy.spent(&own, false).is_some(), "Codex isn't at its limit while another account answers");
+        // Each account's windows its own.
+        let now = proxy.codex_accounts_now().expect("more than one account");
+        let used = |n: u32| now.iter().find(|a| a.0 == n).and_then(|a| a.2.clone()).map(|q| q.windows[0].1.utilization);
+        assert_eq!((used(2), now.iter().map(|a| (a.0, a.1.is_some())).collect::<Vec<_>>()), (Some(0.41), vec![(1, true), (2, false), (3, false)]));
+
+        // The next call goes straight to account 2; mid-turn too.
+        assert!(ask("cx", &turn).contains("TWO"));
+        assert!(ask("cx", &tool).contains("TWO"));
+        assert_eq!(asked(2), ["bearer two-at", "bearer two-at"]);
+        nothing_more();
+
+        // Account 2 spent too: account 3's sign-in is refused, so it's passed over and Codex gets the
+        // refusal of the one back first (its own), never account 3's.
+        two_spent.store(true, Ordering::Relaxed);
+        let out = ask("cx", &turn);
+        assert!(out.starts_with("HTTP/1.1 429") && out.contains(&format!("\"resets_at\":{spent_until}")), "the one back first: {out}");
+        assert_eq!(asked(2), ["bearer two-at", "bearer three-at"]);
+        nothing_more();
+        let three = proxy.stats.limited(&accounts::codex_key("three")).expect("passed over for a while");
+        assert_eq!(three.kind, fallback::Kind::Outage);
+
+        // Its own resets: back on it as the next turn starts.
+        own_back.store(true, Ordering::Relaxed);
+        two_spent.store(false, Ordering::Relaxed);
+        proxy.stats.limited.lock().unwrap().get_mut(&own).unwrap().retry_at = 0;
+        assert!(ask("cx", &turn).contains("OWN"));
+        assert_eq!(asked(1), ["bearer own-at"]);
+        assert!(proxy.stats.session("cx").fallback.is_none(), "back on its own");
+
+        // Account 2 chosen: it answers first, from the next turn, with Codex's own still with room.
+        proxy.stats.limited.lock().unwrap().clear();
+        proxy.set_codex_accounts(vec![spare(2, "two", "two-at", "acct-two"), spare(3, "three", "three-at", "acct-three")], Some(accounts::codex_key("two")));
+        assert!(ask("cx", &turn).contains("TWO"));
+        assert_eq!(asked(1), ["bearer two-at"]);
+        // Removed again (the one in use): Codex's own, as it came.
+        proxy.set_codex_accounts(vec![], None);
+        assert!(ask("cx", &turn).contains("OWN"));
+        assert_eq!(signed(&from.recv_timeout(wait()).unwrap()), ("bearer own-at".to_string(), "acct-own".to_string()));
+        nothing_more();
     }
 
     /// The real thing, by hand: `DINO_CLAUDE_ACCOUNT_FILE=<file with a setup-token> cargo test -p

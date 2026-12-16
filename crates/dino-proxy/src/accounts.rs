@@ -35,9 +35,9 @@ pub fn key(token: &str) -> String {
 
 const KEY_PREFIX: &str = "anthropic#account-";
 
-/// One of the other accounts' keys, not Claude Code's own.
+/// One of the other accounts' keys, not the agent's own sign-in.
 pub fn is_key(key: &str) -> bool {
-    key.starts_with(KEY_PREFIX)
+    key.starts_with(KEY_PREFIX) || key.starts_with(CODEX_PREFIX)
 }
 
 /// Another account a call can be signed with in place of the agent's own sign-in: its number in
@@ -49,6 +49,33 @@ pub struct Spare {
     pub key: String,
     pub name: String,
     pub sign: Vec<(&'static str, String)>,
+}
+
+/// A call another of Codex's ChatGPT accounts signed, refused for its sign-in (401): passed over for a
+/// while (`fallback::RETRY_OUTAGE`) as if down, and the call goes on with the next account. Passed
+/// on, Codex would take the refusal for its own login's, which it isn't. dinod keeps that account's
+/// tokens fresh through Codex itself (see dinod's `codex_accounts`), so this is for a sign-in
+/// revoked since, or one not renewed yet.
+pub fn signed_out(status: u16, spare: bool) -> Option<crate::fallback::Trigger> {
+    (spare && status == 401).then(|| crate::fallback::Trigger { kind: Kind::Outage, resets_at: None, said: "its sign-in was refused: sign in to it again in Settings → Accounts".into() })
+}
+
+/// The key of Codex's other ChatGPT account `id` (a folder of dinod's that never changes for the
+/// account's life), as fallbacks and windows know it.
+pub fn codex_key(id: &str) -> String {
+    format!("{CODEX_PREFIX}{id}")
+}
+
+const CODEX_PREFIX: &str = "chatgpt#account-";
+
+/// The sign-in headers of Codex's ChatGPT account: its access token, and the ChatGPT account (or
+/// workspace) it's for, as Codex sends them itself.
+pub fn codex_sign(access: &str, account_id: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut v = vec![("authorization", format!("Bearer {access}"))];
+    if let Some(id) = account_id {
+        v.push(("chatgpt-account-id", id.to_string()));
+    }
+    v
 }
 
 /// As the session shows it.
