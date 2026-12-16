@@ -49,13 +49,12 @@ pub fn codex_path(id: &str) -> Option<PathBuf> {
 
 /// Codex's rollout for conversation `id` among those kept in `sessions` (a Codex home's).
 pub fn codex_path_in(sessions: &Path, id: &str) -> Option<PathBuf> {
-    let suffix = format!("-{id}.jsonl");
     let mut stack = vec![sessions.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for p in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()) {
             if p.is_dir() {
                 stack.push(p);
-            } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&suffix)) {
+            } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| crate::history::is_rollout_of(n, id)) {
                 return Some(p);
             }
         }
@@ -144,6 +143,24 @@ fn entry(v: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A conversation's rollout is found by its id in both names Codex writes, and not by the
+    /// second id one of them carries.
+    #[test]
+    fn a_codex_rollout_is_found_by_its_conversation() {
+        let sessions = std::env::temp_dir().join(format!("dino-codex-path-{}", std::process::id()));
+        let day = sessions.join("2026/12/15");
+        std::fs::create_dir_all(&day).unwrap();
+        let one = day.join("rollout-2026-12-15T08-00-00-01a27100-0000-7000-8000-000000000001.jsonl");
+        let two = day.join("rollout-2026-12-15T08-38-25-01a27238-5d91-7130-92a7-f3f932a8bc4f_01a27a91-cfac-76a2-91a9-70dcdb9101ba.jsonl");
+        std::fs::write(&one, "").unwrap();
+        std::fs::write(&two, "").unwrap();
+        assert_eq!(codex_path_in(&sessions, "01a27100-0000-7000-8000-000000000001"), Some(one));
+        assert_eq!(codex_path_in(&sessions, "01a27238-5d91-7130-92a7-f3f932a8bc4f"), Some(two));
+        assert_eq!(codex_path_in(&sessions, "01a27a91-cfac-76a2-91a9-70dcdb9101ba"), None);
+        let _ = std::fs::remove_dir_all(sessions);
+    }
+
     use super::*;
 
     #[test]
