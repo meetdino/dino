@@ -204,7 +204,7 @@ struct SessionRow: View {
     @EnvironmentObject var model: DinoModel
     /// The session as it is now: how it's doing changes here, redrawing this row, not the sidebar.
     @ObservedObject private var live: LiveSession
-    /// The worktree's branch, for a session alone in its worktree.
+    /// The worktree's branch, for a session in a worktree.
     var branch: String?
     /// The repo or worktree it's filed under: a shell's folder shows only when it's somewhere else.
     var root: String?
