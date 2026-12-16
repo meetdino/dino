@@ -305,6 +305,13 @@ pub fn account_window_refused(headers: &HeaderMap) -> bool {
     })
 }
 
+/// A Claude subscription's limit refusal that doesn't say the account is spent (see
+/// `account_window_refused`): it speaks for the model of the call it refused. Never an API key's
+/// refusal, which carries none of these headers.
+pub fn one_model_refused(headers: &HeaderMap) -> bool {
+    headers.get("anthropic-ratelimit-unified-status").and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim() == "rejected") && !account_window_refused(headers)
+}
+
 /// A server error or overload: an outage, if it goes on.
 pub fn is_outage(status: u16) -> bool {
     status >= 500
@@ -498,7 +505,10 @@ mod tests {
             ("anthropic-ratelimit-unified-7d_oi-reset", "1790500000"),
             ("anthropic-ratelimit-unified-overage-status", "rejected"),
         ])));
-        assert!(!account_window_refused(&headers(&[("anthropic-ratelimit-unified-status", "rejected"), ("anthropic-ratelimit-unified-reset", "1790000000")])));
+        let none_named = headers(&[("anthropic-ratelimit-unified-status", "rejected"), ("anthropic-ratelimit-unified-reset", "1790000000")]);
+        assert!(!account_window_refused(&none_named) && one_model_refused(&none_named));
+        // An API key's refusal says nothing of a subscription's windows: never one model's.
+        assert!(!one_model_refused(&headers(&[("retry-after", "30")])));
     }
 
     #[test]

@@ -568,14 +568,20 @@ impl Stats {
             // One its organization turned off isn't back at any time it says, nor one whose sign-in
             // was refused (see `accounts::refused`).
             if !matches!(l.kind, fallback::Kind::TurnedOff | fallback::Kind::Outage | fallback::Kind::SignedOut) {
-                spent.push((l.resets_at.unwrap_or(l.retry_at), k));
+                // One that refused this model alone is asked again at `retry_at`, whatever reset
+                // it named (see `mark_limited`): that's when it's back, as far as the agent goes.
+                let one_model = l.model.is_some();
+                spent.push((if one_model { l.retry_at } else { l.resets_at.unwrap_or(l.retry_at) }, one_model, k));
             }
         }
-        let (at, key) = spent.into_iter().min()?;
+        let (at, one_model, key) = spent.into_iter().min()?;
         let mut r = self.refusals.lock().unwrap().get(key)?.clone();
         if r.headers.contains_key("retry-after") {
             let left = at.saturating_sub(fallback::now()).max(1);
             r.headers.insert("retry-after", HeaderValue::from(left));
+        }
+        if one_model && r.headers.contains_key("anthropic-ratelimit-unified-reset") {
+            r.headers.insert("anthropic-ratelimit-unified-reset", HeaderValue::from(at));
         }
         Some((key.clone(), r))
     }
@@ -587,11 +593,15 @@ impl Stats {
     pub(crate) fn mark_limited(&self, key: &str, name: &str, t: &fallback::Trigger, model: Option<&str>) -> fallback::Limited {
         let now = fallback::now();
         let mut limited = self.limited.lock().unwrap();
-        let model = model.filter(|_| t.kind == fallback::Kind::Quota).filter(|m| limited.get(key).filter(|l| l.retry_at > now).is_none_or(|l| l.model.as_deref() == Some(*m)));
+        // (A mark that isn't a limit's, an outage's say, says nothing of its models.)
+        let model = model
+            .filter(|_| t.kind == fallback::Kind::Quota)
+            .filter(|m| limited.get(key).filter(|l| l.retry_at > now && l.kind == fallback::Kind::Quota).is_none_or(|l| l.model.as_deref() == Some(*m)));
         let retry_at = fallback::retry_at(t);
         let retry_at = if model.is_some() { retry_at.min(now + fallback::RETRY_ONE_MODEL) } else { retry_at };
         let l = fallback::Limited { name: name.into(), kind: t.kind, said: t.said.clone(), resets_at: t.resets_at, retry_at, model: model.map(String::from) };
-        if limited.get(key) != Some(&l) {
+        // Said once, not each time it's found the same again.
+        if limited.get(key).filter(|was| was.retry_at > now).is_none_or(|was| (was.kind, &was.model, was.resets_at) != (l.kind, &l.model, l.resets_at)) {
             note(format_args!("{key} ({name}) is spent ({}){} until {}: {}", t.kind.word(), model.map(|m| format!(" for {m} alone")).unwrap_or_default(), l.retry_at, t.said));
         }
         limited.insert(key.to_string(), l.clone());
@@ -1523,8 +1533,11 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                     .or_else(|| accounts::refused(status.as_u16(), &text, codex && account.is_some()))
             {
                 let (key, name) = (key_of(&account), name_of(&account));
-                note(format_args!("{session} {name} refused {}: {}", model.as_deref().unwrap_or("a call"), refusal_headers(status.as_u16(), &headers)));
-                st.stats.mark_limited(&key, &name, &t, scope.as_deref().filter(|_| !fallback::account_window_refused(&headers)));
+                // What it said, where it wasn't known spent already.
+                if st.stats.limited_for(&key, scope.as_deref()).is_none() {
+                    note(format_args!("{session} {name} refused {}: {}", model.as_deref().unwrap_or("a call"), refusal_headers(status.as_u16(), &headers)));
+                }
+                st.stats.mark_limited(&key, &name, &t, scope.as_deref().filter(|_| fallback::one_model_refused(&headers)));
                 // Another account's sign-in refused is never passed on: the agent would take it for its own.
                 if t.kind != fallback::Kind::SignedOut {
                     st.stats.refusals.lock().unwrap().insert(key.clone(), Refusal { status, headers: headers.clone(), text: text.clone() });
@@ -1550,7 +1563,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                             record_quota(&st.stats, &quota_key(&provider, next.as_ref().map(|a| a.key.as_str())), &h2);
                             if let Some(tr) = fallback::classify(s2.as_u16(), &h2, &t2).or_else(|| accounts::refused(s2.as_u16(), &t2, codex && next.is_some())) {
                                 note(format_args!("{session} {next_name} refused {}: {}", model.as_deref().unwrap_or("a call"), refusal_headers(s2.as_u16(), &h2)));
-                                st.stats.mark_limited(&next_key, &next_name, &tr, scope.as_deref().filter(|_| !fallback::account_window_refused(&h2)));
+                                st.stats.mark_limited(&next_key, &next_name, &tr, scope.as_deref().filter(|_| fallback::one_model_refused(&h2)));
                                 if tr.kind == fallback::Kind::Quota {
                                     st.stats.refusals.lock().unwrap().insert(next_key, Refusal { status: s2, headers: h2, text: t2 });
                                 }
@@ -1585,7 +1598,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                             if t.kind == fallback::Kind::Quota {
                                 st.stats.refusals.lock().unwrap().insert(p.key.clone(), Refusal { status, headers: headers.clone(), text: text.clone() });
                             }
-                            st.stats.mark_limited(&p.key, &p.tag.name, &t, scope.as_deref().filter(|_| !fallback::account_window_refused(&headers)))
+                            st.stats.mark_limited(&p.key, &p.tag.name, &t, scope.as_deref().filter(|_| fallback::one_model_refused(&headers)))
                         }))
                     }
                     None if fallback::is_outage(status.as_u16()) && chain.as_ref().is_some_and(|c| c.on_outage) => {
@@ -1623,7 +1636,10 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                     s.limit_error = Some(msg.clone());
                 }
                 // Its own route answered, if with a refusal: whatever fallback it was on, it isn't now.
-                if account == home && primary.as_ref().is_some_and(|p| s.fallback.as_ref().is_some_and(|f| f.from == p.key)) {
+                // Unless that's another of its accounts which still answers its other models (it
+                // refused this call's alone): the session's calls for those go on with it.
+                let still_answers = |f: &fallback::OnFallback| f.account.is_some() && order.iter().any(|s| name_of(s) == f.name && st.stats.limited(&key_of(s)).is_none_or(|l| l.model.is_some()));
+                if account == home && primary.as_ref().is_some_and(|p| s.fallback.as_ref().is_some_and(|f| f.from == p.key && !still_answers(f))) {
                     s.fallback = None;
                 }
                 s.call_failed(msg);
@@ -1713,6 +1729,9 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                         f.retry_at = l.retry_at;
                     }
                 }
+                // Its first account answered this call, while at the limit of another of the
+                // session's models: that model's calls still go to the other account.
+                None if account == home && primary.as_ref().is_some_and(|p| st.stats.limited(&p.key).is_some_and(|l| l.model.is_some())) => {}
                 None => {
                     if let Some(f) = s.fallback.take() {
                         log(format_args!("{session} back on {} from {}", f.from_name, f.name));
@@ -3251,14 +3270,19 @@ mod tests {
             v
         };
         let two = accounts::key("sk-ant-oat01-two");
+        let reset = |out: &str| out.lines().find_map(|l| l.strip_prefix("anthropic-ratelimit-unified-reset: ")).and_then(|v| v.trim().parse::<u64>().ok());
 
-        // Its own account is spent (a window of its own refused): account 2 answers Opus.
+        // Its own account is spent (a window of its own refused): account 2 answers Opus, and the
+        // session says so, once.
         assert!(send("claude-opus-5-5").contains("two"));
         assert_eq!(asked(), ["sk-ant-oat01-own", "sk-ant-oat01-two"]);
+        let on_two = proxy.stats.session("onemodel").fallback.clone().expect("account 2 answers");
+        assert_eq!(on_two.account, Some(2));
+        // (Later than `since`, were it noticed again.)
+        std::thread::sleep(std::time::Duration::from_millis(1100));
 
-        // Account 2 refuses a Fable call, for Fable alone: the agent gets a refusal (its own
-        // account's, back first), and account 2 is left alone for Fable, a quarter of an hour at
-        // most though it named a reset days away.
+        // Account 2 refuses a Fable call, for Fable alone: the agent gets its refusal, and account
+        // 2 is left alone for Fable, a quarter of an hour at most though it named a reset days away.
         let out = send("claude-fable-5-2");
         assert!(out.starts_with("http/1.1 429"), "{out}");
         assert_eq!(asked(), ["sk-ant-oat01-two"]);
@@ -3271,11 +3295,20 @@ mod tests {
         assert!(send("claude-opus-5-5").contains("two"));
         assert_eq!(asked(), ["sk-ant-oat01-two"]);
 
-        // That answer doesn't send Fable back to it: it isn't asked for Fable again.
+        // That answer doesn't send Fable back to it: it isn't asked for Fable again. The agent
+        // is told to wait until account 2 is asked again, not for the reset it named, nor for its
+        // own account's, which is later. And the session is still on account 2, as it was: its
+        // own account refusing a Fable call doesn't take it off and put it back on (a notice in
+        // the app each time).
         let out = send("claude-fable-5-2");
         assert!(out.starts_with("http/1.1 429"), "{out}");
         assert_eq!(asked(), ["sk-ant-oat01-own"]);
         assert_eq!(proxy.stats.limited(&two).unwrap().model.as_deref(), Some("claude-fable-5-2"));
+        assert!(reset(&out).is_some_and(|at| at <= fallback::now() + fallback::RETRY_ONE_MODEL), "{out}");
+        assert_eq!(proxy.stats.session("onemodel").fallback.as_ref().map(|f| f.since), Some(on_two.since));
+        assert!(send("claude-opus-5-5").contains("two"));
+        assert_eq!(asked(), ["sk-ant-oat01-two"]);
+        assert_eq!(proxy.stats.session("onemodel").fallback.as_ref().map(|f| f.since), Some(on_two.since));
 
         // It refuses Opus too: the account is spent, for every model, until its reset.
         opus_too.store(true, Ordering::Relaxed);
@@ -3288,6 +3321,75 @@ mod tests {
         let out = send("claude-haiku-5-5");
         assert!(out.starts_with("http/1.1 429"), "{out}");
         assert_eq!(asked(), ["sk-ant-oat01-own"], "a third model doesn't ask it");
+    }
+
+    /// The first account at one model's limit, another with room: that model's calls go to the
+    /// other, the rest stay on the first, and the session says once that the other answers, not
+    /// each time its calls change model (Claude Code's small calls on Haiku between a turn's).
+    #[test]
+    fn a_session_between_two_accounts_by_model_says_so_once() {
+        use std::io::{Read, Write};
+        let (anthropic, from) = stand_in(move |req| {
+            if req.contains("authorization: bearer sk-ant-oat01-own") && req.contains("claude-fable-5-2") {
+                let reset = fallback::now() + 86400;
+                let headers = format!(
+                    "anthropic-ratelimit-unified-status: rejected\r\nanthropic-ratelimit-unified-7d-status: allowed\r\n\
+                     anthropic-ratelimit-unified-7d-reset: {reset}\r\nanthropic-ratelimit-unified-7d_oi-status: rejected\r\n\
+                     anthropic-ratelimit-unified-7d_oi-reset: {reset}\r\nanthropic-ratelimit-unified-reset: {reset}\r\n"
+                );
+                reply(
+                    "429 Too Many Requests",
+                    &headers,
+                    r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}"#,
+                )
+            } else if req.contains("authorization: bearer sk-ant-oat01-own") {
+                streamed("claude-haiku-5-5", "OWN")
+            } else {
+                streamed("claude-fable-5-2", "TWO")
+            }
+        });
+        let base = anthropic.trim_end_matches("/api/anthropic").to_string();
+        STAND_INS.lock().unwrap().push(("bymodel".into(), "anthropic".into(), base));
+        let keys = HashMap::from([("CLAUDE_ACCOUNT_2".to_string(), "sk-ant-oat01-two".to_string())]);
+        let proxy = Proxy::start(keys).unwrap();
+        let here = format!("127.0.0.1:{}", proxy.port);
+        let send = |model: &str| {
+            let path = proxy.base_url("bymodel", "anthropic").strip_prefix(&format!("http://{here}")).unwrap().to_string() + "/v1/messages?beta=true";
+            let body = json!({"model": model, "max_tokens": 10, "stream": true, "messages": [{"role": "user", "content": "hi"}]}).to_string();
+            let mut c = std::net::TcpStream::connect(&here).unwrap();
+            write!(
+                c,
+                "POST {path} HTTP/1.1\r\nHost: {here}\r\nAuthorization: Bearer sk-ant-oat01-own\r\nanthropic-version: 2023-06-01\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut out = String::new();
+            let _ = c.read_to_string(&mut out);
+            out.to_lowercase()
+        };
+        let asked = || {
+            let mut v = vec![];
+            while let Ok(r) = from.recv_timeout(std::time::Duration::from_millis(500)) {
+                v.push(r.lines().find_map(|l| l.strip_prefix("authorization: bearer ")).unwrap_or_default().to_string());
+            }
+            v
+        };
+        let since = || proxy.stats.session("bymodel").fallback.as_ref().map(|f| f.since);
+
+        // Fable: its own account refuses it, account 2 answers, and the session says so.
+        assert!(send("claude-fable-5-2").contains("two"));
+        assert_eq!(asked(), ["sk-ant-oat01-own", "sk-ant-oat01-two"]);
+        let first = since();
+        assert!(first.is_some());
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // Haiku: its own account answers; the session is still on account 2 for Fable.
+        assert!(send("claude-haiku-5-5").contains("own"));
+        assert_eq!(asked(), ["sk-ant-oat01-own"]);
+        assert_eq!(since(), first);
+        // Fable again: account 2, without asking its own; nothing new to say.
+        assert!(send("claude-fable-5-2").contains("two"));
+        assert_eq!(asked(), ["sk-ant-oat01-two"]);
+        assert_eq!(since(), first);
     }
 
     /// Every Claude account spent: the agent is given the refusal of the account back first, not
