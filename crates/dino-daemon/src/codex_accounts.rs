@@ -725,7 +725,8 @@ fn renew_account(codex: &Path, id: &str) -> anyhow::Result<Renewal> {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(home.join("auth.json"))?.write_all(&before)?;
         let answered = renew(codex, &home);
-        let wrote = std::fs::read(home.join("auth.json")).is_ok_and(|now| now != before);
+        // Only a whole login: Codex stopped midway through writing it (the timeout) leaves a part.
+        let wrote = std::fs::read(home.join("auth.json")).is_ok_and(|now| now != before) && read_login(&home).is_some();
         if wrote && renewed(id, &before, &home) {
             return Ok(Renewal::Renewed);
         }
@@ -818,6 +819,7 @@ while IFS= read -r line; do
       if [ -n "$mode" ]; then
         sed 's/"refresh_token":"[^"]*"/"refresh_token":"renewed-'"$mode"'"/' "$CODEX_HOME/auth.json" > "$CODEX_HOME/auth.json.new" && mv "$CODEX_HOME/auth.json.new" "$CODEX_HOME/auth.json"
         [ "$mode" = exit ] && exit 0
+        if [ "$mode" = partial ]; then head -c 40 "$CODEX_HOME/auth.json" > "$CODEX_HOME/auth.json.new" && mv "$CODEX_HOME/auth.json.new" "$CODEX_HOME/auth.json"; exit 0; fi
         echo "{\"id\":$id,\"error\":{\"message\":\"timed out\"}}"
       elif [ -f "$CODEX_HOME/auth.json" ]; then sed 's/"refresh_token":"[^"]*"/"refresh_token":"renewed"/' "$CODEX_HOME/auth.json" > "$CODEX_HOME/auth.json.new" && mv "$CODEX_HOME/auth.json.new" "$CODEX_HOME/auth.json"; echo "{\"id\":$id,\"result\":{\"account\":{\"type\":\"chatgpt\",\"email\":null,\"planType\":\"plus\"}}}"
       else echo "{\"id\":$id,\"result\":{\"account\":null}}"; fi ;;
@@ -1008,6 +1010,11 @@ done
             assert!(matches!(r, Ok(Renewal::Renewed)), "{mode}: {r:?}");
             assert!(std::fs::read_to_string(home.join("auth.json")).unwrap().contains(&format!(r#""refresh_token":"renewed-{mode}""#)), "{mode}");
         }
+        // Stopped midway through writing it: the part isn't moved in; the login stays as it was.
+        let whole = std::fs::read_to_string(home.join("auth.json")).unwrap();
+        std::fs::write(dir.join("renew-mode"), "partial").unwrap();
+        assert!(!matches!(renew_account(&codex, &folders[1]), Ok(Renewal::Renewed)));
+        assert_eq!(std::fs::read_to_string(home.join("auth.json")).unwrap(), whole, "the whole login kept");
         std::fs::remove_file(dir.join("renew-mode")).unwrap();
 
         // Removed while Codex renews it: it stays removed, nothing left behind, and a renewal of an
