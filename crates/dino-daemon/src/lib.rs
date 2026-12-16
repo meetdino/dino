@@ -2216,6 +2216,7 @@ fn sync_shell_agents(d: &Daemon, s: &Session, settings: &Settings) {
     if !typed::followed(settings, &s.id) {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&codex_args);
+        let _ = std::fs::remove_file(session_files(&s.id).join("codex-key"));
         return;
     }
     // A Codex typed there: through the proxy, as one dino starts.
@@ -2230,6 +2231,7 @@ fn sync_shell_agents(d: &Daemon, s: &Session, settings: &Settings) {
         }
         None => {
             let _ = std::fs::remove_file(&codex_args);
+            let _ = std::fs::remove_file(session_files(&s.id).join("codex-key"));
         }
     }
     let config = session_claude_config(&repo_env(settings, &here), &s.account);
@@ -7164,7 +7166,7 @@ while (sysread(STDIN, my $c, 1)) {
         let mut off = Settings::load();
         off.machine.shell_agents = false;
         sync_shell_agents(&d, &s, &off);
-        assert!(!shell_codex_args(&id).exists());
+        assert!(!shell_codex_args(&id).exists() && !session_files(&id).join("codex-key").exists(), "its key goes with it");
         kill(&d, &id);
         let _ = std::fs::remove_file(codex_home.join("auth.json"));
         let _ = std::fs::remove_dir_all(&dir);

@@ -217,6 +217,11 @@ mod tests {
         std::fs::set_permissions(dir.join("bin/codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(dir.join("codex-args"), "-c\nmodel_provider=\"dino\"\n-c\nmodel_providers.dino.base_url=\"http://127.0.0.1:9/h/s/7/chatgpt/codex\"").unwrap();
         std::fs::write(dir.join("codex-key"), "test-key").unwrap();
+        // Codex signed in with ChatGPT, as the tab finds it when codex is typed.
+        let home = dir.join("codex-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let signed_in = |mode: &str| std::fs::write(home.join("auth.json"), format!(r#"{{"OPENAI_API_KEY":null,"auth_mode": "{mode}","tokens":{{}}}}"#)).unwrap();
+        signed_in("chatgpt");
         let wired = "-c|model_provider=\"dino\"|-c|model_providers.dino.base_url=\"http://127.0.0.1:9/h/s/7/chatgpt/codex\"|";
         let shells = [
             ("/bin/bash", concat!(env!("CARGO_MANIFEST_DIR"), "/shell-integration/bash/dino-agents.bash")),
@@ -226,11 +231,24 @@ mod tests {
             if !Path::new(shell).exists() {
                 continue;
             }
+            let full = |before: &str, typed: &str| {
+                let line = format!("{before} DINO_CODEX_ARGS='{}'; source '{script}'; {typed}", dir.join("codex-args").display());
+                std::process::Command::new(shell)
+                    .args(["-c", &line])
+                    .env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()))
+                    .env("CODEX_HOME", &home)
+                    .env_remove("TMUX")
+                    .env_remove("OPENAI_BASE_URL")
+                    .env_remove("DINO_PROXY_KEY")
+                    .output()
+                    .unwrap()
+            };
             let run = |before: &str, typed: &str| {
                 let line = format!("{before} DINO_CODEX_ARGS='{}'; source '{script}'; {typed}", dir.join("codex-args").display());
                 let out = std::process::Command::new(shell)
                     .args(["-c", &line])
                     .env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()))
+                    .env("CODEX_HOME", &home)
                     .env_remove("TMUX")
                     .env_remove("OPENAI_BASE_URL")
                     .env_remove("DINO_PROXY_KEY")
@@ -255,6 +273,21 @@ mod tests {
                 assert_eq!(run("", typed), plain(rest), "{shell}: {typed}");
             }
             assert_eq!(run("OPENAI_BASE_URL=http://mine; export OPENAI_BASE_URL;", "codex"), plain(""), "{shell}: their OPENAI_BASE_URL");
+            // Signed in with an API key since dinod wrote the file (`codex login --api-key` in this
+            // tab), or a provider of their own added to Codex's config: as typed, decided as it runs.
+            signed_in("apikey");
+            assert_eq!(run("", "codex"), plain(""), "{shell}: an API-key login now");
+            signed_in("chatgpt");
+            std::fs::write(home.join("config.toml"), "model = \"gpt-5.5\"\nmodel_provider = \"mine\"\n[model_providers.mine]\nbase_url = \"http://mine\"\n").unwrap();
+            assert_eq!(run("", "codex"), plain(""), "{shell}: a provider of their own now");
+            std::fs::write(home.join("config.toml"), "model = \"gpt-5.5\"\n[profiles.x]\nmodel_provider = \"mine\"\n").unwrap();
+            assert_eq!(run("", "codex"), through(""), "{shell}: only a profile's provider: still through dino");
+            std::fs::remove_file(home.join("config.toml")).unwrap();
+            // With xtrace on, the key is never printed.
+            let traced = full("set -x;", "codex");
+            let (out, err) = (String::from_utf8_lossy(&traced.stdout), String::from_utf8_lossy(&traced.stderr));
+            assert!(out.trim().ends_with("key=test-key"), "{shell}: still through dino: {out}");
+            assert!(!err.contains("test-key"), "{shell}: the key printed by set -x: {err}");
             assert_eq!(run("codex() { echo theirs; };", "codex"), "theirs", "{shell}: their own codex function");
             let none = format!("source '{script}'; codex");
             let out = std::process::Command::new(shell).args(["-c", &none]).env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display())).env_remove("DINO_CODEX_ARGS").output().unwrap();

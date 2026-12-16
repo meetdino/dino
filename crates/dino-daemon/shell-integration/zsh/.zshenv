@@ -9,6 +9,7 @@ typeset -g _dino_zsh_dir=${${(%):-%x}:A:h}
 # starts, a tmux server among them, has it in its environment.
 (( ${+DINO_CLAUDE_SETTINGS} )) && typeset -g +x DINO_CLAUDE_SETTINGS
 (( ${+DINO_CLAUDE_BASE_URL} )) && typeset -g +x DINO_CLAUDE_BASE_URL
+(( ${+DINO_CODEX_ARGS} )) && typeset -g +x DINO_CODEX_ARGS
 builtin source -- "$_dino_zsh_dir/ghostty.zshenv"
 
 # The AI line loads at the first prompt, after the user's .zshrc, so its keys win. Nothing of

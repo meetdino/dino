@@ -64,11 +64,26 @@ _dino_codex_run() {
     return 0
 }
 
+# Decided again as it's typed: the login and Codex's config may have changed in this shell
+# since dinod wrote the file (`codex login --api-key`, a model_provider of the user's own).
+_dino_codex_chatgpt() {
+    local home=${CODEX_HOME:-$HOME/.codex}
+    command grep -Eq '"auth_mode"[[:space:]]*:[[:space:]]*"chatgpt"' "$home/auth.json" 2>/dev/null || return 1
+    [[ -r $home/config.toml ]] || return 0
+    ! command sed -n '/^[[:space:]]*\[/q;p' "$home/config.toml" | command grep -Eq '^[[:space:]]*(model_provider|openai_base_url|chatgpt_base_url)[[:space:]]*='
+}
+
 codex() {
-    if [[ -n ${DINO_CODEX_ARGS-} && -r $DINO_CODEX_ARGS && -r ${DINO_CODEX_ARGS:h}/codex-key ]] && _dino_codex_run "$@"; then
+    if [[ -n ${DINO_CODEX_ARGS-} && -r $DINO_CODEX_ARGS && -r ${DINO_CODEX_ARGS:h}/codex-key ]] && _dino_codex_run "$@" && _dino_codex_chatgpt; then
         local -a args
         args=("${(@f)$(<$DINO_CODEX_ARGS)}")
-        DINO_PROXY_KEY=$(<${DINO_CODEX_ARGS:h}/codex-key) builtin command codex "${args[@]}" "$@"
+        # The key in its environment, read with xtrace off (set -x would print it).
+        (
+            unsetopt xtrace
+            DINO_PROXY_KEY=$(<${DINO_CODEX_ARGS:h}/codex-key)
+            export DINO_PROXY_KEY
+            exec codex "${args[@]}" "$@"
+        )
         return
     fi
     builtin command codex "$@"
