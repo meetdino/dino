@@ -63,6 +63,8 @@ final class SettingsIndexTests: XCTestCase {
         XCTAssertEqual(SettingsPane(rawValue: "claude"), .claude, "the page's raw value stays, so links to it still open")
         let source = Self.sources
         XCTAssertEqual(source.components(separatedBy: "call(\"login\"").count - 1, 1, "one place starts a browser sign-in")
+        // Codex's ChatGPT accounts have a sign-in of their own (Codex's), started in one place too.
+        XCTAssertEqual(source.components(separatedBy: "ask(\"login\"").count - 1, 1, "one place starts Codex's sign-in")
         XCTAssertFalse(source.contains("claudeToken(\"create\"") || source.contains("call(\"create\""), "no other sign-in that runs claude setup-token")
         XCTAssertFalse(source.contains("claudeToken(\"set\""), "no second place to paste a token")
         XCTAssertEqual(source.components(separatedBy: "Button(\"Sign in with Claude\")").count - 1, 1)

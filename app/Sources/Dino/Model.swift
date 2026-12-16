@@ -69,11 +69,14 @@ final class DinoModel: ObservableObject {
     @Published var quotas: [QuotaInfo] = []
     /// Your Claude accounts with their windows, once Claude Code has more than one.
     @Published var claudeAccounts: [ClaudeAccountInfo] = []
+    /// Codex's ChatGPT accounts the same way, once it has more than one.
+    @Published var codexAccounts: [ClaudeAccountInfo] = []
 
-    /// A session on another Claude account that the sidebar's footer names already: the one in use
-    /// now. Only a session on a different one says so in its row.
+    /// A session on another account that the sidebar's footer names already: the one in use now.
+    /// Only a session on a different one says so in its row.
     func saysInFooter(_ f: FallbackInfo) -> Bool {
-        f.isAccount && claudeAccounts.first(where: \.answering)?.short == f.accountName
+        let accounts = f.provider == "anthropic" ? claudeAccounts : codexAccounts
+        return f.isAccount && accounts.first(where: \.answering)?.short == f.accountName
     }
     /// Agents at their limit, and what new sessions start with meanwhile (Settings → Agents).
     @Published var limits: [AgentLimit] = []
@@ -351,6 +354,11 @@ final class DinoModel: ObservableObject {
                     if accounts != self.claudeAccounts {
                         self.claudeAccounts = accounts
                         ClaudeAccountInfo.ownShort = accounts.first(where: \.isOwn)?.short ?? "Claude account 1"
+                    }
+                    let codex = resp.codex_accounts ?? []
+                    if codex != self.codexAccounts {
+                        self.codexAccounts = codex
+                        ClaudeAccountInfo.codexOwnShort = codex.first(where: \.isOwn)?.short ?? "ChatGPT account 1"
                     }
                     self.stateSeen = resp.version
                     self.poll()

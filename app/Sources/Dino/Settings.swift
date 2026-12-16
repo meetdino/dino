@@ -1890,7 +1890,8 @@ private struct LimitsPane: View {
     }
 }
 
-/// Settings → Accounts: your Claude accounts, and which one Claude Code on SSH hosts signs in with.
+/// Settings → Accounts: your Claude accounts, which one Claude Code on SSH hosts signs in with, and
+/// Codex's ChatGPT accounts.
 private struct ClaudeCodePane: View {
     @EnvironmentObject var store: SettingsStore
     @EnvironmentObject var model: DinoModel
@@ -1898,7 +1899,7 @@ private struct ClaudeCodePane: View {
     var body: some View {
         Form {
             if store.setup?.contains(where: { $0.id == "claude" && $0.installed }) == true {
-                ClaudeAccountsSection()
+                AccountsSection(kind: .claude)
                     .settingAnchor("claude-accounts")
                 ClaudeTokenSection()
                     .settingAnchor("claude-token")
@@ -1908,6 +1909,10 @@ private struct ClaudeCodePane: View {
                         .foregroundStyle(.secondary)
                         .settingAnchor("claude-accounts")
                 }
+            }
+            if store.setup?.contains(where: { $0.id == "codex" && $0.installed }) == true {
+                AccountsSection(kind: .codex)
+                    .settingAnchor("codex-accounts")
             }
         }
         .formStyle(.grouped)
