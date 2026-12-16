@@ -796,8 +796,9 @@ impl Proxy {
         key.starts_with(&format!("{provider}#")) && !accounts::is_key(key) && l.name == name
     }
 
-    /// The agent's own sign-in with `provider`, spent until when, if a call found it so.
-    fn own_limited(&self, provider: &str) -> Option<fallback::Limited> {
+    /// The agent's own sign-in with `provider` ("anthropic", "chatgpt"), spent until when, if a call
+    /// found it so.
+    pub fn own_limited(&self, provider: &str) -> Option<fallback::Limited> {
         self.stats.limited_routes().into_iter().filter(|(k, l)| self.is_own(provider, k, l)).filter_map(|(k, _)| self.stats.limited(&k)).max_by_key(|l| l.retry_at)
     }
 

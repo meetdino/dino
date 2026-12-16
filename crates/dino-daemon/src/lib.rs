@@ -36,6 +36,7 @@ mod claude_login;
 mod clients;
 mod cloud;
 mod codex;
+mod codex_accounts;
 mod computer_use;
 mod cost;
 mod fallbacks;
@@ -441,6 +442,7 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
     lid::start(daemon.clone());
     subtoken::start();
     claude_accounts::start(&daemon);
+    codex_accounts::start(&daemon);
     update::start(daemon.clone());
     tmux_mirror::start(daemon.clone());
     // Computer use as its switch says: added to agents installed since, or removed when it was
@@ -1306,7 +1308,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 let managed = dino_core::settings::Managed::load();
                 Response::Settings { settings: Settings::load(), locked: managed.locked_paths(), locked_from: managed.locked_from(), ssh_config_hosts: ssh::config_hosts(), error: Settings::error() }
             }
-            Request::SetSettings { settings } => match claude_accounts::with_chosen(settings).save() {
+            Request::SetSettings { settings } => match codex_accounts::with_chosen(claude_accounts::with_chosen(settings)).save() {
                 Ok(()) => {
                     d.proxy.set_budget(Settings::load().policies.session_token_budget);
                     fallbacks::sync(d);
@@ -1327,6 +1329,14 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             },
             Request::ClaudeAccounts { action, value, account, order } => match claude_accounts::serve(d, &action, value, account, order) {
                 Ok(accounts) => Response::ClaudeAccounts { accounts },
+                Err(e) => Response::Error { message: e.to_string() },
+            },
+            Request::Accounts { provider, action, value, account, order } => match match provider.as_str() {
+                "claude" => claude_accounts::serve(d, &action, value, account, order),
+                "codex" => codex_accounts::serve(d, &action, value, account, order),
+                _ => Err(anyhow::anyhow!("dino keeps no accounts for {provider}")),
+            } {
+                Ok(accounts) => Response::Accounts { provider, accounts },
                 Err(e) => Response::Error { message: e.to_string() },
             },
             Request::Power { action } => match lid::serve(d, &action) {
@@ -3151,7 +3161,8 @@ fn state(d: &Daemon) -> Response {
     let limits = fallbacks::limits(d);
     let leftovers = d.leftovers.lock().unwrap().iter().map(|(l, _)| l.clone()).collect();
     let claude_accounts = claude_accounts::now(d);
-    Response::State { sessions, quotas, power: Some(d.power_info()), limits, leftovers, claude_accounts, version: None }
+    let codex_accounts = codex_accounts::now(d);
+    Response::State { sessions, quotas, power: Some(d.power_info()), limits, leftovers, claude_accounts, codex_accounts, version: None }
 }
 
 /// Save and stop every session, ready to exit: the next dinod resumes them (`dino stop`).
@@ -5225,6 +5236,7 @@ mod tests {
             limits: vec![],
             leftovers: vec![],
             claude_accounts: None,
+            codex_accounts: None,
             version: None,
         };
         let tag = |fg, ms| shown(&mut state(fg, ms));
@@ -5298,7 +5310,7 @@ mod tests {
     }
 
     /// The user's home folder as the system knows it, whatever `$HOME` says.
-    fn users_home() -> Option<PathBuf> {
+    pub(crate) fn users_home() -> Option<PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         // SAFETY: all zeros is a valid passwd (null pointers, zero ids), filled in below.
         let mut pw: libc::passwd = unsafe { std::mem::zeroed() };

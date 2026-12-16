@@ -99,6 +99,12 @@ user-facing values under **General**, **Terminal**, **Agents**, **Power**, and
   it. Set by **Accounts → Use This Account** or `dino claude-token use-account <n>`; dinod keeps it
   when the app saves the rest of the settings, follows the account when the list is reordered, and
   unsets it when that account is removed.
+- `codex_account` (optional integer, default *unset*, which means account 1): the ChatGPT account
+  Codex's calls go to first, by its number in **Accounts** (account 1 is the one Codex signed in
+  with; the others are Codex logins dino keeps in its own folder). dinod's proxy signs Codex's calls
+  as that account from each session's next turn; while it's at its limit, the accounts after it
+  answer, then the ones before it. Set by **Accounts → Use This Account** or `dino codex-accounts
+  use <n>`; kept, followed and unset as `claude_account` is.
 - `check_updates` (`boolean`, default `true`): check daily for updates and install them automatically
   where dino manages updates. Homebrew installations remain managed by Homebrew. App: **General →
   Updates**.

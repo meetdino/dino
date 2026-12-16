@@ -14,6 +14,7 @@ machine.check_updates
 machine.claude_account
 machine.claude_token.local
 machine.claude_token.ssh
+machine.codex_account
 machine.computer_use
 machine.keep_awake
 machine.lid.enabled

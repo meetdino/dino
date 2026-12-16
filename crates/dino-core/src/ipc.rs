@@ -411,6 +411,21 @@ pub enum Request {
         #[serde(default)]
         order: Vec<u32>,
     },
+    /// Your accounts with `provider`: `claude` (as `ClaudeAccounts`) or `codex` (Codex's ChatGPT
+    /// accounts: account 1 is the login Codex has itself; the others are Codex homes of dinod's).
+    /// The same actions, but for Codex `login` signs in through Codex's own sign-in (its page is the
+    /// sign-in's `url`, for the client to open) and there's no `add` of a token or `login_code`.
+    /// Replies `Accounts`; never with a token.
+    Accounts {
+        provider: String,
+        action: String,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        account: Option<u32>,
+        #[serde(default)]
+        order: Vec<u32>,
+    },
     /// The dino account and settings sync. `action`: `status`, `login` (sign in with GitHub;
     /// `value`: the server, else the configured one), `login_email` (`value`: the address to send a
     /// sign-in link to), `login_device`, `cancel_login`, `resolve` (`value`: `cloud`, `local` or
@@ -607,6 +622,9 @@ pub enum Response {
         /// answers now and which are spent. Absent with one account, and from an older dinod.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claude_accounts: Option<Vec<ClaudeAccountInfo>>,
+        /// Codex's ChatGPT accounts the same way, once it has more than one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_accounts: Option<Vec<AccountInfo>>,
         /// Tags this state for `StateChange`; only in a reply to one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<u64>,
@@ -713,6 +731,10 @@ pub enum Response {
     },
     ClaudeAccounts {
         accounts: ClaudeAccountsInfo,
+    },
+    Accounts {
+        provider: String,
+        accounts: AccountsInfo,
     },
     /// `loading`: dinod is asking the provider now; ask again for what it says.
     Models {
@@ -1262,6 +1284,10 @@ pub struct FallbackInfo {
     pub retry_at: Option<u64>,
     /// Since when, in Unix seconds.
     pub since: u64,
+    /// Answered by another of the user's accounts with the same provider, not a fallback route:
+    /// its number in Settings → Accounts (1 for the agent's own sign-in). Absent from an older dinod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<u32>,
 }
 
 /// What one route answered for a session.

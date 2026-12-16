@@ -586,17 +586,27 @@ pub(crate) fn at_limit(d: &Daemon, l: &LauncherInfo) -> Option<String> {
 
 /// `at_limit`, `routed` saying whether its new sessions talk through dino (Settings → routing).
 pub(crate) fn at_limit_routed(d: &Daemon, l: &LauncherInfo, routed: impl FnOnce() -> bool) -> Option<String> {
-    let accounts = (l.agent_id == "claude").then(|| d.proxy.claude_accounts_now()).flatten().filter(|_| routed());
+    let accounts = match l.agent_id.as_str() {
+        "claude" => d.proxy.claude_accounts_now(),
+        "codex" => d.proxy.codex_accounts_now(),
+        _ => None,
+    }
+    .filter(|_| routed());
     if let Some(accounts) = &accounts
         && let Some(first) = dino_proxy::accounts::all_spent(accounts.iter().map(|(_, l, q, _)| (l.as_ref(), q.as_ref())), now_secs())
     {
         // Which one is back first, by the name the user knows it by.
         let now = now_secs();
         let back = accounts.iter().find(|(_, l, q, _)| dino_proxy::accounts::spent(l.as_ref(), q.as_ref(), now).is_some_and(|s| s.resets_at == first.resets_at));
-        let which = back.map(|(n, _, _, name)| if *n == 1 { crate::claude_accounts::label(1, None) } else { dino_core::ipc::account_label(*n, name.as_deref()) });
+        let which = back.map(|(n, _, _, name)| match (l.agent_id.as_str(), *n) {
+            ("codex", n) => crate::codex_accounts::label(n),
+            (_, 1) => crate::claude_accounts::label(1, None),
+            (_, n) => dino_core::ipc::account_label(n, name.as_deref()),
+        });
         let until = first.resets_at.map(|r| format!(" until {}, when {} resets", clock(r), which.unwrap_or_else(|| "the first".into()))).unwrap_or_default();
         let all = if accounts.len() == 2 { "both".to_string() } else { format!("all {}", accounts.len()) };
-        return Some(format!("{} is at its limit on {all} Claude accounts{until}", l.label));
+        let whose = if l.agent_id == "codex" { "ChatGPT" } else { "Claude" };
+        return Some(format!("{} is at its limit on {all} {whose} accounts{until}", l.label));
     }
     if let Some(spent) = fallbacks::limits(d).into_iter().find(|s| s.agent_id == l.agent_id) {
         let until = spent.resets_at.map(|r| format!(" until {}", clock(r))).unwrap_or_default();
@@ -604,7 +614,7 @@ pub(crate) fn at_limit_routed(d: &Daemon, l: &LauncherInfo, routed: impl FnOnce(
     }
     let provider = match l.agent_id.as_str() {
         // Its own windows say nothing while another account has room.
-        "claude" if accounts.is_some() => return None,
+        "claude" | "codex" if accounts.is_some() => return None,
         "claude" => "anthropic",
         "codex" => "chatgpt",
         _ => return None,

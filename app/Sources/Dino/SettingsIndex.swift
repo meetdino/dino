@@ -312,7 +312,7 @@ extension SettingsEntry {
         // Accounts
         .init(id: "claude-accounts", pane: .claude, title: "Claude accounts", detail: "Sign in with more Claude accounts, name them, and choose the one Claude Code uses. Claude Code switches to the next when one reaches its usage limit.",
               synonyms: ["accounts", "add account", "sign in", "log in", "login", "subscription", "max", "pro", "switch account", "use account", "choose account", "limit", "claude code", "rename", "account name", "email"],
-              keys: ["machine.claude_account"]),
+              keys: ["machine.claude_account", "machine.codex_account"]),
         .init(id: "claude-token", pane: .claude, title: "Claude Code on SSH hosts", detail: "Claude Code on SSH hosts signs in with your first Claude account.",
               synonyms: ["setup-token", "oauth", "ssh", "token", "subscription token"], keys: ["machine.claude_token.ssh", "machine.claude_token.local"]),
 
