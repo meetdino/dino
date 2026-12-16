@@ -702,9 +702,9 @@ final class DinoModel: ObservableObject {
     }
 
     /// Whether the main area has something of its own for a sidebar row: a session's terminal, a
-    /// subagent's conversation, an automation's run. A repo's row, a
-    /// worktree's over its sessions, "Other worktrees" and a worktree in it have none: selected,
-    /// they left the main area empty, so they open and close instead and the session stays.
+    /// subagent's conversation, an automation's run. A repo's row, "Other worktrees" and a
+    /// worktree in it have none: selected, they left the main area empty, so they open and close
+    /// instead and the session stays.
     func showsSomething(_ tag: String) -> Bool {
         if tag.hasPrefix("repo:") || tag.hasPrefix("others:") { return false }
         if tag.hasPrefix("dir:") { return worktree(at: String(tag.dropFirst(4)))?.owner != nil }
