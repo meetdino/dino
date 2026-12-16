@@ -51,7 +51,7 @@ Written by scripts/third-party.py from packaging/licenses/ and Cargo.lock; don't
 - Sparkle 2.10.0, MIT AND BSD-2-Clause AND Zlib. https://github.com/sparkle-project/Sparkle
   The app's updater: Contents/Frameworks/Sparkle.framework. Includes bsdiff, sais-lite, orlp/ed25519 and SUSignatureVerifier, whose notices are in its license.
 
-## Rust crates in the dino binary (192)
+## Rust crates in the dino binary (193)
 
 The dino binary is the dino command and dinod, in Contents/Helpers of the app and alone
 in the CLI tarball.
@@ -100,7 +100,8 @@ in the CLI tarball.
 - filedescriptor 0.8.3, MIT. https://github.com/wezterm/wezterm
 - fnv 1.0.7, Apache-2.0  OR  MIT. https://github.com/servo/rust-fnv
 - foldhash 0.1.5, Zlib. https://github.com/orlp/foldhash
-- form_urlencoded 1.2.2, MIT OR Apache-2.0. https://github.com/servo/rust-url
+- foldhash 0.2.0, Zlib. https://github.com/orlp/foldhash
+- form_urlencoded 1.2.3, MIT OR Apache-2.0. https://github.com/servo/rust-url
 - futures-channel 0.3.34, MIT OR Apache-2.0. https://github.com/rust-lang/futures-rs
 - futures-core 0.3.34, MIT OR Apache-2.0. https://github.com/rust-lang/futures-rs
 - futures-io 0.3.34, MIT OR Apache-2.0. https://github.com/rust-lang/futures-rs
@@ -155,7 +156,7 @@ in the CLI tarball.
 - parking_lot 0.12.5, MIT OR Apache-2.0. https://github.com/Amanieu/parking_lot
 - parking_lot_core 0.9.12, MIT OR Apache-2.0. https://github.com/Amanieu/parking_lot
 - percent-encoding 2.3.2, MIT OR Apache-2.0. https://github.com/servo/rust-url/
-- pin-project-lite 0.2.17, Apache-2.0 OR MIT. https://github.com/taiki-e/pin-project-lite
+- pin-project-lite 0.2.19, Apache-2.0 OR MIT. https://github.com/taiki-e/pin-project-lite
 - polling 3.11.0, Apache-2.0 OR MIT. https://github.com/smol-rs/polling
 - portable-pty 0.9.0, MIT. https://github.com/wezterm/wezterm
 - potential_utf 0.1.6, Unicode-3.0. https://github.com/unicode-org/icu4x
@@ -175,14 +176,14 @@ in the CLI tarball.
 - rustls-native-certs 0.8.4, Apache-2.0 OR ISC OR MIT. https://github.com/rustls/rustls-native-certs
 - rustls-pki-types 1.15.1, MIT OR Apache-2.0. https://github.com/rustls/pki-types
 - rustls-platform-verifier 0.7.1, MIT OR Apache-2.0. https://github.com/rustls/rustls-platform-verifier
-- rustls-webpki 0.103.15, ISC. https://github.com/rustls/webpki
+- rustls-webpki 0.103.16, ISC. https://github.com/rustls/webpki
 - scopeguard 1.2.0, MIT OR Apache-2.0. https://github.com/bluss/scopeguard
 - security-framework 3.7.0, MIT OR Apache-2.0. https://github.com/kornelski/rust-security-framework
 - security-framework-sys 2.17.0, MIT OR Apache-2.0. https://github.com/kornelski/rust-security-framework
-- serde 1.0.229, MIT OR Apache-2.0. https://github.com/serde-rs/serde
-- serde_core 1.0.229, MIT OR Apache-2.0. https://github.com/serde-rs/serde
-- serde_derive 1.0.229, MIT OR Apache-2.0. https://github.com/serde-rs/serde
-- serde_json 1.0.151, MIT OR Apache-2.0. https://github.com/serde-rs/json
+- serde 1.0.230, MIT OR Apache-2.0. https://github.com/serde-rs/serde
+- serde_core 1.0.230, MIT OR Apache-2.0. https://github.com/serde-rs/serde
+- serde_derive 1.0.230, MIT OR Apache-2.0. https://github.com/serde-rs/serde
+- serde_json 1.0.157, MIT OR Apache-2.0. https://github.com/serde-rs/json
 - serde_spanned 1.1.1, MIT OR Apache-2.0. https://github.com/toml-rs/toml
 - serial2 0.2.38, BSD-2-Clause OR Apache-2.0. https://github.com/de-vri-es/serial2-rs
 - sha1 0.11.0, MIT OR Apache-2.0. https://github.com/RustCrypto/hashes
@@ -208,7 +209,7 @@ in the CLI tarball.
 - thiserror-impl 1.0.69, MIT OR Apache-2.0. https://github.com/dtolnay/thiserror
 - thiserror-impl 2.0.21, MIT OR Apache-2.0. https://github.com/dtolnay/thiserror
 - tinystr 0.8.4, Unicode-3.0. https://github.com/unicode-org/icu4x
-- tokio 1.53.2, MIT. https://github.com/tokio-rs/tokio
+- tokio 1.53.3, MIT. https://github.com/tokio-rs/tokio
 - tokio-macros 2.7.2, MIT. https://github.com/tokio-rs/tokio
 - tokio-rustls 0.26.5, MIT OR Apache-2.0. https://github.com/rustls/tokio-rustls
 - tokio-util 0.7.19, MIT. https://github.com/tokio-rs/tokio
@@ -230,13 +231,13 @@ in the CLI tarball.
 - unicode-segmentation 1.13.3, MIT OR Apache-2.0. https://github.com/unicode-rs/unicode-segmentation
 - unicode-width 0.2.2, MIT OR Apache-2.0. https://github.com/unicode-rs/unicode-width
 - untrusted 0.9.0, ISC. https://github.com/briansmith/untrusted
-- url 2.5.8, MIT OR Apache-2.0. https://github.com/servo/rust-url
+- url 2.5.9, MIT OR Apache-2.0. https://github.com/servo/rust-url
 - utf8_iter 1.0.4, Apache-2.0 OR MIT. https://github.com/hsivonen/utf8_iter
 - uuid 1.26.1, Apache-2.0 OR MIT. https://github.com/uuid-rs/uuid
 - vte 0.15.0, Apache-2.0 OR MIT. https://github.com/alacritty/vte
 - want 0.3.1, MIT. https://github.com/seanmonstar/want
 - webpki-roots 0.26.11, CDLA-Permissive-2.0. https://github.com/rustls/webpki-roots
-- webpki-roots 1.0.9, CDLA-Permissive-2.0. https://github.com/rustls/webpki-roots
+- webpki-roots 1.0.10, CDLA-Permissive-2.0. https://github.com/rustls/webpki-roots
 - winnow 1.0.4, MIT. https://github.com/winnow-rs/winnow
 - writeable 0.6.4, Unicode-3.0. https://github.com/unicode-org/icu4x
 - yoke 0.8.3, Unicode-3.0. https://github.com/unicode-org/icu4x
@@ -1183,7 +1184,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ### Community Data License Agreement Permissive 2.0
 
-Used by webpki-roots 0.26.11, webpki-roots 1.0.9.
+Used by webpki-roots 0.26.11, webpki-roots 1.0.10.
 
 ```text
 # Community Data License Agreement - Permissive - Version 2.0
@@ -2283,7 +2284,7 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ### ISC License
 
-Used by rustls-webpki 0.103.15.
+Used by rustls-webpki 0.103.16.
 
 ```text
 Except as otherwise noted, this project is licensed under the following
@@ -2506,7 +2507,7 @@ SOFTWARE.
 
 ### MIT License
 
-Used by form_urlencoded 1.2.2.
+Used by form_urlencoded 1.2.3.
 
 ```text
 Copyright (c) 2013-2016 The rust-url developers
@@ -2538,7 +2539,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License
 
-Used by idna 1.1.0, percent-encoding 2.3.2, url 2.5.8.
+Used by idna 1.1.0, percent-encoding 2.3.2, url 2.5.9.
 
 ```text
 Copyright (c) 2013-2025 The rust-url developers
@@ -5158,7 +5159,7 @@ SOFTWARE.
 
 ### MIT License
 
-Used by tokio 1.53.2, tokio-util 0.7.19.
+Used by tokio 1.53.3, tokio-util 0.7.19.
 
 ```text
 MIT License
@@ -5186,7 +5187,7 @@ SOFTWARE.
 
 ### MIT License
 
-Used by anyhow 1.0.104, atomic-waker 1.1.2, displaydoc 0.2.7, home 0.5.12, itoa 1.0.18, linux-raw-sys 0.12.1, once_cell 1.21.4, pin-project-lite 0.2.17, polling 3.11.0, proc-macro2 1.0.107, quote 1.0.47, rustix 1.1.5, rustix-openpty 0.2.0, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.151, syn 2.0.119, syn 3.0.6, thiserror 1.0.69, thiserror 2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, unicode-ident 1.0.26, zmij 1.0.23.
+Used by anyhow 1.0.104, atomic-waker 1.1.2, displaydoc 0.2.7, home 0.5.12, itoa 1.0.18, linux-raw-sys 0.12.1, once_cell 1.21.4, pin-project-lite 0.2.19, polling 3.11.0, proc-macro2 1.0.107, quote 1.0.47, rustix 1.1.5, rustix-openpty 0.2.0, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, syn 2.0.119, syn 3.0.6, thiserror 1.0.69, thiserror 2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, unicode-ident 1.0.26, zmij 1.0.23.
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -7062,7 +7063,7 @@ PERFORMANCE OF THIS SOFTWARE.
 
 ### zlib License
 
-Used by foldhash 0.1.5.
+Used by foldhash 0.1.5, foldhash 0.2.0.
 
 ```text
 Copyright (c) 2024 Orson Peters
