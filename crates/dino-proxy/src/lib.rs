@@ -1353,6 +1353,9 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
     }
     // The account the call was first sent as: another answering it (see below) mixes accounts.
     let sent_as = account.clone();
+    if codex {
+        log(format_args!("{session} {provider} /{rest} sent as {} ({} other account(s) known to the proxy)", name_of(&account), accounts.len()));
+    }
     let chain = api.and_then(|_| st.chains.read().unwrap().get(&session).cloned());
     let query_ref = query.as_str();
     // The chain was asked already, and nothing in it answered: not again for the same call.
@@ -1460,6 +1463,9 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
             Ok(t) => t,
             Err(e) => return upstream_error(e),
         };
+        if codex {
+            log(format_args!("{session} {provider} /{rest} refused as {} ({} other account(s) known): {}", name_of(&account), accounts.len(), refusal_shape(status.as_u16(), &headers, &text)));
+        }
         // With every Claude account spent, the refusal of the one back first (see below).
         let mut first_back: Option<Refusal> = None;
         resp = 'retry: {
@@ -1516,7 +1522,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                         Ok(r) => {
                             let (s2, h2) = (r.status(), r.headers().clone());
                             let t2 = read_capped(r, MAX_BODY).await.unwrap_or_default();
-                            log(format_args!("{session} {next_name} -> {s2}"));
+                            log(format_args!("{session} {next_name} -> {}", refusal_shape(s2.as_u16(), &h2, &t2)));
                             record_quota(&st.stats, &quota_key(&provider, next.as_ref().map(|a| a.key.as_str())), &h2);
                             if let Some(tr) = fallback::classify(s2.as_u16(), &h2, &t2).or_else(|| accounts::refused(s2.as_u16(), codex && next.is_some())) {
                                 st.stats.mark_limited(&next_key, &next_name, &tr);
@@ -2233,10 +2239,36 @@ fn record_subagent(stats: &Stats, session: &str, event: &str, v: &Value) {
     });
 }
 
-/// Append a line to `$DINO_PROXY_LOG`, if set. Debugging aid.
+/// What a refusal looked like, for the log: its status, its content type, whether its body was a
+/// stream or JSON, its error's `type` and `code` wherever ChatGPT and the others put them, and
+/// what dino made of it. Never more of the body.
+fn refusal_shape(status: u16, headers: &HeaderMap, body: &[u8]) -> String {
+    let ct = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("none");
+    let text = String::from_utf8_lossy(&body[..body.len().min(4096)]);
+    let shape = if text.trim_start().starts_with("event:") || text.trim_start().starts_with("data:") {
+        "stream"
+    } else if serde_json::from_slice::<Value>(body).is_ok() {
+        "json"
+    } else {
+        "other"
+    };
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let field = |k: &str| [&v, &v["error"], &v["error"]["error"], &v["detail"]].iter().find_map(|e| e[k].as_str().map(String::from)).unwrap_or_else(|| "-".into());
+    let found = fallback::classify(status, headers, body).map_or_else(|| "not a limit".to_string(), |t| format!("{} (resets {:?})", t.kind.word(), t.resets_at));
+    format!("{status}, {ct}, {shape}, type {}, code {}: {found}", field("type"), field("code"))
+}
+
+/// Append a line to `$DINO_PROXY_LOG`, if set; else, with `DINO_PROXY_LOG_HEADERS` set, to
+/// dinod's own log (its standard error). Debugging aid: never a token, a request's headers or its
+/// body.
 pub(crate) fn log(line: std::fmt::Arguments<'_>) {
     use std::io::Write;
-    let Some(path) = std::env::var_os("DINO_PROXY_LOG") else { return };
+    let Some(path) = std::env::var_os("DINO_PROXY_LOG") else {
+        if std::env::var_os("DINO_PROXY_LOG_HEADERS").is_some() {
+            eprintln!("dinod proxy: {line}");
+        }
+        return;
+    };
     // One write per line so concurrent requests don't interleave.
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(format!("{line}\n").as_bytes());
