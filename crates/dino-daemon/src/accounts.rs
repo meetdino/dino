@@ -27,7 +27,8 @@ pub(crate) struct Row {
 pub(crate) fn rows(accounts: Vec<Row>, first: Option<u32>) -> Vec<AccountInfo> {
     let first = first.filter(|c| accounts.iter().any(|a| a.number == *c)).or(accounts.first().map(|a| a.number)).unwrap_or(1);
     let at = accounts.iter().position(|a| a.number == first).unwrap_or(0);
-    let answering = accounts[at..].iter().chain(&accounts[..at]).find(|a| a.spent.is_none() && !a.signed_out).map(|a| a.number);
+    // One at the limit of one model alone still answers its others (see `Limited::model`).
+    let answering = accounts[at..].iter().chain(&accounts[..at]).find(|a| a.spent.as_ref().is_none_or(|l| l.model.is_some()) && !a.signed_out).map(|a| a.number);
     accounts
         .into_iter()
         .map(|a| AccountInfo {

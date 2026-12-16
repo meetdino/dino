@@ -250,6 +250,8 @@ fn rows(accounts: impl Iterator<Item = (u32, Option<Limited>, Option<Quota>, Opt
     let accounts = accounts
         .map(|(number, spent, quota, name)| {
             let me = me.as_ref().filter(|_| number == 1);
+            // At the limit of one model alone: said as what it didn't answer, and it isn't spent.
+            let trouble = spent.as_ref().and_then(|l| l.model.as_ref()).map(|m| format!("{m} calls, at that model's limit; its other models still answer"));
             Row {
                 number,
                 spent,
@@ -258,7 +260,7 @@ fn rows(accounts: impl Iterator<Item = (u32, Option<Limited>, Option<Quota>, Opt
                 email: me.and_then(|m| m.email.clone()),
                 plan: me.and_then(|m| m.plan.clone()),
                 signed_out: false,
-                trouble: None,
+                trouble,
             }
         })
         .collect();
@@ -486,6 +488,25 @@ mod tests {
         assert_eq!(same("org-new", others(), || None), None);
         // Claude Code isn't asked when another account matched already.
         assert_eq!(same("org-b", others(), || panic!("asked")), Some(2));
+    }
+
+    /// An account at the limit of one model alone (see `Limited::model`) still answers, for its
+    /// other models, and its row says which model's calls it doesn't; one spent itself doesn't.
+    #[test]
+    fn an_account_at_one_models_limit_is_listed_as_answering() {
+        let at = crate::now_secs();
+        let mark = |model: Option<&str>| Limited {
+            name: "Claude".into(),
+            kind: dino_proxy::fallback::Kind::Quota,
+            said: "spent".into(),
+            resets_at: Some(at + 3600),
+            retry_at: at + 900,
+            model: model.map(String::from),
+        };
+        let list = rows(vec![(1, Some(mark(None)), None, None), (2, Some(mark(Some("claude-fable-5-2"))), None, Some("two".to_string()))].into_iter(), None);
+        assert_eq!((list[0].answering, list[0].spent, list[0].trouble.as_deref()), (false, true, None));
+        assert_eq!((list[1].answering, list[1].spent, list[1].retry_at), (true, false, Some(at + 900)));
+        assert_eq!(list[1].trouble.as_deref(), Some("claude-fable-5-2 calls, at that model's limit; its other models still answer"));
     }
 
     /// Signing in to an account that's here already leaves no trace, not even for a moment: while

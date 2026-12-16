@@ -5528,7 +5528,7 @@ mod tests {
         let kept = || Settings::load().machine.claude_account;
         let spent = |d: &Daemon, key: &str, name: &str| {
             let at = now_secs() + 3600;
-            let l = dino_proxy::fallback::Limited { name: name.into(), kind: dino_proxy::fallback::Kind::Quota, said: "spent".into(), resets_at: Some(at), retry_at: at };
+            let l = dino_proxy::fallback::Limited { name: name.into(), kind: dino_proxy::fallback::Kind::Quota, said: "spent".into(), resets_at: Some(at), retry_at: at, model: None };
             d.proxy.stats.limited.lock().unwrap().insert(key.into(), l);
         };
         for t in [a, b, c] {
@@ -6865,7 +6865,7 @@ while (sysread(STDIN, my $c, 1)) {
         let resets = now_secs() + 3600;
         let t = dino_proxy::fallback::Trigger { kind: dino_proxy::fallback::Kind::Quota, resets_at: Some(resets), said: "would exceed your account's rate limit".into() };
         let mut limited = d.proxy.stats.limited.lock().unwrap();
-        limited.insert("anthropic#1".into(), dino_proxy::fallback::Limited { name: "Claude".into(), kind: t.kind, said: t.said, resets_at: t.resets_at, retry_at: resets });
+        limited.insert("anthropic#1".into(), dino_proxy::fallback::Limited { name: "Claude".into(), kind: t.kind, said: t.said, resets_at: t.resets_at, retry_at: resets, model: None });
         drop(limited);
         let limits = fallbacks::limits(&d);
         assert_eq!(limits.len(), 1);
@@ -6941,7 +6941,7 @@ while (sysread(STDIN, my $c, 1)) {
             .limited
             .lock()
             .unwrap()
-            .insert("anthropic#own".into(), Limited { name: "Claude".into(), kind: Kind::Quota, said: "spent".into(), resets_at: Some(now + 7200), retry_at: now + 7200 });
+            .insert("anthropic#own".into(), Limited { name: "Claude".into(), kind: Kind::Quota, said: "spent".into(), resets_at: Some(now + 7200), retry_at: now + 7200, model: None });
         d.fallback_seen.lock().unwrap().add("claude", "anthropic#own");
         assert_eq!(at(true), None);
         assert!(fallbacks::limits(&d).is_empty(), "nor do new sessions start with another agent");
@@ -6969,7 +6969,7 @@ while (sysread(STDIN, my $c, 1)) {
             .limited
             .lock()
             .unwrap()
-            .insert(key.clone(), Limited { name: "Claude account 2".into(), kind: Kind::Quota, said: "spent".into(), resets_at: Some(sooner), retry_at: sooner });
+            .insert(key.clone(), Limited { name: "Claude account 2".into(), kind: Kind::Quota, said: "spent".into(), resets_at: Some(sooner), retry_at: sooner, model: None });
         assert_eq!(at(true), Some(all));
         // Merely down isn't spent.
         d.proxy.stats.limited.lock().unwrap().get_mut(&key).unwrap().kind = Kind::Outage;
