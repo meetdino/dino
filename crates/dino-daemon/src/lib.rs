@@ -2161,6 +2161,37 @@ fn shell_agent_settings(id: &str) -> PathBuf {
     session_files(id).join("claude-hooks.json")
 }
 
+/// The variable a dino shell's integration reads for the arguments a Codex typed there runs with
+/// (`dino-agents.*`); the proxy's key is beside them, in `codex-key`.
+const SHELL_CODEX_ENV: &str = "DINO_CODEX_ARGS";
+
+/// The arguments a Codex typed into shell `id` runs with, one a line: dino's proxy, as a Codex
+/// dino starts gets them (see `shell_codex`).
+fn shell_codex_args(id: &str) -> PathBuf {
+    session_files(id).join("codex-args")
+}
+
+/// What a Codex typed into shell `id` is run with to go through dino's proxy, as a Codex dino
+/// starts is: the same arguments (`Agent::wiring`), and the proxy's key, which goes in its
+/// environment. `None`, so it runs as it is: routing off, an OPENAI_BASE_URL of the user's, an
+/// API-key login (which a Codex dino starts sends through dino's own API route; one typed keeps
+/// going where it goes), or a provider of the user's own in Codex's config, which wins.
+fn shell_codex(d: &Daemon, id: &str, settings: &Settings) -> Option<(Vec<String>, String)> {
+    let (_, args) = dino_core::agent::agent("codex")?.wiring(settings.routing.proxy, &|p| d.proxy.header_base_url(id, p), None);
+    let signed_in_with_chatgpt = args.iter().any(|a| a.contains(&format!("{}/codex", d.proxy.header_base_url(id, "chatgpt"))));
+    (signed_in_with_chatgpt && !codex_provider_of_their_own()).then(|| (args, d.proxy.secret().to_string()))
+}
+
+/// The user's Codex config names a provider or a base URL of its own (at its top level).
+fn codex_provider_of_their_own() -> bool {
+    let config = std::fs::read_to_string(dino_core::models::codex_home().join("config.toml")).unwrap_or_default();
+    config.lines().map(str::trim).take_while(|l| !l.starts_with('[')).any(|l| {
+        ["model_provider", "openai_base_url", "chatgpt_base_url"]
+            .iter()
+            .any(|k| l.trim_start_matches(['"', '\'']).strip_prefix(k).is_some_and(|r| r.trim_start_matches(['"', '\'']).trim_start().starts_with('=')))
+    })
+}
+
 /// "Keep as terminal" for shell `id`: agents typed there stay plain processes.
 fn keep_terminal_mark(id: &str) -> PathBuf {
     session_files(id).join("keep-terminal")
@@ -2181,9 +2212,27 @@ fn sync_shell_agents(d: &Daemon, s: &Session, settings: &Settings) {
     let path = shell_agent_settings(&s.id);
     let here = shell_folder(s);
     SHELL_FOLDERS.lock().unwrap().get_or_insert_default().insert(s.id.clone(), here.clone());
+    let codex_args = shell_codex_args(&s.id);
     if !typed::followed(settings, &s.id) {
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&codex_args);
+        let _ = std::fs::remove_file(session_files(&s.id).join("codex-key"));
         return;
+    }
+    // A Codex typed there: through the proxy, as one dino starts.
+    match shell_codex(d, &s.id, settings) {
+        Some((args, key)) => {
+            let wrote = private_dir(&session_files(&s.id))
+                .and_then(|_| write_private(&session_files(&s.id).join("codex-key"), key.as_bytes()))
+                .and_then(|_| write_private(&codex_args, args.join("\n").as_bytes()));
+            if let Err(e) = wrote {
+                eprintln!("dinod: shell {}: couldn't write what a Codex typed there runs with ({e})", s.id);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(&codex_args);
+            let _ = std::fs::remove_file(session_files(&s.id).join("codex-key"));
+        }
     }
     let config = session_claude_config(&repo_env(settings, &here), &s.account);
     let status_line = std::env::current_exe().ok().and_then(|dino| dino_core::statusline::shell_wrapper(&here, config.as_deref(), &dino, &path));
@@ -2315,6 +2364,7 @@ fn local_spec(
         // Where the shell integration finds the settings that make an agent typed here report to
         // this session (see `sync_shell_agents`); it reads the file each time, so it can come and go.
         env.insert(SHELL_AGENT_ENV.into(), shell_agent_settings(id).display().to_string());
+        env.insert(SHELL_CODEX_ENV.into(), shell_codex_args(id).display().to_string());
     } else {
         // Nothing there to hand it to an agent.
         env.remove(dino_core::SHELL_CLAUDE_BASE_URL);
@@ -7063,6 +7113,63 @@ while (sysread(STDIN, my $c, 1)) {
         let script = format!("#!/bin/bash\necho \"$@\" >> '{}'\nexec 3>>'{}'\nexec -a codex /bin/sleep 600\n", dir.join("runs").display(), rollout.display());
         std::fs::write(bin.join("codex"), script).unwrap();
         std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A Codex typed into a dino shell, signed in with ChatGPT, runs through dino's proxy with the
+    /// arguments a Codex dino starts gets, the proxy's key in its environment and not on its
+    /// command line; with a provider of the user's own in Codex's config, or with shell agents
+    /// off, dinod writes nothing for it and it runs as typed.
+    #[test]
+    fn a_codex_typed_in_a_shell_runs_through_dinos_proxy() {
+        use std::os::unix::fs::PermissionsExt;
+        let _one = claude_accounts_lock();
+        let dir = test_home().join("typed-codex-proxy");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        // Writes what it was run with, and whether the key came in its environment.
+        std::fs::write(dir.join("bin/codex"), format!("#!/bin/sh\necho \"$* key=${{DINO_PROXY_KEY:+set}}\" >> '{}'\n", dir.join("runs").display())).unwrap();
+        std::fs::set_permissions(dir.join("bin/codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Codex signed in with ChatGPT, in this test's own home.
+        let codex_home = dino_core::models::codex_home();
+        let yours = users_home().map(|h| h.join(".codex"));
+        assert!(yours.is_none_or(|y| codex_home != y), "never your own Codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(codex_home.join("auth.json"), r#"{"OPENAI_API_KEY":null,"auth_mode":"chatgpt","tokens":{}}"#).unwrap();
+        let _ = std::fs::remove_file(codex_home.join("config.toml"));
+        let runs = || std::fs::read_to_string(dir.join("runs")).unwrap_or_default();
+        // bash, which dino's shell integration loads into (macOS's /bin/sh, the other tests' shell,
+        // isn't given it).
+        let d = test_daemon(vec![LauncherInfo { program: "/bin/bash".into(), ..shell() }]);
+        let id = own_shell(&d, "9605", &dir);
+        let s = session(&d, &id);
+        let args = std::fs::read_to_string(shell_codex_args(&id)).expect("written for it");
+        let base = d.proxy.header_base_url(&id, "chatgpt");
+        assert!(args.lines().any(|l| l == "model_provider=\"dino\"") && args.contains(&format!("{base}/codex")), "{args}");
+        assert_eq!(std::fs::read_to_string(session_files(&id).join("codex-key")).unwrap(), d.proxy.secret());
+        for f in [shell_codex_args(&id), session_files(&id).join("codex-key")] {
+            assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600, "only its user's");
+        }
+        s.pane.write(format!("PATH='{}':\"$PATH\"; export PATH\rcodex hi\r", dir.join("bin").display()).into_bytes());
+        wait_for("it ran", || runs().contains("hi"));
+        let ran = runs();
+        assert!(ran.contains(&format!("{base}/codex")) && ran.contains("model_provider=\"dino\"") && ran.trim_end().ends_with("hi key=set"), "through dino's proxy: {ran}");
+        assert!(!ran.contains(d.proxy.secret()), "the key not on its command line");
+
+        // A provider of the user's own in Codex's config: theirs.
+        std::fs::write(codex_home.join("config.toml"), "model_provider = \"mine\"\n[model_providers.mine]\nbase_url = \"http://mine\"\n").unwrap();
+        sync_shell_agents(&d, &s, &Settings::load());
+        assert!(!shell_codex_args(&id).exists());
+        std::fs::remove_file(codex_home.join("config.toml")).unwrap();
+        sync_shell_agents(&d, &s, &Settings::load());
+        assert!(shell_codex_args(&id).exists());
+        // Shell agents off: nothing.
+        let mut off = Settings::load();
+        off.machine.shell_agents = false;
+        sync_shell_agents(&d, &s, &off);
+        assert!(!shell_codex_args(&id).exists() && !session_files(&id).join("codex-key").exists(), "its key goes with it");
+        kill(&d, &id);
+        let _ = std::fs::remove_file(codex_home.join("auth.json"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An agent typed into a dino shell is that session's agent: its controls from what it was
