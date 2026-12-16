@@ -91,14 +91,13 @@ fn home_in(env: &[String], cwd: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
 
 /// `rollout_path` of conversation `id`, begun at `at`, with Codex's rollouts kept in `root`.
 fn rollout_in(root: &Path, id: &str, at: u64) -> Option<PathBuf> {
-    let suffix = format!("-{id}.jsonl");
     // Its folder is the day it began on this Mac's clock; a clock changed since, the day either side.
     let mut days: Vec<PathBuf> = [at, at.saturating_sub(86_400), at + 86_400].into_iter().filter_map(|t| day_dir(root, t)).collect();
     days.dedup();
     days.iter()
         .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
         .map(|e| e.path())
-        .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&suffix)))
+        .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| history::is_rollout_of(n, id)))
 }
 
 /// The conversation `codex resume <id>` names among `args` (after the program), options before it.
@@ -498,6 +497,13 @@ impl Agent for Codex {
     }
 
     fn session_args(&self, session: &mut Option<String>, _restoring: bool) -> (Vec<String>, Vec<String>) {
+        // Saved by a rollout's second id (`history::conversation_of_second_id`): the one it is.
+        if let Some(id) = session.as_mut()
+            && rollout_path(&models::codex_home(), id).is_none()
+            && let Some(real) = history::conversation_of_second_id(&models::codex_home(), id)
+        {
+            *id = real;
+        }
         let (before, mut after) = match session {
             Some(id) => (vec!["resume".to_string()], vec![id.clone()]),
             None => (vec![], vec![]),

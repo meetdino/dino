@@ -368,11 +368,32 @@ fn codex_rollouts_in(codex_home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Session id from a rollout filename: `rollout-<timestamp>-<uuid>.jsonl`.
+/// Session id from a rollout filename (see [`rollout_name_id`]).
 pub fn rollout_id(p: &Path) -> Option<String> {
-    let stem = p.file_stem()?.to_str()?;
-    let id = stem.get(stem.len().checked_sub(36)?..)?;
-    (id.len() == 36 && id.chars().filter(|&c| c == '-').count() == 4).then(|| id.to_string())
+    rollout_name_id(p.file_name()?.to_str()?)
+}
+
+/// The conversation a rollout file name is: `rollout-<time>-<id>.jsonl`, and also
+/// `rollout-<time>-<id>_<another id>.jsonl` (Codex 0.177.4 writes that too): the id after the
+/// time, which `codex resume` takes, not whatever the name ends with.
+pub fn rollout_name_id(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    // <time> is YYYY-MM-DDTHH-MM-SS.
+    let id = rest.get(20..56)?;
+    let shaped = rest.as_bytes().get(19) == Some(&b'-') && id.chars().filter(|&c| c == '-').count() == 4 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    (shaped && matches!(rest.as_bytes().get(56), None | Some(b'_'))).then(|| id.to_string())
+}
+
+/// File name `name` is conversation `id`'s rollout.
+pub fn is_rollout_of(name: &str, id: &str) -> bool {
+    rollout_name_id(name).is_some_and(|r| r == id)
+}
+
+/// The conversation whose rollout in Codex home `home` carries `other` as its second id
+/// (`rollout-<time>-<id>_<other>.jsonl`): dino once took that for the conversation's own id.
+pub fn conversation_of_second_id(home: &Path, other: &str) -> Option<String> {
+    let tail = format!("_{other}.jsonl");
+    codex_rollouts_in(home).into_iter().find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&tail))).and_then(|p| rollout_id(&p))
 }
 
 /// Thread names from `session_index.jsonl` (what Codex lists) in the Codex home the Codexes dino
@@ -755,10 +776,27 @@ mod tests {
         assert_eq!(codex_meta_in(&jsonl), Meta { title: Some("add a dark mode".into()), cwd: Some("/r".into()), hidden: false });
     }
 
+    /// A rollout's conversation is the id after its time, in both names Codex writes; and a
+    /// conversation's rollout is found by it in both.
     #[test]
     fn rollout_ids() {
         let p = Path::new("/x/rollout-2026-09-28T14-16-05-01a0e93b-2fcf-7a20-8efb-916be31ad524.jsonl");
         assert_eq!(rollout_id(p).as_deref(), Some("01a0e93b-2fcf-7a20-8efb-916be31ad524"));
+        let two = "rollout-2026-12-15T08-38-25-01a27238-5d91-7130-92a7-f3f932a8bc4f_01a27a91-cfac-76a2-91a9-70dcdb9101ba.jsonl";
+        assert_eq!(rollout_name_id(two).as_deref(), Some("01a27238-5d91-7130-92a7-f3f932a8bc4f"), "the id after the time, not the last one");
+        assert!(is_rollout_of(two, "01a27238-5d91-7130-92a7-f3f932a8bc4f") && !is_rollout_of(two, "01a27a91-cfac-76a2-91a9-70dcdb9101ba"));
+        assert!(is_rollout_of(p.file_name().unwrap().to_str().unwrap(), "01a0e93b-2fcf-7a20-8efb-916be31ad524"));
+        for not in ["rollout-x.jsonl", "notes.jsonl", "rollout-2026-09-28T14-16-05-01a0e93b-2fcf-7a20-8efb-916be31ad524x.jsonl"] {
+            assert_eq!(rollout_name_id(not), None, "{not}");
+        }
+        // A conversation saved by its second id: the one it is, found by that.
+        let home = std::env::temp_dir().join(format!("dino-second-id-{}", std::process::id()));
+        let day = home.join("sessions/2026/12/15");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join(two), "").unwrap();
+        assert_eq!(conversation_of_second_id(&home, "01a27a91-cfac-76a2-91a9-70dcdb9101ba").as_deref(), Some("01a27238-5d91-7130-92a7-f3f932a8bc4f"));
+        assert_eq!(conversation_of_second_id(&home, "01a27238-5d91-7130-92a7-f3f932a8bc4f"), None);
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]
