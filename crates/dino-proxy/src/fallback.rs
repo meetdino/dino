@@ -49,6 +49,9 @@ pub enum Kind {
     /// The account can't be used at all: a Claude subscription whose organization turned off
     /// Claude Code (subscription sign-ins) for it. Nothing resets it; its admin turns it back on.
     TurnedOff,
+    /// Another of the agent's accounts whose sign-in was refused (401): nothing resets it; dinod
+    /// renewing its login, or the user signing in to it again, does (`Proxy::signed_in`).
+    SignedOut,
 }
 
 impl Kind {
@@ -58,6 +61,7 @@ impl Kind {
             Kind::Balance => "balance",
             Kind::Outage => "outage",
             Kind::TurnedOff => "turned off",
+            Kind::SignedOut => "signed out",
         }
     }
 }
@@ -115,6 +119,9 @@ pub const RETRY_OUTAGE: u64 = 5 * 60;
 /// How long an account turned off by its organization is left alone: then one real call finds out
 /// whether it's back, and Anthropic sees one refused request in that time, not a check of its own.
 pub const RETRY_TURNED_OFF: u64 = 6 * 3600;
+/// How long an account whose sign-in was refused is left alone, unless its login is renewed or
+/// signed in to again before (which ends it at once).
+pub const RETRY_SIGNED_OUT: u64 = 24 * 3600;
 /// Server errors in a row (the agent's own retries among them) that make a route down.
 pub const OUTAGE_AFTER: u32 = 3;
 /// Further apart than this, failures aren't "in a row".
@@ -326,6 +333,7 @@ pub(crate) fn retry_at(t: &Trigger) -> u64 {
     match (t.kind, t.resets_at) {
         (Kind::Outage, _) => now + RETRY_OUTAGE,
         (Kind::TurnedOff, _) => now + RETRY_TURNED_OFF,
+        (Kind::SignedOut, _) => now + RETRY_SIGNED_OUT,
         (_, Some(at)) if at > now => at,
         _ => now + RETRY_UNKNOWN,
     }
@@ -376,6 +384,20 @@ pub(crate) fn for_step(body: &[u8], api: Api, model: &str) -> Option<Bytes> {
         Api::Chat => {}
     }
     serde_json::to_vec(&v).ok().map(Bytes::from)
+}
+
+/// A Responses request (Codex's) without the encrypted reasoning of its earlier answers, for
+/// another of the agent's accounts than the one that wrote it: OpenAI may let only the account
+/// (organization) that encrypted it read it back. Reasoning is optional context, so the
+/// conversation goes on without it. Codex's compaction output is left as it is: it holds the
+/// conversation's history. `None`: nothing to take out.
+pub(crate) fn without_encrypted_reasoning(body: &[u8]) -> Option<Bytes> {
+    memchr::memmem::find(body, b"encrypted_content")?;
+    let mut v: Value = serde_json::from_slice(body).ok()?;
+    let items = v.get_mut("input").and_then(Value::as_array_mut)?;
+    let before = items.len();
+    items.retain(|i| !(i["type"] == "reasoning" && i["encrypted_content"].is_string()));
+    (items.len() != before).then(|| serde_json::to_vec(&v).ok().map(Bytes::from)).flatten()
 }
 
 /// The request as the first route takes it again after a fallback answered part of the

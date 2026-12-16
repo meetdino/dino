@@ -187,6 +187,32 @@ pub fn refresh_if_due(token_url: &str, keys: &std::collections::HashMap<String, 
     Ok(Some(t))
 }
 
+/// Keep `t`, a refresh of the sign-in whose refresh token was `old`, unless that sign-in went in the
+/// meantime (signed out, or signed in again): a refresh that finishes after the person signed out
+/// never signs them back in. Whether it was kept.
+pub fn keep_refreshed(old: &str, t: &Tokens) -> anyhow::Result<bool> {
+    still(old, || t.keys().into_iter().map(|(k, v)| (k.to_string(), Some(v))).collect())
+}
+
+/// Sign out the sign-in whose refresh token is `old`, OpenAI having turned its refresh down; one
+/// made since stays. Whether it was signed out.
+pub fn forget_refused(old: &str) -> anyhow::Result<bool> {
+    still(old, || SIGNED_IN.iter().map(|k| (k.to_string(), None)).collect())
+}
+
+/// `changes` to dino's key store, made only while the sign-in's refresh token is still `old`.
+fn still(old: &str, changes: impl FnOnce() -> Vec<(String, Option<String>)>) -> anyhow::Result<bool> {
+    let mut made = false;
+    dino_core::settings::update_keys(|keys| {
+        if keys.get(REFRESH_KEY).map(String::as_str) != Some(old) {
+            return vec![];
+        }
+        made = true;
+        changes()
+    })?;
+    Ok(made)
+}
+
 /// OpenAI turned the request down (not a network hiccup): the sign-in is over.
 #[derive(Debug)]
 pub struct Refused(pub String);
@@ -396,6 +422,32 @@ mod tests {
         let page = http().get(format!("http://127.0.0.1:{port}/auth/callback?error=access_denied")).send().unwrap().text().unwrap();
         assert!(page.contains("isn't signed in"));
         assert!(saved.recv_timeout(Duration::from_millis(500)).is_err());
+    }
+
+    /// The person signs out while a refresh is on its way: what it brings back is dropped, not kept,
+    /// which would have signed them in again. A refresh OpenAI turned down signs out only the
+    /// sign-in it was for, not one made since.
+    #[test]
+    fn a_refresh_after_signing_out_keeps_nothing() {
+        let _one = crate::tests::claude_accounts_lock();
+        let _d = crate::tests::shell_daemon_for_accounts();
+        let t = Tokens { access: "at-2".into(), refresh: "rt-2".into(), client_id: "oaiapp_dino".into(), expires_at: now() + 3600, plan: true };
+        let signed_in = Tokens { refresh: "rt-1".into(), access: "at-1".into(), ..t.clone() };
+        let set = |t: &Tokens| dino_core::settings::set_keys(&t.keys().iter().map(|(k, v)| (*k, Some(v.as_str()))).collect::<Vec<_>>()).unwrap();
+        set(&signed_in);
+        // Signed out meanwhile.
+        dino_core::settings::set_keys(&SIGNED_IN.map(|k| (k, None))).unwrap();
+        assert!(!keep_refreshed("rt-1", &t).unwrap());
+        assert_eq!(status(&dino_core::load_keys()), None, "still signed out");
+        // Still signed in: kept.
+        set(&signed_in);
+        assert!(keep_refreshed("rt-1", &t).unwrap());
+        assert_eq!(dino_core::load_keys().get(REFRESH_KEY).map(String::as_str), Some("rt-2"));
+        // Turned down for a sign-in that's gone: the one made since stays.
+        assert!(!forget_refused("rt-1").unwrap());
+        assert_eq!(status(&dino_core::load_keys()), Some(true));
+        assert!(forget_refused("rt-2").unwrap());
+        assert_eq!(status(&dino_core::load_keys()), None);
     }
 
     #[test]

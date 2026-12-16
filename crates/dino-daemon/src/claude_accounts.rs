@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 
 use dino_core::account_store as store;
 use dino_core::claude_token as token;
-use dino_core::ipc::{ClaudeAccountInfo, ClaudeAccountsInfo, WindowInfo};
+use dino_core::ipc::{ClaudeAccountInfo, ClaudeAccountsInfo};
 use dino_core::settings::Settings;
 use dino_proxy::Quota;
 use dino_proxy::fallback::Limited;
 
 use crate::Daemon;
+use crate::accounts::{self, Row, tidy};
 use crate::claude_login::{self, Checked, OwnLogin};
 
 /// The proxy session the check's call goes through: no session of the user's.
@@ -245,30 +246,23 @@ pub(crate) fn now(d: &Daemon) -> Option<Vec<ClaudeAccountInfo>> {
 /// the one `chosen` (else account 1) on, then from the top. Named as the user named it; account 1
 /// (`name` `None`) by its own, or else its email.
 fn rows(accounts: impl Iterator<Item = (u32, Option<Limited>, Option<Quota>, Option<String>)>, chosen: Option<u32>) -> Vec<ClaudeAccountInfo> {
-    let accounts: Vec<_> = accounts.collect();
-    let first = chosen.filter(|c| accounts.iter().any(|a| a.0 == *c)).unwrap_or(1);
-    let at = accounts.iter().position(|a| a.0 == first).unwrap_or(0);
-    let answering = accounts[at..].iter().chain(&accounts[..at]).find(|a| a.1.is_none()).map(|a| a.0);
     let me = own();
-    accounts
-        .into_iter()
+    let accounts = accounts
         .map(|(number, spent, quota, name)| {
             let me = me.as_ref().filter(|_| number == 1);
-            ClaudeAccountInfo {
+            Row {
+                number,
+                spent,
+                quota,
                 name: if number == 1 { self::name(1, None) } else { name },
                 email: me.and_then(|m| m.email.clone()),
                 plan: me.and_then(|m| m.plan.clone()),
-                number,
-                answering: Some(number) == answering,
-                chosen: number == first,
-                spent: spent.is_some(),
-                turned_off: spent.as_ref().is_some_and(|l| l.kind == dino_proxy::fallback::Kind::TurnedOff),
-                resets_at: spent.as_ref().and_then(|l| l.resets_at),
-                retry_at: spent.as_ref().map(|l| l.retry_at),
-                windows: quota.map(|q| q.windows.into_iter().map(|(name, w)| WindowInfo { name, utilization: w.utilization, resets_at: w.resets_at }).collect()).unwrap_or_default(),
+                signed_out: false,
+                trouble: None,
             }
         })
-        .collect()
+        .collect();
+    accounts::rows(accounts, chosen.or(Some(1)))
 }
 
 /// After dinod's start (which moved what the key file held into the Keychain): while the Keychain
@@ -394,18 +388,6 @@ pub(crate) fn name(n: u32, token: Option<&str>) -> Option<String> {
 /// As dino says it: "Work", "you@example.com", "Account 3".
 pub(crate) fn label(n: u32, token: Option<&str>) -> String {
     dino_core::ipc::account_label(n, name(n, token).as_deref())
-}
-
-/// The name typed, as kept: on one line, trimmed, at most 60 characters. `None` (no name of its
-/// own) for nothing, or for what it'd be called anyway: "Account 3", which would go wrong once
-/// the list is reordered, or account 1's email, which follows Claude Code's sign-in.
-fn tidy(typed: &str, email: Option<&str>) -> anyhow::Result<Option<String>> {
-    let one_line: String = typed.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let name = one_line.split_whitespace().collect::<Vec<_>>().join(" ");
-    anyhow::ensure!(name.chars().count() <= 60, "keep the name to 60 characters");
-    let numbered = name.strip_prefix("Account ").or_else(|| name.strip_prefix("account ")).is_some_and(|n| n.parse::<u32>().is_ok());
-    let email = email.is_some_and(|e| e.eq_ignore_ascii_case(&name));
-    Ok((!name.is_empty() && !numbered && !email).then_some(name))
 }
 
 /// Call account `n` `typed`; nothing clears its name.

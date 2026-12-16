@@ -26,13 +26,27 @@ struct ClaudeAccountInfo: Codable, Equatable, Identifiable {
     /// Account 1's email and plan ("max"), as `claude auth status` says; never known for the others.
     var email: String?
     var plan: String?
+    /// Its sign-in stopped working: it answers nothing until signed in to again (Sign In Again…,
+    /// which keeps its name and place). Nil from an older dinod.
+    var signed_out: Bool?
+    /// What it answered instead of an answer, other than a limit or a refused sign-in ("ChatGPT
+    /// answered 400: …"): passed over until `retry_at`. Nil from an older dinod.
+    var trouble: String?
+
+    /// Whose accounts these are, as the proxy names a session on one: "Claude", or "ChatGPT" for
+    /// Codex's. Not in dinod's answer: set as the list comes in.
+    var agent = "Claude"
+
+    enum CodingKeys: String, CodingKey { case number, answering, chosen, spent, turned_off, resets_at, retry_at, windows, name, email, plan, signed_out, trouble }
+
+    var isSignedOut: Bool { signed_out == true }
 
     var id: UInt32 { number }
     /// What it's called: "Work", "you@example.com", "Account 2".
     var label: String { name ?? "Account \(number)" }
     /// As the sidebar says it: "Work", or "Claude account 2" with no name. The same as the proxy
     /// names a session on it, so the two can be matched.
-    var short: String { name ?? "Claude account \(number)" }
+    var short: String { name ?? "\(agent) account \(number)" }
     /// When it can answer again: its reset, or else when dino tries it again.
     var backAt: UInt64? { resets_at ?? retry_at }
     var isOwn: Bool { number == 1 }
@@ -45,6 +59,8 @@ struct ClaudeAccountInfo: Codable, Equatable, Identifiable {
     /// Account 1 as the state last named it: for what doesn't hold the list, such as a session's
     /// "On Work · you@example.com back at 14:00". Set by the model as the state comes in.
     static var ownShort = "Claude account 1"
+    /// Codex's own login the same way: "ChatGPT", as dinod calls it, is this.
+    static var codexOwnShort = "ChatGPT account 1"
     /// "5h 27% · 7d 98% used", as Anthropic last reported them; nil until a call did.
     var usage: String? {
         let w = (windows ?? []).filter { $0.isWindow && !$0.isPast }
@@ -65,6 +81,8 @@ struct ClaudeLoginInfo: Codable, Equatable {
     var error: String?
     /// Failed because that account is here already: its number (1 for Claude Code's own).
     var duplicate: UInt32?
+    /// Added by signing in again to one here already: its name and place kept.
+    var again: Bool?
 
     var underWay: Bool { ["starting", "browser", "checking"].contains(stage) }
 }
@@ -83,6 +101,27 @@ private struct ClaudeAccountsResponse: Decodable {
     var accounts: ClaudeAccountsInfo
 }
 
+/// Whose accounts a list is: Claude Code's Claude accounts, or Codex's ChatGPT accounts. What
+/// differs between the two in what the list says, and how dinod is asked.
+enum AccountsKind: String {
+    case claude, codex
+
+    /// The agent whose calls the accounts sign: "Claude Code", "Codex".
+    var agent: String { self == .claude ? "Claude Code" : "Codex" }
+    /// As the proxy names a session on one, and the usage panel calls them.
+    var short: String { self == .claude ? "Claude" : "ChatGPT" }
+    /// Who reports an account's use.
+    var company: String { self == .claude ? "Anthropic" : "OpenAI" }
+    var title: String { self == .claude ? "Claude Accounts" : "ChatGPT Accounts for Codex" }
+    /// Beside account 1: whose sign-in it is.
+    var ownSignIn: String { self == .claude ? "Claude Code's sign-in" : "Codex's sign-in" }
+
+    /// Accounts as dinod's answer has them, marked as this kind's.
+    func mark(_ accounts: [ClaudeAccountInfo]) -> [ClaudeAccountInfo] {
+        accounts.map { var a = $0; a.agent = short; return a }
+    }
+}
+
 extension DinoConnection {
     /// `status`, `add` (`value`: a token), `login` (sign in in the browser), `login_code` (`value`:
     /// the code claude.ai showed), `login_cancel`, `rename` (`account`, `value`: its name, empty
@@ -95,13 +134,31 @@ extension DinoConnection {
         if !order.isEmpty { body["order"] = order }
         return try JSONDecoder().decode(ClaudeAccountsResponse.self, from: send(body)).accounts
     }
+
+    /// The same for `kind`'s accounts: Claude's as above, Codex's (`accounts`, provider `codex`) the
+    /// same way, but `login` signs in through Codex's own sign-in, its page the sign-in's `url`.
+    func accounts(_ kind: AccountsKind, _ action: String, value: String? = nil, account: UInt32? = nil, order: [UInt32] = []) throws -> ClaudeAccountsInfo {
+        var info: ClaudeAccountsInfo
+        if kind == .claude {
+            info = try claudeAccounts(action, value: value, account: account, order: order)
+        } else {
+            var body: [String: Any] = ["type": "accounts", "provider": kind.rawValue, "action": action]
+            if let value { body["value"] = value }
+            if let account { body["account"] = account }
+            if !order.isEmpty { body["order"] = order }
+            info = try JSONDecoder().decode(ClaudeAccountsResponse.self, from: send(body)).accounts
+        }
+        info.accounts = kind.mark(info.accounts)
+        return info
+    }
 }
 
-/// Settings → Accounts: your Claude accounts, the one Claude Code's calls go to (Use This Account),
-/// and the others it goes on with when that one is at its limit. Which answers now, how much each
-/// has used, and when a spent one resets. Add Account… signs in to another in the browser: the one
-/// way to add one.
-struct ClaudeAccountsSection: View {
+/// Settings → Accounts: your Claude accounts (or Codex's ChatGPT accounts, `kind`), the one the
+/// agent's calls go to (Use This Account), and the others it goes on with when that one is at its
+/// limit. Which answers now, how much each has used, and when a spent one resets. Add Account…
+/// signs in to another in the browser: the one way to add one.
+struct AccountsSection: View {
+    let kind: AccountsKind
     @State private var info: ClaudeAccountsInfo?
     @State private var adding = false
     @State private var renaming: ClaudeAccountInfo?
@@ -128,7 +185,7 @@ struct ClaudeAccountsSection: View {
                 }
             }
         } header: {
-            Text("Claude Accounts")
+            Text(kind.title)
         } footer: {
             VStack(alignment: .leading, spacing: 8) {
                 if let e = error ?? info?.error {
@@ -145,9 +202,9 @@ struct ClaudeAccountsSection: View {
                 }
                 HStack(alignment: .firstTextBaseline) {
                     if let c = chosenByYou {
-                        Footnote("Claude Code uses \(c.label), as you chose. When it reaches its usage limit, Claude Code switches to the accounts after it, then the ones above it, until the limit resets.")
+                        Footnote("\(kind.agent) uses \(c.label), as you chose. When it reaches its usage limit, \(kind.agent) switches to the accounts after it, then the ones above it, until the limit resets.")
                     } else {
-                        Footnote("When an account reaches its usage limit, Claude Code switches to the next account in the list until the limit resets.")
+                        Footnote("When an account reaches its usage limit, \(kind.agent) switches to the next account in the list until the limit resets.")
                     }
                     Button("Add Account…") { adding = true }
                         .disabled(info == nil)
@@ -164,14 +221,17 @@ struct ClaudeAccountsSection: View {
             }
         }
         .sheet(isPresented: $adding) {
-            AddClaudeAccountSheet(
-                info: info,
-                call: { action, value, account, done in call(action, value: value, account: account, then: done) },
-                close: { adding = false }
-            )
+            // Named apart from `call(_:value:account:order:then:)`: a Swift before 6.4 takes a `call`
+            // here for this closure itself, in its own initializer.
+            let perform: (String, String?, UInt32?, @escaping @MainActor (Result<ClaudeAccountsInfo, Error>) -> Void) -> Void = { action, value, account, done in self.call(action, value: value, account: account, then: done) }
+            if kind == .claude {
+                AddClaudeAccountSheet(info: info, call: perform, close: { adding = false })
+            } else {
+                AddCodexAccountSheet(info: info, ask: perform, close: { adding = false })
+            }
         }
         .sheet(item: $renaming) { a in
-            NameClaudeAccount(account: a, initial: a.label, title: "Rename \(a.label)", skip: "Cancel", standalone: true) { name in
+            NameClaudeAccount(account: a, initial: a.label, title: "Rename \(a.label)", skip: "Cancel", standalone: true, kind: kind) { name in
                 call("rename", value: name, account: a.number) { r in
                     if case .success = r { renaming = nil }
                 }
@@ -228,17 +288,28 @@ struct ClaudeAccountsSection: View {
     /// sign-in (with its email, once it has a name of its own, and its plan); a named one keeps
     /// its number, as `dino claude-token` knows it.
     private func about(_ a: ClaudeAccountInfo) -> String? {
+        Self.about(a, kind)
+    }
+
+    /// Beside an account's name: account 1 is the agent's own sign-in (with its email, once it has
+    /// a name of its own, and its plan); a named one keeps its number, as `dino` knows it; another
+    /// called by its email says its number too.
+    static func about(_ a: ClaudeAccountInfo, _ kind: AccountsKind) -> String? {
+        let email = a.email.flatMap { $0 == a.name ? nil : $0 }
         if a.isOwn {
-            let email = a.email.flatMap { $0 == a.name ? nil : $0 }
-            return (["Claude Code's sign-in", email, a.planName]).compactMap { $0 }.joined(separator: " · ")
+            return ([kind.ownSignIn, email, a.planName]).compactMap { $0 }.joined(separator: " · ")
         }
-        return a.name == nil ? nil : "Account \(a.number)"
+        return a.name == nil ? nil : ([email, "Account \(a.number)"]).compactMap { $0 }.joined(separator: " · ")
     }
 
     @ViewBuilder
     private func menuItems(_ a: ClaudeAccountInfo) -> some View {
         if choosing {
             Button("Use This Account") { use(a) }.disabled(a.isChosen)
+            Divider()
+        }
+        if a.isSignedOut {
+            Button("Sign In Again…") { adding = true }
             Divider()
         }
         Button("Rename…") { renaming = a }
@@ -254,17 +325,23 @@ struct ClaudeAccountsSection: View {
 
     /// "Answering now", "Ready", "At its limit until 14:00".
     private func status(_ a: ClaudeAccountInfo) -> (text: String, color: Color) {
-        if a.answering { return ("Answering now", .green) }
-        guard a.spent else { return ("Ready", .secondary) }
-        if let t = a.resets_at { return ("At its limit until \(Clock.short(t))", .orange) }
-        if let t = a.retry_at { return ("At its limit, trying again at \(Clock.short(t))", .orange) }
-        return ("At its limit", .orange)
+        (Self.status(a), a.answering ? .green : a.spent || a.isSignedOut || a.trouble != nil ? .orange : .secondary)
+    }
+
+    static func status(_ a: ClaudeAccountInfo) -> String {
+        if a.isSignedOut { return "Signed out: sign in to it again" }
+        if let t = a.trouble { return a.retry_at.map { "Didn't answer (\(t)), trying again at \(Clock.short($0))" } ?? "Didn't answer (\(t))" }
+        if a.answering { return "Answering now" }
+        guard a.spent else { return "Ready" }
+        if let t = a.resets_at { return "At its limit until \(Clock.short(t))" }
+        if let t = a.retry_at { return "At its limit, trying again at \(Clock.short(t))" }
+        return "At its limit"
     }
 
     private func call(_ action: String, value: String? = nil, account: UInt32? = nil, order: [UInt32] = [], then: @escaping @MainActor (Result<ClaudeAccountsInfo, Error>) -> Void = { _ in }) {
         Task.detached {
             do {
-                let i = try DinoConnection(path: DinoEnvironment.socketPath).claudeAccounts(action, value: value, account: account, order: order)
+                let i = try DinoConnection(path: DinoEnvironment.socketPath).accounts(kind, action, value: value, account: account, order: order)
                 await MainActor.run {
                     if info != i { info = i }
                     error = nil
@@ -284,7 +361,7 @@ struct ClaudeAccountsSection: View {
         call("status")
     }
 
-    /// Claude Code's calls go to `a` first, from each session's next turn.
+    /// The agent's calls go to `a` first, from each session's next turn.
     private func use(_ a: ClaudeAccountInfo) {
         call("use", account: a.number) { r in
             if case .success = r { switched = a }
@@ -301,9 +378,10 @@ struct ClaudeAccountsSection: View {
     private func confirmRemove(_ a: ClaudeAccountInfo) {
         let alert = NSAlert()
         alert.messageText = "Remove \(a.label)?"
+        let kept = kind == .claude ? "The token stays valid until it expires or you revoke it." : "dino deletes its Codex sign-in for it."
         alert.informativeText = a.chosenByYou
-            ? "Claude Code's calls go back to the account it signed in with, and no longer switch to this one. The token stays valid until it expires or you revoke it."
-            : "Claude Code will no longer switch to this account when another reaches its limit. The token stays valid until it expires or you revoke it."
+            ? "\(kind.agent)'s calls go back to the account it signed in with, and no longer switch to this one. \(kept)"
+            : "\(kind.agent) will no longer switch to this account when another reaches its limit. \(kept)"
         alert.addButton(withTitle: "Remove")
         alert.addButton(withTitle: "Cancel")
         alert.buttons.first?.hasDestructiveAction = true
@@ -588,6 +666,178 @@ private struct AddClaudeAccountSheet: View {
     }
 }
 
+/// Add Account… for Codex: "Sign in with ChatGPT" has dinod start Codex's own sign-in, in a Codex
+/// home of dino's; its page opens in the browser (or, copied, in a private window for another
+/// account), and once Codex has signed in the account is added, then named. Every state says plainly
+/// where it is: signing in, added, already added (which account), or failed (why, and Try Again).
+private struct AddCodexAccountSheet: View {
+    let info: ClaudeAccountsInfo?
+    /// An `accounts` action for Codex, with its value and account; the answer to `done`.
+    let ask: (String, String?, UInt32?, @escaping @MainActor (Result<ClaudeAccountsInfo, Error>) -> Void) -> Void
+    let close: () -> Void
+
+    @State private var login: UInt64?
+    @State private var opened: UInt64?
+    @State private var error: String?
+    @State private var busy = false
+
+    private var current: ClaudeLoginInfo? {
+        guard let l = info?.login, l.id == login else { return nil }
+        return l
+    }
+    private var added: ClaudeAccountInfo? {
+        guard current?.stage == "added", let n = current?.account else { return nil }
+        return info?.accounts.first { $0.number == n }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Add a ChatGPT Account").font(.headline)
+            switch current?.stage {
+            case "starting", "browser": signingIn
+            case "added": done
+            case "failed": failed
+            default: start
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .onAppear {
+            if let l = info?.login, l.underWay { login = l.id }
+        }
+        .onChange(of: current?.url) { _, url in
+            // Its page, once: in the browser the user is in.
+            guard let url, let id = current?.id, opened != id, let u = URL(string: url) else { return }
+            opened = id
+            NSWorkspace.shared.open(u)
+        }
+        .onChange(of: current?.stage) { _, stage in
+            busy = false
+            if stage == "cancelled" { login = nil }
+        }
+    }
+
+    private var start: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Your browser opens on ChatGPT. Sign in with the account you want to add, and Codex switches to it when the one it's on reaches its usage limit.")
+                .fixedSize(horizontal: false, vertical: true)
+            if let error { Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                Spacer()
+                Button("Cancel") { close() }.keyboardShortcut(.cancelAction)
+                Button("Sign in with ChatGPT") { signIn() }.keyboardShortcut(.defaultAction).disabled(busy || info == nil)
+            }
+        }
+    }
+
+    private var signingIn: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Signing in… Finish in your browser.")
+            }
+            if let url = current?.url {
+                Text("Browser on another ChatGPT account? Copy the link into a private window, and sign in with the one to add.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Copy the sign-in link") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(url, forType: .string)
+                }
+                .buttonStyle(.link)
+                .font(.callout)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    ask("login_cancel", nil, nil) { _ in }
+                    login = nil
+                    close()
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var done: some View {
+        let n = current?.account ?? 0
+        if current?.again == true {
+            // One here already, signed in to again: it keeps its name, so nothing to ask.
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Signed in to \(added?.label ?? "Account \(n)") again")
+                        Text("It's back in its place in the list.").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button("Done") { close() }.keyboardShortcut(.defaultAction)
+                }
+            }
+        } else {
+            named(n)
+        }
+    }
+
+    private func named(_ n: UInt32) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Account \(n) added")
+                    Text(added?.email ?? "Signed in").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            Divider()
+            NameClaudeAccount(account: added, initial: added?.email ?? "Account \(n)", title: "Name this account", skip: "Skip", kind: .codex) { name in
+                ask("rename", name, n) { r in
+                    if case .success = r { close() }
+                }
+            } close: {
+                close()
+            }
+        }
+    }
+
+    private var failed: some View {
+        let n = current?.duplicate
+        let name = n.flatMap { n in info?.accounts.first { $0.number == n }?.label } ?? n.map { "Account \($0)" }
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: n == nil ? "exclamationmark.triangle.fill" : "person.crop.circle.badge.checkmark").foregroundStyle(n == nil ? .orange : .secondary).font(.title2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(n == nil ? "Couldn't add the account" : "Already added")
+                    Text(name.map { n == 1 ? "You signed in to \($0), the one Codex is signed in with." : "You signed in to \($0)." } ?? current?.error ?? "The sign-in didn't finish.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { close() }.keyboardShortcut(.cancelAction)
+                Button("Try Again") { signIn() }.keyboardShortcut(.defaultAction).disabled(busy)
+            }
+        }
+    }
+
+    private func signIn() {
+        busy = true
+        error = nil
+        ask("login", nil, nil) { r in
+            switch r {
+            case .success(let i): login = i.login?.id
+            case .failure(let e): error = e.localizedDescription
+            }
+            busy = false
+        }
+    }
+}
+
 /// "Name this account": a name for one of the user's Claude accounts, so they can tell them apart
 /// ("Work", "Personal"). Anthropic tells dino nothing of whose an added account is (its token can
 /// only make model calls), so the user names it; account 1 starts as Claude Code's email. Asked
@@ -601,6 +851,7 @@ struct NameClaudeAccount: View {
     let skip: String
     /// A sheet of its own (Rename…), not a part of Add Account's.
     var standalone = false
+    var kind = AccountsKind.claude
     let save: (String) -> Void
     let close: () -> Void
 
@@ -612,8 +863,10 @@ struct NameClaudeAccount: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title).font(.headline)
             Text(account?.isOwn == true
-                 ? "Shown in the account list, the sidebar and when sessions switch accounts. Leave it empty to use Claude Code's email."
-                 : "Shown in the account list, the sidebar and when sessions switch accounts. Anthropic doesn't tell dino whose account a sign-in is, so name it while you know.")
+                 ? "Shown in the account list, the sidebar and when sessions switch accounts. Leave it empty to use \(kind.agent)'s email."
+                 : kind == .claude
+                 ? "Shown in the account list, the sidebar and when sessions switch accounts. Anthropic doesn't tell dino whose account a sign-in is, so name it while you know."
+                 : "Shown in the account list, the sidebar and when sessions switch accounts. Leave it empty to use the account's email.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

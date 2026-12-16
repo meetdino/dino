@@ -318,6 +318,12 @@ pub struct Machine {
     /// dinod sets it: a client saving the whole document leaves it as it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_account: Option<u32>,
+    /// The ChatGPT account Codex's calls go to first, by its number in Settings → Accounts
+    /// (`Accounts { provider: "codex", action: "use" }`); unset for account 1, the one Codex signed
+    /// in with. While it's at its limit, the accounts after it answer, then the ones before it. Only
+    /// dinod sets it, as `claude_account`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_account: Option<u32>,
     /// Look for a new dino once a day and install it: the app through Sparkle, a `dino` installed
     /// with install.sh by dinod itself. Homebrew installs are left to `brew upgrade`.
     pub check_updates: bool,
@@ -396,6 +402,7 @@ impl Default for Machine {
             lid: Lid::default(),
             claude_token: ClaudeTokenUse::default(),
             claude_account: None,
+            codex_account: None,
             check_updates: true,
             build_cache: BuildCache::default(),
             shell_integration_mode: "detect".into(),
@@ -753,8 +760,20 @@ pub fn set_key(name: &str, value: Option<&str>) -> anyhow::Result<()> {
 
 /// Several keys at once (each kept, or removed with no value), all or none.
 pub fn set_keys(changes: &[(&str, Option<&str>)]) -> anyhow::Result<()> {
+    update_keys(|_| changes.iter().map(|(k, v)| (k.to_string(), v.map(str::to_string))).collect())
+}
+
+/// Change the key store from what it holds now: `change` is shown the stored keys and says which to
+/// keep (`Some`) or remove (`None`), all or none. One change at a time: each reads the whole file
+/// and writes it back, so two at once (dinod's threads: a sign-in, a token's refresh) would each
+/// write over what the other just kept.
+pub fn update_keys(change: impl FnOnce(&std::collections::HashMap<String, String>) -> Vec<(String, Option<String>)>) -> anyhow::Result<()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut keys = stored();
-    for &(name, value) in changes {
+    let changes = change(&keys.iter().cloned().collect());
+    for (name, value) in &changes {
+        let (name, value) = (name.as_str(), value.as_deref());
         let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
         anyhow::ensure!(valid, "key names are like NVIDIA_API_KEY");
         let value = value.map(str::trim).filter(|v| !v.is_empty());
@@ -786,6 +805,7 @@ mod tests {
         s.policies.default_agent = Some("claude".into());
         s.machine.computer_use = Some(true);
         s.machine.claude_account = Some(3);
+        s.machine.codex_account = Some(2);
         s.experimental.computer_use = Some(true);
         s.agents.insert("claude".into(), Controls { mode: Some("ask".into()), model: Some("opus".into()), effort: Some("high".into()) });
         s.repos.insert("/repo".into(), Repo { env: [("VAR".to_string(), "1".to_string())].into() });
@@ -1026,6 +1046,24 @@ mod tests {
         assert!(set_key("DINO_TEST_A_KEY", Some("a\nb")).is_err());
         // DINO_HOME is the whole test process's: other tests are using the folder right now (a lock
         // file, an agent's extension), so only this test's own files go, never the folder.
+        // dinod's threads change the key store at once (a sign-in, a token's refresh): every change
+        // is kept, none written over by another.
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        set_key(&format!("DINO_TEST_T{t}_{i}"), Some("x")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let kept = std::fs::read_to_string(keys_file()).unwrap();
+        assert_eq!(kept.lines().filter(|l| l.starts_with("DINO_TEST_T")).count(), 8 * 25, "a change was lost");
+        update_keys(|keys| keys.keys().filter(|k| k.starts_with("DINO_TEST_T")).map(|k| (k.clone(), None)).collect()).unwrap();
+        assert!(!std::fs::read_to_string(keys_file()).unwrap().contains("DINO_TEST_T"));
         for f in ["config", "settings.toml", "keys"] {
             let _ = std::fs::remove_file(dir.join(f));
         }

@@ -102,8 +102,9 @@ fn check_signed_in() {
         if let Ok(Some(_)) = child.try_wait() {
             let out = child.wait_with_output().map(|o| o.stdout).unwrap_or_default();
             let signed_in = serde_json::from_slice::<serde_json::Value>(&out).ok().and_then(|v| v["loggedIn"].as_bool());
-            // Who it's signed in as, too: account 1's email, without asking again.
-            if signed_in.is_some() {
+            // Who it's signed in as, too: account 1's email, without asking again. Tests say who
+            // account 1 is, never a late answer of Claude Code's (as `claude_accounts::refresh_own`).
+            if signed_in.is_some() && !cfg!(test) {
                 crate::claude_accounts::own_seen(crate::claude_login::parse_auth_status(&out));
             }
             if let Some(s) = signed_in {

@@ -138,15 +138,29 @@ struct FallbackInfo: Codable, Equatable {
     var resets_at: UInt64?
     var retry_at: UInt64?
     var since: UInt64
+    /// Answered by another of the user's accounts with the same provider: its number (1 for the
+    /// agent's own sign-in). Nil for a fallback route, and from an older dinod.
+    var account: UInt32? = nil
 
-    /// Answered by another of the user's Claude accounts ("Work", "Claude account 2"), not a fallback route.
-    var isAccount: Bool { provider == "anthropic" && !isModel }
+    /// Answered by another of the user's accounts ("Work", "Claude account 2", "ChatGPT account 3"),
+    /// not a fallback route. An older dinod says so only of Claude's.
+    var isAccount: Bool { !isModel && (account != nil || provider == "anthropic") }
 
     /// For another Claude account: the one answering, and the spent one it answers for, as the list
     /// names them. dinod calls Claude Code's own sign-in "Claude": it answers when the account
     /// chosen to go first is spent, and is the spent one otherwise.
-    var accountName: String { name == "Claude" ? ClaudeAccountInfo.ownShort : name }
-    var accountFrom: String { from == "Claude" ? ClaudeAccountInfo.ownShort : from }
+    var accountName: String { Self.own(name) }
+    var accountFrom: String { Self.own(from) }
+
+    /// The agent's own sign-in, by the name its list gives it: "Claude" is Claude Code's, "ChatGPT"
+    /// Codex's.
+    private static func own(_ name: String) -> String {
+        switch name {
+        case "Claude": ClaudeAccountInfo.ownShort
+        case "ChatGPT": ClaudeAccountInfo.codexOwnShort
+        default: name
+        }
+    }
 
     /// Answered by another model of the same account, the one asked for being rejected.
     var isModel: Bool { reason == "unavailable" }
@@ -742,7 +756,7 @@ struct Response: Decodable {
     var type: String
     var sessions: [SessionInfo]?
 
-    enum CodingKeys: String, CodingKey { case type, sessions, quotas, power, limits, leftovers, claude_accounts, launchers, id, message, version, dino, installed, launchd, build, exe }
+    enum CodingKeys: String, CodingKey { case type, sessions, quotas, power, limits, leftovers, claude_accounts, codex_accounts, launchers, id, message, version, dino, installed, launchd, build, exe }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -754,6 +768,7 @@ struct Response: Decodable {
         limits = try c.decodeIfPresent([AgentLimit].self, forKey: .limits)
         leftovers = try c.decodeIfPresent([Leftover].self, forKey: .leftovers)
         claude_accounts = try c.decodeIfPresent([ClaudeAccountInfo].self, forKey: .claude_accounts)
+        codex_accounts = try c.decodeIfPresent([ClaudeAccountInfo].self, forKey: .codex_accounts).map(AccountsKind.codex.mark)
         launchers = try c.decodeIfPresent([LauncherInfo].self, forKey: .launchers)
         id = try c.decodeIfPresent(String.self, forKey: .id)
         message = try c.decodeIfPresent(String.self, forKey: .message)
@@ -773,6 +788,8 @@ struct Response: Decodable {
     /// Your Claude accounts with their windows, once there's more than one; nil with one, and from
     /// an older dinod.
     var claude_accounts: [ClaudeAccountInfo]?
+    /// Codex's ChatGPT accounts the same way.
+    var codex_accounts: [ClaudeAccountInfo]?
     var launchers: [LauncherInfo]?
     var id: String?
     var message: String?

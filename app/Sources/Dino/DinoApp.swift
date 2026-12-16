@@ -1339,16 +1339,21 @@ struct UsagePanel: View {
     private static let names = ["anthropic": "Claude", "chatgpt": "Codex"]
 
     /// The accounts, when they're worth telling apart: one is spent, or sessions are on another.
-    private var accounts: [ClaudeAccountInfo]? {
-        let a = model.claudeAccounts
+    private var accounts: [ClaudeAccountInfo]? { Self.split(model.claudeAccounts, "anthropic", model.sessions) }
+    /// Codex's ChatGPT accounts the same way.
+    private var codexAccounts: [ClaudeAccountInfo]? { Self.split(model.codexAccounts, "chatgpt", model.sessions) }
+
+    static func split(_ a: [ClaudeAccountInfo], _ provider: String, _ sessions: [SessionInfo]) -> [ClaudeAccountInfo]? {
         guard a.count > 1 else { return nil }
-        let split = a.contains { $0.spent } || a.first { $0.answering }?.number != 1 || model.sessions.contains { $0.fallback?.isAccount == true }
+        let split = a.contains { $0.spent } || a.first { $0.answering }?.number != 1 || sessions.contains { $0.fallback.map { $0.isAccount && $0.provider == provider } ?? false }
         return split ? a : nil
     }
 
-    /// The windows shown as bars: every provider's, but Claude's by account when they're told apart.
+    /// The windows shown as bars: every provider's, but Claude's and Codex's by account when they're
+    /// told apart.
     private func windows(_ accounts: [ClaudeAccountInfo]?) -> [(label: String, window: WindowInfo)] {
-        model.quotas.filter { accounts == nil || $0.provider != "anthropic" }.flatMap { q in
+        let codex = codexAccounts
+        return model.quotas.filter { (accounts == nil || $0.provider != "anthropic") && (codex == nil || $0.provider != "chatgpt") }.flatMap { q in
             q.windows.filter(\.isWindow).map { ("\(Self.names[q.provider] ?? q.provider) \($0.name)", $0) }
         }
     }
@@ -1368,9 +1373,13 @@ struct UsagePanel: View {
         let windows = windows(accounts)
         // The window closest to its limit is the one that stops work: of the account in use, and
         // only windows still current (one past its reset hasn't been reported since).
+        let codex = codexAccounts
+        let codexAnswering = codex?.first { $0.answering }
         let current = windows + (answering?.windows ?? []).filter(\.isWindow).map { ("Claude \($0.name)", $0) }
+            + (codexAnswering?.windows ?? []).filter(\.isWindow).map { ("Codex \($0.name)", $0) }
         let fullest = current.filter { !$0.window.isPast }.max { $0.window.utilization < $1.window.utilization }
         let allSpent = accounts != nil && answering == nil
+        let codexSpent = codex != nil && codexAnswering == nil
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 // One line: what keeps the Mac awake is its cup, with the line in its tooltip.
@@ -1386,6 +1395,9 @@ struct UsagePanel: View {
                             if allSpent, let back = accounts?.compactMap(\.backAt).min() {
                                 Spacer(minLength: 0)
                                 Text("Claude back \(Clock.short(back))").font(.caption).foregroundStyle(SessionStatus.exited.color).lineLimit(1)
+                            } else if codexSpent, let back = codex?.compactMap(\.backAt).min() {
+                                Spacer(minLength: 0)
+                                Text("Codex back \(Clock.short(back))").font(.caption).foregroundStyle(SessionStatus.exited.color).lineLimit(1)
                             } else {
                                 if let named {
                                     Text(named.name ?? "account \(named.number)").font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -1417,10 +1429,13 @@ struct UsagePanel: View {
                 if let accounts {
                     ClaudeAccountsUsage(accounts: accounts, sessions: model.sessions)
                 }
+                if let codex {
+                    ClaudeAccountsUsage(accounts: codex, sessions: model.sessions, kind: .codex)
+                }
                 ForEach(windows, id: \.label) { w in
                     QuotaBar(label: w.label, window: w.window)
                 }
-                if windows.isEmpty && accounts == nil {
+                if windows.isEmpty && accounts == nil && codex == nil {
                     Text("No quota data yet").font(.caption).foregroundStyle(.tertiary)
                 }
                 SessionTokenLines()
@@ -1456,6 +1471,7 @@ struct UsagePanel: View {
         if let answering { parts.append(answering.chosenByYou ? "\(answering.short) in use, chosen by you" : "\(answering.short) in use") }
         if let fullest { parts.append("\(fullest.label) \(Int((Double(fullest.window.utilization) * 100).rounded()))% used") }
         if accounts != nil, answering == nil { parts.append("Every Claude account is at its limit") }
+        if let codex = codexAccounts, !codex.contains(where: \.answering) { parts.append("Every ChatGPT account is at its limit") }
         return parts.isEmpty ? "No data yet." : parts.joined(separator: ", ") + "."
     }
 }
@@ -1497,6 +1513,8 @@ struct SessionTokenLines: View {
 struct ClaudeAccountsUsage: View {
     let accounts: [ClaudeAccountInfo]
     let sessions: [SessionInfo]
+    /// Claude Code's Claude accounts, or Codex's ChatGPT accounts.
+    var kind = AccountsKind.claude
 
     var body: some View {
         let answering = accounts.first { $0.answering }
@@ -1508,12 +1526,12 @@ struct ClaudeAccountsUsage: View {
                     Text("in use").font(.caption).foregroundStyle(Color(nsColor: .systemGreen))
                 }
                 .accessibilityElement(children: .combine)
-                .help("Claude Code's calls go to \(answering.short) now\(answering.isOwn ? ", the account it signed in with" : answering.chosenByYou ? ", the account you chose" : "").")
+                .help("\(kind.agent)'s calls go to \(answering.short) now\(answering.isOwn ? ", the account it signed in with" : answering.chosenByYou ? ", the account you chose" : "").")
                 let windows = (answering.windows ?? []).filter(\.isWindow)
                 if windows.isEmpty {
-                    // Never a made-up 0%: Anthropic says an account's use on the calls it signs.
+                    // Never a made-up 0%: the provider says an account's use on the calls it signs.
                     Text("Its use isn't reported yet").font(.caption).foregroundStyle(.tertiary).lineLimit(1)
-                        .help("Anthropic reports an account's 5h and 7d use with the calls it answers; none has reported it to dino yet.")
+                        .help("\(kind.company) reports an account's use with the calls it answers; none has reported it to dino yet.")
                 } else {
                     ForEach(windows, id: \.name) { w in
                         QuotaBar(label: w.name, window: w)
@@ -1522,10 +1540,14 @@ struct ClaudeAccountsUsage: View {
             }
             ForEach(accounts.filter { !$0.answering }) { a in
                 HStack(spacing: 5) {
-                    Circle().fill(a.turned_off == true ? Color.red : a.spent ? Color.orange : Color.secondary.opacity(0.5)).frame(width: 6, height: 6)
+                    Circle().fill(a.turned_off == true ? Color.red : a.spent || a.isSignedOut || a.trouble != nil ? Color.orange : Color.secondary.opacity(0.5)).frame(width: 6, height: 6)
                     Text(a.short).lineLimit(1).truncationMode(.middle)
                     Spacer()
-                    if a.turned_off == true {
+                    if a.isSignedOut {
+                        Text("signed out").foregroundStyle(.secondary)
+                    } else if a.trouble != nil {
+                        Text("didn't answer").foregroundStyle(.secondary)
+                    } else if a.turned_off == true {
                         Text("turned off").foregroundStyle(.secondary)
                     } else if a.spent {
                         Text(a.backAt.map { "back at \(Clock.short($0))" } ?? "at its limit").foregroundStyle(.secondary)
@@ -1546,20 +1568,24 @@ struct ClaudeAccountsUsage: View {
     }
 
     private func help(_ a: ClaudeAccountInfo) -> String {
+        if a.isSignedOut { return "\(a.short)'s sign-in stopped working: sign in to it again in Settings → Accounts." }
+        if let t = a.trouble { return "\(a.short) didn't answer (\(t)); the accounts after it answer instead" + (a.retry_at.map { ", and dino tries it again at \(Clock.short($0))." } ?? ".") }
         guard a.spent else { return "\(a.short) answers when the accounts tried before it are at their limit." }
         if a.turned_off == true {
             let again = a.retry_at.map { " dino tries it again \(Clock.short($0)), with the next call that would go to it." } ?? ""
+            if kind == .codex { return "ChatGPT refused \(a.short) access, so the accounts after it answer instead.\(again)" }
             return "\(a.short)'s organization turned off Claude Code for subscription accounts, so Anthropic refuses its calls; the accounts after it answer instead.\(again)"
         }
         let windows = (a.windows ?? []).filter(\.isWindow).map { "\($0.name) \(Int((Double($0.utilization) * 100).rounded()))%" }
         let back = a.resets_at.map { "Its limit resets \(Clock.short($0))." } ?? a.retry_at.map { "dino tries it again \(Clock.short($0))." } ?? ""
-        return (["\(a.short)\(a.isOwn ? ", the one Claude Code signed in with," : "") is at its limit.", back] + (windows.isEmpty ? [] : ["Last reported: " + windows.joined(separator: ", ") + "."])).filter { !$0.isEmpty }.joined(separator: " ")
+        return (["\(a.short)\(a.isOwn ? ", the one \(kind.agent) signed in with," : "") is at its limit.", back] + (windows.isEmpty ? [] : ["Last reported: " + windows.joined(separator: ", ") + "."])).filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     /// One line on when sessions move: back to the account that goes first (account 1, or the one
     /// chosen) once it resets, or now, at their next turn.
     private func note(_ answering: ClaudeAccountInfo?) -> String? {
-        let elsewhere = sessions.filter { s in s.fallback.map { $0.isAccount && $0.accountName != answering?.short } ?? false }
+        let provider = kind == .claude ? "anthropic" : "chatgpt"
+        let elsewhere = sessions.filter { s in s.fallback.map { $0.isAccount && $0.provider == provider && $0.accountName != answering?.short } ?? false }
         if let answering, !elsewhere.isEmpty {
             let n = elsewhere.count
             return "\(n == 1 ? "1 session" : "\(n) sessions") on another account \(n == 1 ? "moves" : "move") to \(answering.name ?? "account \(answering.number)") at \(n == 1 ? "its" : "their") next turn."
@@ -1567,7 +1593,7 @@ struct ClaudeAccountsUsage: View {
         guard let answering else {
             // Every one spent: Claude Code's calls are turned down until the first is back.
             let back = accounts.compactMap(\.backAt).min()
-            return "Every Claude account is at its limit" + (back.map { ": the first is back at \(Clock.short($0))." } ?? ".")
+            return "Every \(kind.short) account is at its limit" + (back.map { ": the first is back at \(Clock.short($0))." } ?? ".")
         }
         let first = accounts.first(where: \.isChosen) ?? accounts.first(where: \.isOwn)
         guard let first, answering.number != first.number, first.spent, let back = first.backAt else { return nil }

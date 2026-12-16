@@ -411,6 +411,21 @@ pub enum Request {
         #[serde(default)]
         order: Vec<u32>,
     },
+    /// Your accounts with `provider`: `claude` (as `ClaudeAccounts`) or `codex` (Codex's ChatGPT
+    /// accounts: account 1 is the login Codex has itself; the others are Codex homes of dinod's).
+    /// The same actions, but for Codex `login` signs in through Codex's own sign-in (its page is the
+    /// sign-in's `url`, for the client to open) and there's no `add` of a token or `login_code`.
+    /// Replies `Accounts`; never with a token.
+    Accounts {
+        provider: String,
+        action: String,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        account: Option<u32>,
+        #[serde(default)]
+        order: Vec<u32>,
+    },
     /// The dino account and settings sync. `action`: `status`, `login` (sign in with GitHub;
     /// `value`: the server, else the configured one), `login_email` (`value`: the address to send a
     /// sign-in link to), `login_device`, `cancel_login`, `resolve` (`value`: `cloud`, `local` or
@@ -607,6 +622,9 @@ pub enum Response {
         /// answers now and which are spent. Absent with one account, and from an older dinod.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claude_accounts: Option<Vec<ClaudeAccountInfo>>,
+        /// Codex's ChatGPT accounts the same way, once it has more than one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_accounts: Option<Vec<AccountInfo>>,
         /// Tags this state for `StateChange`; only in a reply to one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<u64>,
@@ -713,6 +731,10 @@ pub enum Response {
     },
     ClaudeAccounts {
         accounts: ClaudeAccountsInfo,
+    },
+    Accounts {
+        provider: String,
+        accounts: AccountsInfo,
     },
     /// `loading`: dinod is asking the provider now; ask again for what it says.
     Models {
@@ -1262,6 +1284,10 @@ pub struct FallbackInfo {
     pub retry_at: Option<u64>,
     /// Since when, in Unix seconds.
     pub since: u64,
+    /// Answered by another of the user's accounts with the same provider, not a fallback route:
+    /// its number in Settings → Accounts (1 for the agent's own sign-in). Absent from an older dinod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<u32>,
 }
 
 /// What one route answered for a session.
@@ -1621,9 +1647,9 @@ pub struct ClaudeTokenInfo {
     pub account_name: Option<String>,
 }
 
-/// Your Claude accounts as dinod holds them: never their tokens.
+/// Your accounts of one provider as dinod holds them: never their tokens.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-pub struct ClaudeAccountsInfo {
+pub struct AccountsInfo {
     /// Claude Code's own sign-in first (number 1), then your other accounts in the order they're tried.
     pub accounts: Vec<ClaudeAccountInfo>,
     /// The account `add` or `create` just added.
@@ -1637,14 +1663,19 @@ pub struct ClaudeAccountsInfo {
     pub error: Option<String>,
     /// The browser sign-in `login` started: under way, or how it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub login: Option<ClaudeLoginInfo>,
+    pub login: Option<AccountLoginInfo>,
 }
+
+/// The names these had while Claude was the only provider with accounts.
+pub type ClaudeAccountsInfo = AccountsInfo;
+pub type ClaudeLoginInfo = AccountLoginInfo;
+pub type ClaudeAccountInfo = AccountInfo;
 
 /// Adding a Claude account by signing in to it in the browser: dinod runs Claude Code's own
 /// `claude setup-token` out of sight, the browser opens on claude.ai, and the token it prints is
 /// kept, checked and added. Never the token itself.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-pub struct ClaudeLoginInfo {
+pub struct AccountLoginInfo {
     /// Which sign-in this is: a new one gets a new number.
     pub id: u64,
     /// `starting`, `browser` (waiting for the user there), `checking` (a token came back; asking
@@ -1663,11 +1694,15 @@ pub struct ClaudeLoginInfo {
     /// `failed` because that account is here already: its number (1 for Claude Code's own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate: Option<u32>,
+    /// `added` by signing in again to an account that's here already (its sign-in had stopped
+    /// working): the same account, its name and place kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
 }
 
-/// One of your Claude accounts.
+/// One of your accounts.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-pub struct ClaudeAccountInfo {
+pub struct AccountInfo {
     /// 1 for the account Claude Code signed in with, 2 on for the others (`CLAUDE_ACCOUNT_<n>`).
     pub number: u32,
     /// Claude Code's calls go to this one now: the first that isn't spent, from the chosen one on.
@@ -1703,9 +1738,17 @@ pub struct ClaudeAccountInfo {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
+    /// Its sign-in stopped working (refused, or its login can't be renewed): it answers nothing
+    /// until the user signs in to it again (`login`), which keeps its name and place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_out: bool,
+    /// What it answered instead of an answer, other than its limit or a refused sign-in (ChatGPT
+    /// answered 400, say): passed over until `retry_at`, so a switch that didn't happen is said here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trouble: Option<String>,
 }
 
-impl ClaudeAccountInfo {
+impl AccountInfo {
     /// As dino says it: its name, or "Account 2".
     pub fn label(&self) -> String {
         account_label(self.number, self.name.as_deref())

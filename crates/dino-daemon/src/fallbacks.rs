@@ -83,6 +83,7 @@ pub(crate) fn info(st: &SessionStats) -> Option<FallbackInfo> {
             resets_at: None,
             retry_at: None,
             since: s.since,
+            account: None,
         });
     };
     Some(FallbackInfo {
@@ -95,6 +96,7 @@ pub(crate) fn info(st: &SessionStats) -> Option<FallbackInfo> {
         resets_at: f.resets_at,
         retry_at: Some(f.retry_at),
         since: f.since,
+        account: f.account,
     })
 }
 

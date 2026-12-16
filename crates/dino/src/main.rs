@@ -78,6 +78,8 @@ Setup
   dino login openrouter|chatgpt     connect a provider in your browser
   dino login <plan> [--base <url>]  connect a coding plan; reads its API key from stdin
   dino claude-token [status|create|set|remove|add-account [--browser]|remove-account <n>]
+  dino codex-accounts [add|rename <n> <name>|use <n>|remove <n>]
+                                    more ChatGPT accounts Codex switches to at its limit
   dino fallback [<agent> [<provider>:<model>... | off] [--outages] [--new-sessions <agent>[:<model>]]]
                                     choose what an agent switches to when it hits a limit
   dino power [status|setup|remove]  see what keeps your Mac awake; run agents with the lid closed
@@ -126,6 +128,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ("logout", "dino logout [<provider>]"),
     ("sync", "dino sync [status|now|resolve|undo]"),
     ("claude-token", "dino claude-token [status|create|set|remove|add-account [--browser]|remove-account <n>]"),
+    ("codex-accounts", "dino codex-accounts [add|rename <n> <name>|use <n>|remove <n>]"),
     ("power", "dino power [status|setup|remove]"),
     ("permissions", "dino permissions [--json]"),
     ("init", "dino init zsh|bash|fish"),
@@ -225,6 +228,7 @@ fn dino() -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         Some("service") => return systemd::run(&cli[1..]),
         Some("claude-token") => return cmd_claude_token(cli.get(1).map(String::as_str).unwrap_or("status"), cli.get(2).map(String::as_str), cli.get(3..).unwrap_or_default()),
+        Some("codex-accounts") => return cmd_codex_accounts(cli.get(1).map(String::as_str).unwrap_or("list"), cli.get(2).map(String::as_str), cli.get(3..).unwrap_or_default()),
         Some("fallback") => return cmd_fallback(&cli[1..]),
         Some("attach") => {
             let fresh = cli.iter().any(|a| a == "--fresh");
@@ -1103,7 +1107,7 @@ fn cmd_claude_token(action: &str, arg: Option<&str>, rest: &[String]) -> anyhow:
         Ok(Response::ClaudeAccounts { accounts }) if accounts.accounts.len() > 1 => accounts.accounts,
         _ => vec![],
     };
-    let names: Vec<String> = accounts.iter().map(account_row_name).collect();
+    let names: Vec<String> = accounts.iter().map(|a| account_row_name(a, "your Claude Code login")).collect();
     for (a, name) in accounts.iter().zip(&names) {
         rows.push((name.as_str(), account_state(a)));
     }
@@ -1117,13 +1121,13 @@ fn cmd_claude_token(action: &str, arg: Option<&str>, rest: &[String]) -> anyhow:
     Ok(())
 }
 
-/// A Claude account as `dino claude-token` lists it: "Work (2)", "you@example.com (your Claude
-/// Code login)", "Account 3".
-fn account_row_name(a: &dino_core::ipc::ClaudeAccountInfo) -> String {
+/// An account as `dino claude-token` and `dino codex-accounts` list it: "Work (2)",
+/// "you@example.com (your Claude Code login)", "Account 3"; account 1 is the agent's `own` login.
+fn account_row_name(a: &dino_core::ipc::AccountInfo, own: &str) -> String {
     let name = a.name.as_deref().map(printable);
     match (a.number, name) {
-        (1, Some(n)) => format!("{n} (your Claude Code login)"),
-        (1, None) => "Your Claude Code login".into(),
+        (1, Some(n)) => format!("{n} ({own})"),
+        (1, None) => format!("{}{}", own[..1].to_uppercase(), &own[1..]),
         (n, Some(name)) => format!("{name} ({n})"),
         (n, None) => format!("Account {n}"),
     }
@@ -1133,6 +1137,8 @@ fn account_row_name(a: &dino_core::ipc::ClaudeAccountInfo) -> String {
 /// "chosen, …" for the one the user chose to answer first.
 fn account_state(a: &dino_core::ipc::ClaudeAccountInfo) -> String {
     let state = match (a.answering, a.spent, a.resets_at, a.retry_at) {
+        _ if a.signed_out => "signed out: sign in to it again (`dino codex-accounts add`)".into(),
+        (_, _, _, Some(t)) if a.trouble.is_some() => format!("didn't answer ({}), tried again {}", printable(a.trouble.as_deref().unwrap_or_default()), automations::when(t)),
         (true, ..) => "answering now".into(),
         (_, true, Some(t), _) => format!("at its limit until {}", automations::when(t)),
         (_, true, None, Some(t)) => format!("at its limit, tried again {}", automations::when(t)),
@@ -1174,19 +1180,24 @@ fn cmd_claude_account(action: &str, arg: Option<&str>, rest: &[String]) -> anyho
         _ => "usage: dino claude-token remove-account <n>",
     };
     let n: u32 = arg.and_then(|a| a.parse().ok()).ok_or_else(|| anyhow::anyhow!(usage))?;
+    change_account(ask, "Claude Code", action.trim_end_matches("-account"), n, rest)
+}
+
+/// Rename (`rest`: the name), use first or remove account `n` of `agent`'s, as `ask` asks dinod.
+fn change_account(ask: impl Fn(&str, Option<String>, Option<u32>) -> anyhow::Result<dino_core::ipc::AccountsInfo>, agent: &str, action: &str, n: u32, rest: &[String]) -> anyhow::Result<()> {
     // As the user knows it, before it changes.
     let before = ask("status", None, None)?.accounts.into_iter().find(|a| a.number == n).map(|a| a.label()).unwrap_or_else(|| format!("Account {n}"));
-    if action == "rename-account" {
+    if action == "rename" {
         let name = rest.join(" ");
         let info = ask("rename", Some(name), Some(n))?;
         let after = info.accounts.iter().find(|a| a.number == n).map(|a| a.label()).unwrap_or_else(|| format!("Account {n}"));
         println!("{} is now called {}.", printable(&before), printable(&after));
-    } else if action == "use-account" {
+    } else if action == "use" {
         ask("use", None, Some(n))?;
         if n == 1 {
-            println!("Claude Code's calls go to {} again, from each session's next turn.", printable(&before));
+            println!("{agent}'s calls go to {} again, from each session's next turn.", printable(&before));
         } else {
-            println!("Claude Code's calls go to {} from each session's next turn. The first answer there can't use", printable(&before));
+            println!("{agent}'s calls go to {} from each session's next turn. The first answer there can't use", printable(&before));
             println!("the prompt cache, so it's slower and uses more of {}'s limit.", printable(&before));
         }
     } else {
@@ -1194,6 +1205,118 @@ fn cmd_claude_account(action: &str, arg: Option<&str>, rest: &[String]) -> anyho
         println!("{} removed.", printable(&before));
     }
     Ok(())
+}
+
+/// `dino codex-accounts`: Codex's ChatGPT accounts. Account 1 is the login Codex has itself; `add`
+/// signs in to another with Codex's own sign-in, in the browser, and dinod keeps it in a Codex
+/// home of its own. When the account answering hits its limit, Codex's calls go on with the next.
+fn cmd_codex_accounts(action: &str, arg: Option<&str>, rest: &[String]) -> anyhow::Result<()> {
+    let ask = |action: &str, value: Option<String>, account: Option<u32>| match client::request(&Request::Accounts { provider: "codex".into(), action: action.into(), value, account, order: vec![] })?
+    {
+        Response::Accounts { accounts, .. } => Ok(accounts),
+        Response::Error { message } => Err(hinted(message)),
+        _ => Err(unexpected()),
+    };
+    match action {
+        "list" | "status" => {
+            let accounts = ask("status", None, None)?.accounts;
+            let names: Vec<String> = accounts.iter().map(|a| account_row_name(a, "your Codex login")).collect();
+            let rows: Vec<(&str, String)> = accounts.iter().zip(&names).map(|(a, name)| (name.as_str(), account_state(a))).collect();
+            print!("{}", out::fields(&rows));
+            if accounts.len() == 1 {
+                println!(
+                    "
+`dino codex-accounts add` signs in to another ChatGPT account, for Codex to switch to when this one hits its limit."
+                );
+            } else if let Some(a) = accounts.iter().find(|a| a.chosen && a.number != 1) {
+                println!(
+                    "
+Codex's calls go to {} first, as you chose. When it hits its limit, the accounts after it",
+                    printable(&a.label())
+                );
+                println!("answer, then the ones before it, until its limit resets.");
+            } else {
+                println!(
+                    "
+When an account hits its limit, Codex switches to the next one until the limit resets."
+                );
+            }
+            Ok(())
+        }
+        "add" => add_codex_account(&ask),
+        // To try switching without a real limit, in a dinod started with DINO_TEST_LIMITS=1.
+        "spend" => {
+            let n: u32 = arg.and_then(|a| a.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: dino codex-accounts spend <n> [minutes]"))?;
+            let minutes = rest.first().cloned().unwrap_or_else(|| "5".into());
+            ask("spend", Some(minutes.clone()), Some(n))?;
+            println!("Account {n} is treated as spent for {minutes} minutes: Codex's calls signed as it are refused as at its limit, and go on with the next account.");
+            Ok(())
+        }
+        "rename" | "use" | "remove" => {
+            let n: u32 = arg.and_then(|a| a.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: dino codex-accounts {action} <n>{}", if action == "rename" { " <name>" } else { "" }))?;
+            change_account(ask, "Codex", action, n, rest)
+        }
+        _ => {
+            println!(
+                "usage: dino codex-accounts [add|rename <n> <name>|use <n>|remove <n>]\n\n\
+                 Codex's ChatGPT accounts: account 1 is the one Codex signed in with. When the one answering hits\n\
+                 its limit, Codex's calls go on with the next until its limit resets.\n\n\
+                 \x20 add                 sign in to another ChatGPT account, in your browser\n\
+                 \x20 rename <n> <name>   call account <n> <name> (no name: back to its email)\n\
+                 \x20 use <n>             send Codex's calls to account <n> first, from each session's next turn\n\
+                 \x20 remove <n>          forget account <n>"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// `dino codex-accounts add`: dinod has Codex start its sign-in; the page opens in the browser (and
+/// is printed, for another browser signed in to the account to add), and the account is added once
+/// Codex has signed in. Ctrl-C stops the sign-in too.
+fn add_codex_account(ask: &impl Fn(&str, Option<String>, Option<u32>) -> anyhow::Result<dino_core::ipc::AccountsInfo>) -> anyhow::Result<()> {
+    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    extern "C" fn stop(_: libc::c_int) {
+        STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let started = ask("login", None, None)?.login.ok_or_else(unexpected)?;
+    unsafe {
+        libc::signal(libc::SIGINT, stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    }
+    let mut opened = false;
+    loop {
+        if STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = ask("login_cancel", None, None);
+            println!();
+            anyhow::bail!("Cancelled.");
+        }
+        let info = ask("status", None, None)?;
+        let Some(l) = info.login.clone().filter(|l| l.id == started.id) else { anyhow::bail!("Another sign-in took this one's place.") };
+        match l.stage.as_str() {
+            "browser" if !opened => {
+                if let Some(url) = &l.url {
+                    opened = true;
+                    println!("Opening your browser to sign in to ChatGPT. Sign in with the account you want to add.");
+                    println!("Signed in to another one there? Open this in a private window instead:\n\n{}\n", printable(url));
+                    open_url(url);
+                }
+            }
+            "added" => {
+                let n = l.account.unwrap_or_default();
+                let name = info.accounts.iter().find(|a| a.number == n).map_or_else(|| format!("Account {n}"), |a| a.label());
+                if l.again {
+                    println!("Signed in to {} again, in its place in the list.", printable(&name));
+                } else {
+                    println!("{} added. When an account hits its limit, Codex switches to the next one until the limit resets.", printable(&name));
+                }
+                return Ok(());
+            }
+            "failed" => anyhow::bail!("{}", printable(l.error.as_deref().unwrap_or("The sign-in failed."))),
+            "cancelled" => anyhow::bail!("The sign-in was cancelled."),
+            _ => {}
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
 }
 
 /// The account `info` just added, as the user will know it: "Account 3" until they name it.
