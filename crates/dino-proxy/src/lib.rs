@@ -181,8 +181,8 @@ pub struct SessionStats {
     pub by_route: Vec<RouteUsage>,
     /// The route its model calls go to, by key (see `fallback::route_key`), and its name.
     pub primary: Option<(String, String)>,
-    /// The Claude account that answered its last call, by key (see `fallback::route_key` and
-    /// `accounts::key`): one turn stays on one account, unless that one is spent.
+    /// The account that answered its last call (see `signer_id`): one turn stays on one account,
+    /// unless that one is spent.
     pub(crate) signer: Option<String>,
     /// Codex's conversation was answered by more than one of its ChatGPT accounts.
     pub(crate) accounts_mixed: bool,
@@ -1333,14 +1333,15 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
     if primary.is_some() && !accounts.is_empty() {
         let (mut last, mut mixed) = (None, false);
         st.stats.update(&session, |s| (last, mixed) = (s.signer.clone(), s.accounts_mixed));
-        let mid_turn = last.clone().filter(|_| api.is_some_and(|a| !fallback::turn_start(a, &body))).and_then(|k| order.iter().find(|s| key_of(s) == k));
+        let mid_turn = last.clone().filter(|_| api.is_some_and(|a| !fallback::turn_start(a, &body))).and_then(|k| order.iter().find(|s| signer_id(s) == k));
         account = mid_turn.filter(|s| spare(s)).or_else(|| order.iter().find(|s| spare(s))).unwrap_or(&home).clone();
         // Codex's conversation, answered by another of its accounts before or from now: the
         // encrypted reasoning in it, which the account that made it may alone read, stays behind.
-        // Not known who answered it so far (dinod started since, say): only its own login is
-        // taken to have.
+        // Not known who answered it so far, as after dinod started again (this is kept in memory
+        // only): only its own login is taken to have, so a conversation another account answered
+        // before the restart goes to its own login with that account's encrypted reasoning still in.
         let other = match last {
-            Some(k) => k != key_of(&account),
+            Some(k) => k != signer_id(&account),
             None => account.is_some(),
         };
         if codex
@@ -1648,9 +1649,9 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
             }
             s.outages = (0, 0);
             if !accounts.is_empty() {
-                let key = key_of(&account);
-                s.accounts_mixed |= account != sent_as || s.signer.as_ref().is_some_and(|k| *k != key);
-                s.signer = Some(key);
+                let id = signer_id(&account);
+                s.accounts_mixed |= account != sent_as || s.signer.as_ref().is_some_and(|k| *k != id);
+                s.signer = Some(id);
             }
             // Answered by another of the user's Claude accounts than the first, that one spent:
             // shown, and noticed once, as a fallback; back on the first, as any. (Not spent: a turn
@@ -1753,6 +1754,13 @@ fn tapped(resp: reqwest::Response, mut tap: Tap) -> Body {
 /// Who signs an agent's call: another of the user's accounts (see `accounts::Spare`), or (`None`)
 /// the agent's own sign-in, the call passed on as it came.
 type Signer = Option<accounts::Spare>;
+
+/// Who `s` is, as a session remembers who answered it last: the agent's own sign-in is one signer
+/// however often it renews its token (its route key, made from that token, isn't); another
+/// account is its key, which no token changes.
+fn signer_id(s: &Signer) -> String {
+    s.as_ref().map_or_else(|| OWN_LOGIN.to_string(), |a| a.key.clone())
+}
 
 /// The route a model call is for: its key (see `fallback::route_key`), its path and name.
 pub(crate) struct Primary {
@@ -3783,6 +3791,39 @@ mod tests {
         assert!(ask().starts_with("HTTP/1.1 200"));
         assert_eq!(seen(), [(false, false)]);
         assert!(fallback::without_encrypted_reasoning(br#"{"input":[{"type":"message","role":"user","content":"hi"}]}"#).is_none(), "nothing to take out");
+    }
+
+    /// Codex renews its own login's token mid-conversation, another account added but none taking
+    /// over: it's the same signer, so the conversation goes out as it came, its encrypted reasoning
+    /// and all, and isn't taken for one another account answered.
+    #[test]
+    fn its_own_login_renewed_is_no_switch() {
+        use std::io::{Read, Write};
+        let (chatgpt, from) = stand_in(|_| reply("200 OK", "", r#"{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}"#));
+        STAND_INS.lock().unwrap().push(("renewed".into(), "chatgpt".into(), chatgpt.trim_end_matches("/api/anthropic").to_string()));
+        let proxy = Proxy::start(HashMap::new()).unwrap();
+        proxy.set_codex_accounts(vec![accounts::Spare { n: 2, key: accounts::codex_key("two"), name: "ChatGPT account 2".into(), sign: accounts::codex_sign("two-at", Some("acct-two")) }], None);
+        let here = format!("127.0.0.1:{}", proxy.port);
+        let input = json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "think"}]},
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAAA-own-reasoning"},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "more"}]},
+        ]);
+        let ask = |token: &str| {
+            let path = proxy.base_url("renewed", "chatgpt").strip_prefix(&format!("http://{here}")).unwrap().to_string() + "/codex/responses";
+            let body = json!({"model": "gpt-5.5", "input": input, "stream": false}).to_string();
+            let mut c = std::net::TcpStream::connect(&here).unwrap();
+            write!(c, "POST {path} HTTP/1.1\r\nHost: {here}\r\nAuthorization: Bearer {token}\r\nChatGPT-Account-Id: acct-own\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut out = String::new();
+            let _ = c.read_to_string(&mut out);
+            out
+        };
+        for token in ["own-at-before", "own-at-renewed", "own-at-renewed"] {
+            assert!(ask(token).starts_with("HTTP/1.1 200"));
+            let got = from.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(got.contains(&format!("bearer {token}")) && got.contains("gAAAA-own-reasoning"), "its own login, its reasoning untouched: {token}");
+        }
+        assert!(!proxy.stats.sessions.lock().unwrap().get("renewed").unwrap().accounts_mixed, "no other account answered it");
     }
 
     /// An account treated as spent on request (`Proxy::spend`, to try switching with real ChatGPT):
