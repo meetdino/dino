@@ -1636,9 +1636,9 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                     s.limit_error = Some(msg.clone());
                 }
                 // Its own route answered, if with a refusal: whatever fallback it was on, it isn't now.
-                // Unless that's another of its accounts which still answers its other models (it
-                // refused this call's alone): the session's calls for those go on with it.
-                let still_answers = |f: &fallback::OnFallback| f.account.is_some() && order.iter().any(|s| name_of(s) == f.name && st.stats.limited(&key_of(s)).is_none_or(|l| l.model.is_some()));
+                // Unless that's another of its accounts which refused this call's model alone and
+                // still answers its others: the session's calls for those go on with it.
+                let still_answers = |f: &fallback::OnFallback| f.account.is_some() && order.iter().any(|s| name_of(s) == f.name && st.stats.limited(&key_of(s)).is_some_and(|l| l.model.is_some()));
                 if account == home && primary.as_ref().is_some_and(|p| s.fallback.as_ref().is_some_and(|f| f.from == p.key && !still_answers(f))) {
                     s.fallback = None;
                 }
