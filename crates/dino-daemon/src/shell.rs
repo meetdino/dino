@@ -201,6 +201,71 @@ mod tests {
     /// folder (at a prompt) or the command (while it runs) as the title.
     const FEATURES: &str = "cursor,title";
 
+    /// A Codex typed into a dino shell (bash 3.2 and zsh) runs with the arguments dinod wrote for
+    /// it, the proxy's key in its environment alone, never on its command line; `codex resume` too.
+    /// Left as typed: what isn't a conversation (login, --version, app-server…), a provider of the
+    /// user's own (-c model_provider, --profile, OPENAI_BASE_URL), no file from dinod, a codex
+    /// function of the user's own, and (bash) a tmux pane.
+    #[test]
+    fn a_codex_typed_in_a_dino_shell_goes_through_dino() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dino-typed-codex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        // Says what it was run with: its arguments, and whether the key came in its environment.
+        std::fs::write(dir.join("bin/codex"), "#!/bin/sh\nfor a; do printf '%s|' \"$a\"; done\nprintf 'key=%s\\n' \"${DINO_PROXY_KEY-}\"\n").unwrap();
+        std::fs::set_permissions(dir.join("bin/codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("codex-args"), "-c\nmodel_provider=\"dino\"\n-c\nmodel_providers.dino.base_url=\"http://127.0.0.1:9/h/s/7/chatgpt/codex\"").unwrap();
+        std::fs::write(dir.join("codex-key"), "test-key").unwrap();
+        let wired = "-c|model_provider=\"dino\"|-c|model_providers.dino.base_url=\"http://127.0.0.1:9/h/s/7/chatgpt/codex\"|";
+        let shells = [
+            ("/bin/bash", concat!(env!("CARGO_MANIFEST_DIR"), "/shell-integration/bash/dino-agents.bash")),
+            ("/bin/zsh", concat!(env!("CARGO_MANIFEST_DIR"), "/shell-integration/zsh/dino-agents.zsh")),
+        ];
+        for (shell, script) in shells {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            let run = |before: &str, typed: &str| {
+                let line = format!("{before} DINO_CODEX_ARGS='{}'; source '{script}'; {typed}", dir.join("codex-args").display());
+                let out = std::process::Command::new(shell)
+                    .args(["-c", &line])
+                    .env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()))
+                    .env_remove("TMUX")
+                    .env_remove("OPENAI_BASE_URL")
+                    .env_remove("DINO_PROXY_KEY")
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            let through = |rest: &str| format!("{wired}{rest}key=test-key");
+            let plain = |rest: &str| format!("{rest}key=");
+            assert_eq!(run("", "codex"), through(""), "{shell}");
+            assert_eq!(run("", "codex 'fix the build'"), through("fix the build|"), "{shell}");
+            assert_eq!(run("", "codex resume -m gpt-5.5 abc-123"), through("resume|-m|gpt-5.5|abc-123|"), "{shell}");
+            assert_eq!(run("", "codex exec 'say hi'"), through("exec|say hi|"), "{shell}");
+            for (typed, rest) in [
+                ("codex login", "login|"),
+                ("codex --version", "--version|"),
+                ("codex app-server", "app-server|"),
+                ("codex mcp list", "mcp|list|"),
+                ("codex -c model_provider=mine", "-c|model_provider=mine|"),
+                ("codex --profile work", "--profile|work|"),
+            ] {
+                assert_eq!(run("", typed), plain(rest), "{shell}: {typed}");
+            }
+            assert_eq!(run("OPENAI_BASE_URL=http://mine; export OPENAI_BASE_URL;", "codex"), plain(""), "{shell}: their OPENAI_BASE_URL");
+            assert_eq!(run("codex() { echo theirs; };", "codex"), "theirs", "{shell}: their own codex function");
+            let none = format!("source '{script}'; codex");
+            let out = std::process::Command::new(shell).args(["-c", &none]).env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display())).env_remove("DINO_CODEX_ARGS").output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "key=", "{shell}: outside a dino shell, as typed");
+            if shell.ends_with("bash") {
+                assert_eq!(run("TMUX=/tmp/x;", "codex"), plain(""), "tmux owns what runs there");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn each_shell_gets_its_way_in() {
         let dir = std::env::temp_dir().join(format!("dino-shell-{}", std::process::id()));

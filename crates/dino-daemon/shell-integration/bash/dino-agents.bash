@@ -38,3 +38,42 @@ if [[ -z ${TMUX-} ]] && ! declare -F claude >/dev/null; then
         command claude "$@"
     }
 fi
+
+# Codex typed here, signed in with ChatGPT, goes through dino's proxy as a Codex dino starts does,
+# for its usage, its limits and the switch to another of your ChatGPT accounts at one: dinod writes
+# the arguments it starts Codex with, one a line, into $DINO_CODEX_ARGS, and the proxy's key beside
+# them (codex-key), which goes to that run alone in its environment (DINO_PROXY_KEY), never on its
+# command line, as for a Codex dino starts. No file: shell agents off, "Keep as terminal", routing
+# off, an API-key login, or a provider of the user's own in Codex's config. Left alone: a run that
+# isn't a conversation (login, mcp, app-server, --version…), one naming a provider or profile of
+# its own, an OPENAI_BASE_URL of the user's, a codex function of their own, and tmux panes.
+if [[ -z ${TMUX-} ]] && ! declare -F codex >/dev/null; then
+    _dino_codex_run() {
+        [[ -z ${OPENAI_BASE_URL-} ]] || return 1
+        local a prev=
+        for a in "$@"; do
+            case $a in
+                -h|--help|-V|--version|--oss|-p|--profile|--profile=*|--config=model_provider*|--config=openai_base_url*|--config=chatgpt_base_url*) return 1 ;;
+                model_provider*|openai_base_url*|chatgpt_base_url*)
+                    if [[ $prev == -c || $prev == --config ]]; then return 1; fi ;;
+            esac
+            prev=$a
+        done
+        case ${1-} in
+            login|logout|mcp|mcp-server|plugin|app-server|app|completion|update|doctor|sandbox|debug|features|apply|cloud|agents|queue|archive|delete|unarchive|migrate-rollouts|migrate-nfs-db|exec-server|remote-control|help) return 1 ;;
+        esac
+        return 0
+    }
+
+    codex() {
+        if [[ -n ${DINO_CODEX_ARGS-} && -r $DINO_CODEX_ARGS && -r ${DINO_CODEX_ARGS%/*}/codex-key ]] && _dino_codex_run "$@"; then
+            local line
+            local -a args
+            args=()
+            while IFS= read -r line || [[ -n $line ]]; do args+=("$line"); done < "$DINO_CODEX_ARGS"
+            DINO_PROXY_KEY=$(< "${DINO_CODEX_ARGS%/*}/codex-key") command codex "${args[@]}" "$@"
+            return
+        fi
+        command codex "$@"
+    }
+fi
