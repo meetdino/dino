@@ -218,11 +218,13 @@ struct AccountsSection: View {
             }
         }
         .sheet(isPresented: $adding) {
-            let call: (String, String?, UInt32?, @escaping @MainActor (Result<ClaudeAccountsInfo, Error>) -> Void) -> Void = { action, value, account, done in call(action, value: value, account: account, then: done) }
+            // Named apart from `call(_:value:account:order:then:)`: a Swift before 6.4 takes a `call`
+            // here for this closure itself, in its own initializer.
+            let perform: (String, String?, UInt32?, @escaping @MainActor (Result<ClaudeAccountsInfo, Error>) -> Void) -> Void = { action, value, account, done in self.call(action, value: value, account: account, then: done) }
             if kind == .claude {
-                AddClaudeAccountSheet(info: info, call: call, close: { adding = false })
+                AddClaudeAccountSheet(info: info, call: perform, close: { adding = false })
             } else {
-                AddCodexAccountSheet(info: info, ask: call, close: { adding = false })
+                AddCodexAccountSheet(info: info, ask: perform, close: { adding = false })
             }
         }
         .sheet(item: $renaming) { a in

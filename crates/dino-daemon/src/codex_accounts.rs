@@ -1007,7 +1007,8 @@ done
             // SAFETY: as DINO_TEST_LOGIN.
             unsafe { std::env::set_var("DINO_TEST_RENEW", dir.join("renew-mode")) };
             let r = renew_account(&codex, &folders[1]);
-            assert!(matches!(r, Ok(Renewal::Renewed)), "{mode}: {r:?}");
+            // Not printed: a renewal's outcome comes from a login.
+            assert!(matches!(r, Ok(Renewal::Renewed)), "{mode}: not renewed");
             assert!(std::fs::read_to_string(home.join("auth.json")).unwrap().contains(&format!(r#""refresh_token":"renewed-{mode}""#)), "{mode}");
         }
         // Stopped midway through writing it: the part isn't moved in; the login stays as it was.
