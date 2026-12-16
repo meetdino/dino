@@ -545,11 +545,19 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
             // minutes) rather than asking every 30 seconds all night.
             let mut failed = 0u32;
             loop {
-                match chatgpt::refresh_if_due(&chatgpt::Endpoints::default().token, &load_keys()) {
+                let keys = load_keys();
+                // The sign-in this refresh is for: one made or gone meanwhile isn't touched.
+                let old = keys.get(chatgpt::REFRESH_KEY).cloned().unwrap_or_default();
+                match chatgpt::refresh_if_due(&chatgpt::Endpoints::default().token, &keys) {
                     Ok(Some(t)) => {
                         failed = 0;
-                        if let Err(e) = save_chatgpt(&d, &t) {
-                            eprintln!("dinod: couldn't keep the new ChatGPT sign-in: {e}");
+                        match chatgpt::keep_refreshed(&old, &t) {
+                            Ok(true) => {
+                                providers::set_error("chatgpt", None);
+                                keys_changed(&d);
+                            }
+                            Ok(false) => {}
+                            Err(e) => eprintln!("dinod: couldn't keep the new ChatGPT sign-in: {e}"),
                         }
                     }
                     Ok(None) => failed = 0,
@@ -557,7 +565,7 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
                         failed += 1;
                         eprintln!("dinod: ChatGPT sign-in refresh: {e} (try {failed}, next in {}s)", refresh_wait(failed).as_secs());
                         // Turned down: signed out, and it says why, rather than asking again every time.
-                        if e.downcast_ref::<chatgpt::Refused>().is_some() && chatgpt::SIGNED_IN.iter().try_for_each(|k| settings::set_key(k, None)).is_ok() {
+                        if e.downcast_ref::<chatgpt::Refused>().is_some() && chatgpt::forget_refused(&old).unwrap_or(false) {
                             keys_changed(&d);
                         }
                         providers::set_error("chatgpt", Some(format!("Sign in with ChatGPT again: {e}")));
