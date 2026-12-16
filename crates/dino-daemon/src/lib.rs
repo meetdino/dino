@@ -24,6 +24,7 @@ use dino_core::{claude_config, claude_token, detect_agents, load_keys, new_uuid,
 use dino_proxy::{Activity, Proxy, SessionStats};
 use dino_term::{Pane, SpawnSpec};
 
+mod accounts;
 mod agentlog;
 mod agentserver;
 #[cfg_attr(target_os = "linux", path = "awake_linux.rs")]

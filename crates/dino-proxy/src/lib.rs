@@ -1019,6 +1019,11 @@ fn account_name(st: &AppState, n: u32, token: &str) -> String {
     st.account_names.read().unwrap().get(&accounts::key(token)).cloned().unwrap_or_else(|| accounts::name(n))
 }
 
+/// Another of the user's Claude accounts, account `n` signing with `token`, as a call takes it.
+fn claude_spare(st: &AppState, n: u32, token: &str) -> accounts::Spare {
+    accounts::Spare { n, key: accounts::key(token), name: account_name(st, n, token), sign: vec![("authorization", format!("Bearer {token}"))] }
+}
+
 /// Most of a request (or an upstream answer) held at once. Generous: requests carry images.
 const MAX_BODY: usize = 64 << 20;
 
@@ -1181,11 +1186,12 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
     // The user's other Claude accounts, for Claude Code's own calls to Anthropic signed in with a
     // subscription: one signs them when it's the one chosen, or while the ones tried before it are
     // spent.
-    let accounts = if subscription && signed_as.is_none() { accounts::others(&st.keys.read().unwrap()) } else { vec![] };
+    let accounts: Vec<accounts::Spare> =
+        if subscription && signed_as.is_none() { accounts::others(&st.keys.read().unwrap()).into_iter().map(|(n, t)| claude_spare(&st, n, &t)).collect() } else { vec![] };
     // The one the user chose to answer first, when it's one of them (see `Proxy::set_chosen_account`):
     // the call's route is that account's, signed with its token, and Claude Code's own sign-in is
     // one it goes on with while it's spent. `None`: Claude Code's own, as it signed the call.
-    let home: Signer = st.chosen.read().unwrap().as_ref().and_then(|c| accounts.iter().find(|(_, t)| t == c).cloned());
+    let home: Signer = st.chosen.read().unwrap().as_ref().map(|c| accounts::key(c)).and_then(|k| accounts.iter().find(|s| s.key == k).cloned());
     // Every account that can sign the call, in the order they're tried: the first, the ones after
     // it, then from the top (Claude Code's own) to the ones before it.
     let order: Vec<Signer> = {
@@ -1195,12 +1201,15 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
     };
     let own_key = primary.as_ref().map(|p| p.key.clone()).unwrap_or_default();
     let primary = match (&home, primary) {
-        (Some((n, t)), Some(p)) => Some(Primary { key: accounts::key(t), tag: RouteTag { path: p.tag.path, name: account_name(&st, *n, t) } }),
+        (Some(a), Some(p)) => Some(Primary { key: a.key.clone(), tag: RouteTag { path: p.tag.path, name: a.name.clone() } }),
         (_, p) => p,
     };
     // Each account as fallbacks track it, and as the session names it: Claude Code's own as "Claude".
-    let key_of = |s: &Signer| s.as_ref().map_or_else(|| own_key.clone(), |(_, t)| accounts::key(t));
-    let name_of = |s: &Signer| s.as_ref().map_or_else(|| fallback::CLAUDE.to_string(), |(n, t)| account_name(&st, *n, t));
+    let key_of = |s: &Signer| s.as_ref().map_or_else(|| own_key.clone(), |a| a.key.clone());
+    let name_of = |s: &Signer| s.as_ref().map_or_else(|| fallback::CLAUDE.to_string(), |a| a.name.clone());
+    // Where the windows of a call it signs are kept.
+    let signed_key = signed_as.as_ref().map(|(_, t)| accounts::key(t));
+    let quota_of = |s: &Signer| quota_key(&provider, s.as_ref().map(|a| a.key.as_str()).or(signed_key.as_deref()));
     let spare = |s: &Signer| st.stats.limited(&key_of(s)).is_none();
     if is_model_call {
         st.stats.update(&session, |s| {
@@ -1258,19 +1267,20 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
     let method = parts.method.clone();
     let on_mac = runtime.is_some();
     let (headers, hosted_ref, url_ref, method_ref) = (&parts.headers, &hosted, &url, &method);
-    // `account`: another of the user's Claude accounts signs the call instead (see `accounts`).
-    let send = |body: Bytes, account: Option<&str>| {
-        let bearer = account.map(|t| format!("Bearer {t}"));
+    // `account`: another of the user's accounts signs the call instead (see `accounts`), its headers
+    // in place of the agent's own.
+    let send = |body: Bytes, account: Option<&accounts::Spare>| {
+        let sign: Vec<(&'static str, String)> = account.map(|a| a.sign.clone()).unwrap_or_default();
         st.upstream.send(on_mac, move |client| {
             let mut up = client.request(method_ref.clone(), url_ref).body(body.clone());
             for (name, value) in headers.iter().filter(|(n, _)| !hop_by_hop(n)) {
-                if hosted_ref.as_ref().is_some_and(|h| h.1(name.as_str())) || (bearer.is_some() && name == "authorization") {
+                if hosted_ref.as_ref().is_some_and(|h| h.1(name.as_str())) || sign.iter().any(|(n, _)| name == n) {
                     continue;
                 }
                 up = up.header(name, value);
             }
-            if let Some(b) = &bearer {
-                up = up.header("authorization", b);
+            for (name, value) in &sign {
+                up = up.header(*name, value);
             }
             for (name, value) in hosted_ref.iter().flat_map(|h| &h.0) {
                 up = up.header(*name, value);
@@ -1299,7 +1309,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
         log(format_args!("{session} {provider} {method} /{rest} -> upstream error: {e:?}"));
         upstream::unreachable(&rest, &msg)
     };
-    let mut resp = match send(body.clone(), account.as_ref().map(|a| a.1.as_str())).await {
+    let mut resp = match send(body.clone(), account.as_ref()).await {
         Ok(r) => r,
         Err(e) => {
             // Unreachable: down, if it goes on and the chain counts outages.
@@ -1358,10 +1368,10 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                 let (key, name) = (key_of(&account), name_of(&account));
                 st.stats.mark_limited(&key, &name, &t);
                 st.stats.refusals.lock().unwrap().insert(key.clone(), Refusal { status, headers: headers.clone(), text: text.clone() });
-                record_quota(&st.stats, &quota_key(&provider, account.as_ref().or(signed_as.as_ref())), &headers);
+                record_quota(&st.stats, &quota_of(&account), &headers);
                 for next in order.iter().filter(|s| **s != account && spare(s)) {
                     let (next_key, next_name) = (key_of(next), name_of(next));
-                    match send(body.clone(), next.as_ref().map(|a| a.1.as_str())).await {
+                    match send(body.clone(), next.as_ref()).await {
                         Ok(r) if r.status().is_success() => {
                             log(format_args!("{session} {name} is spent; {next_name} answers"));
                             // The refusal is a call of its own, for statistics.
@@ -1373,7 +1383,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                             let (s2, h2) = (r.status(), r.headers().clone());
                             let t2 = read_capped(r, MAX_BODY).await.unwrap_or_default();
                             log(format_args!("{session} {next_name} -> {s2}"));
-                            record_quota(&st.stats, &quota_key(&provider, next.as_ref()), &h2);
+                            record_quota(&st.stats, &quota_key(&provider, next.as_ref().map(|a| a.key.as_str())), &h2);
                             if let Some(tr) = fallback::classify(s2.as_u16(), &h2, &t2) {
                                 st.stats.mark_limited(&next_key, &next_name, &tr);
                                 if tr.kind == fallback::Kind::Quota {
@@ -1391,7 +1401,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
             }
             log(format_args!("{session} {provider} {method} /{rest} -> {status}"));
             // Each Claude account's windows are its own: kept by the account that signed the call.
-            record_quota(&st.stats, &quota_key(&provider, account.as_ref().or(signed_as.as_ref())), &headers);
+            record_quota(&st.stats, &quota_of(&account), &headers);
             // Spent: known as such (for new sessions, and the other sessions on it), and with a
             // chain, answered by it. Down, for a chain that counts outages, once it goes on.
             if let Some(p) = &primary {
@@ -1473,7 +1483,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
             .collect();
         log(format_args!("  headers: {}", names.join(" ")));
     }
-    record_quota(&st.stats, &quota_key(&provider, account.as_ref().or(signed_as.as_ref())), resp.headers());
+    record_quota(&st.stats, &quota_of(&account), resp.headers());
     if !status.is_success() && is_model_call {
         st.stats.update(&session, |s| s.errors += 1);
     } else if is_model_call {
@@ -1513,7 +1523,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                         retry_at: spent.retry_at,
                         since: fallback::now(),
                         step: 0,
-                        account: Some(account.as_ref().map_or(1, |a| a.0)),
+                        account: Some(account.as_ref().map_or(1, |a| a.n)),
                     });
                 }
                 // Still on it: when the first is back is as that's found now (it may have been
@@ -1593,9 +1603,9 @@ fn tapped(resp: reqwest::Response, mut tap: Tap) -> Body {
     }))
 }
 
-/// Who signs a call of Claude Code's to Anthropic: another of the user's Claude accounts, by its
-/// number and token, or (`None`) Claude Code's own sign-in, the call passed on as it came.
-type Signer = Option<(u32, String)>;
+/// Who signs an agent's call: another of the user's accounts (see `accounts::Spare`), or (`None`)
+/// the agent's own sign-in, the call passed on as it came.
+type Signer = Option<accounts::Spare>;
 
 /// The route a model call is for: its key (see `fallback::route_key`), its path and name.
 pub(crate) struct Primary {
@@ -2140,10 +2150,10 @@ fn error(status: StatusCode, msg: String) -> Response<Body> {
     Response::builder().status(status).body(Body::from(msg)).unwrap()
 }
 
-/// Where a call's usage windows are kept: by its provider, or for another of the user's Claude
-/// accounts, by that account (see `accounts::key`), so one account's use never reads as another's.
-fn quota_key(provider: &str, account: Option<&(u32, String)>) -> String {
-    account.map_or_else(|| provider.to_string(), |(_, token)| accounts::key(token))
+/// Where a call's usage windows are kept: by its provider, or for another of the user's accounts,
+/// by that account's key (see `accounts::Spare`), so one account's use never reads as another's.
+fn quota_key(provider: &str, account: Option<&str>) -> String {
+    account.map_or_else(|| provider.to_string(), str::to_string)
 }
 
 /// Subscription windows from response headers: Claude's `anthropic-ratelimit-unified-5h-utilization`

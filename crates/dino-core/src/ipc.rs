@@ -1621,9 +1621,9 @@ pub struct ClaudeTokenInfo {
     pub account_name: Option<String>,
 }
 
-/// Your Claude accounts as dinod holds them: never their tokens.
+/// Your accounts of one provider as dinod holds them: never their tokens.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-pub struct ClaudeAccountsInfo {
+pub struct AccountsInfo {
     /// Claude Code's own sign-in first (number 1), then your other accounts in the order they're tried.
     pub accounts: Vec<ClaudeAccountInfo>,
     /// The account `add` or `create` just added.
@@ -1637,14 +1637,19 @@ pub struct ClaudeAccountsInfo {
     pub error: Option<String>,
     /// The browser sign-in `login` started: under way, or how it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub login: Option<ClaudeLoginInfo>,
+    pub login: Option<AccountLoginInfo>,
 }
+
+/// The names these had while Claude was the only provider with accounts.
+pub type ClaudeAccountsInfo = AccountsInfo;
+pub type ClaudeLoginInfo = AccountLoginInfo;
+pub type ClaudeAccountInfo = AccountInfo;
 
 /// Adding a Claude account by signing in to it in the browser: dinod runs Claude Code's own
 /// `claude setup-token` out of sight, the browser opens on claude.ai, and the token it prints is
 /// kept, checked and added. Never the token itself.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-pub struct ClaudeLoginInfo {
+pub struct AccountLoginInfo {
     /// Which sign-in this is: a new one gets a new number.
     pub id: u64,
     /// `starting`, `browser` (waiting for the user there), `checking` (a token came back; asking
@@ -1665,9 +1670,9 @@ pub struct ClaudeLoginInfo {
     pub duplicate: Option<u32>,
 }
 
-/// One of your Claude accounts.
+/// One of your accounts.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-pub struct ClaudeAccountInfo {
+pub struct AccountInfo {
     /// 1 for the account Claude Code signed in with, 2 on for the others (`CLAUDE_ACCOUNT_<n>`).
     pub number: u32,
     /// Claude Code's calls go to this one now: the first that isn't spent, from the chosen one on.
@@ -1705,7 +1710,7 @@ pub struct ClaudeAccountInfo {
     pub plan: Option<String>,
 }
 
-impl ClaudeAccountInfo {
+impl AccountInfo {
     /// As dino says it: its name, or "Account 2".
     pub fn label(&self) -> String {
         account_label(self.number, self.name.as_deref())

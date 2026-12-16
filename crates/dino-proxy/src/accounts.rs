@@ -40,6 +40,17 @@ pub fn is_key(key: &str) -> bool {
     key.starts_with(KEY_PREFIX)
 }
 
+/// Another account a call can be signed with in place of the agent's own sign-in: its number in
+/// the list, how fallbacks and windows know it (`key`: never its token), what a session on it
+/// says, and the headers that sign as it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spare {
+    pub n: u32,
+    pub key: String,
+    pub name: String,
+    pub sign: Vec<(&'static str, String)>,
+}
+
 /// As the session shows it.
 pub fn name(n: u32) -> String {
     format!("Claude account {n}")
