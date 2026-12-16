@@ -330,6 +330,15 @@ pub(crate) fn serve(d: &Arc<Daemon>, action: &str, value: Option<String>, accoun
             })?;
         }
         "login_cancel" => cancel(),
+        // Try switching without a real limit: account `account` treated as spent for `value`
+        // minutes (see `Proxy::spend`). Only in a dinod started for that.
+        "spend" => {
+            anyhow::ensure!(std::env::var("DINO_TEST_LIMITS").is_ok_and(|v| v == "1"), "only a dinod started with DINO_TEST_LIMITS=1 treats an account as spent on request");
+            let n = account.ok_or_else(|| anyhow::anyhow!("which account?"))?;
+            let minutes: u64 = value.as_deref().unwrap_or("5").parse().map_err(|_| anyhow::anyhow!("for how many minutes?"))?;
+            let key = if n == 1 { None } else { Some(codex_key(&id_of(n).ok_or_else(|| anyhow::anyhow!("there's no Account {n}"))?)) };
+            d.proxy.spend(key.as_deref(), crate::now_secs() + minutes * 60);
+        }
         "rename" => {
             let n = account.ok_or_else(|| anyhow::anyhow!("which account?"))?;
             let id = if n == 1 { None } else { Some(id_of(n).ok_or_else(|| anyhow::anyhow!("there's no Account {n} to rename"))?) };

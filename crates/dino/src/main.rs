@@ -1243,6 +1243,14 @@ When an account hits its limit, Codex switches to the next one until the limit r
             Ok(())
         }
         "add" => add_codex_account(&ask),
+        // To try switching without a real limit, in a dinod started with DINO_TEST_LIMITS=1.
+        "spend" => {
+            let n: u32 = arg.and_then(|a| a.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: dino codex-accounts spend <n> [minutes]"))?;
+            let minutes = rest.first().cloned().unwrap_or_else(|| "5".into());
+            ask("spend", Some(minutes.clone()), Some(n))?;
+            println!("Account {n} is treated as spent for {minutes} minutes: Codex's calls signed as it are refused as at its limit, and go on with the next account.");
+            Ok(())
+        }
         "rename" | "use" | "remove" => {
             let n: u32 = arg.and_then(|a| a.parse().ok()).ok_or_else(|| anyhow::anyhow!("usage: dino codex-accounts {action} <n>{}", if action == "rename" { " <name>" } else { "" }))?;
             change_account(ask, "Codex", action, n, rest)

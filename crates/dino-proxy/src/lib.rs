@@ -710,6 +710,7 @@ impl Proxy {
             account_names: Arc::default(),
             chosen: Arc::default(),
             codex: Arc::default(),
+            test_spent: Arc::default(),
             plans: Arc::default(),
             chains: Arc::default(),
             budget: budget.clone(),
@@ -860,6 +861,14 @@ impl Proxy {
             name,
             &fallback::Trigger { kind: fallback::Kind::SignedOut, resets_at: None, said: "Codex couldn't renew its login: sign in to it again in Settings → Accounts".into() },
         );
+    }
+
+    /// Treat Codex's account `key` (`None`: Codex's own login) as spent until `until` (Unix
+    /// seconds), to see Codex switch accounts without waiting for a real limit: its calls are
+    /// answered here with ChatGPT's own usage-limit refusal, never sent, and so go on with the next
+    /// account as at a real limit. dinod allows it only when started with `DINO_TEST_LIMITS=1`.
+    pub fn spend(&self, key: Option<&str>, until: u64) {
+        self.state.test_spent.write().unwrap().insert(key.unwrap_or(OWN_LOGIN).to_string(), until);
     }
 
     /// Codex's other ChatGPT accounts, in the order they're tried (see `accounts::codex_key`,
@@ -1056,6 +1065,8 @@ pub(crate) struct AppState {
     /// Codex's other ChatGPT accounts, in order, and the key of the one chosen to answer first (see
     /// `Proxy::set_codex_accounts`).
     codex: Arc<RwLock<(Vec<accounts::Spare>, Option<String>)>>,
+    /// Codex's accounts treated as spent until when, to try switching (see `Proxy::spend`).
+    test_spent: Arc<RwLock<HashMap<String, u64>>>,
     /// Coding plans, by id (see `plan`).
     plans: Arc<RwLock<plan::Plans>>,
     /// What each session falls back to, by session id (see `fallback`).
@@ -1069,7 +1080,16 @@ pub(crate) struct AppState {
     secret: Arc<str>,
 }
 
+/// Codex's own login, among the accounts treated as spent (see `Proxy::spend`).
+const OWN_LOGIN: &str = "own";
+
 impl AppState {
+    /// Until when Codex's account `key` (`None`: its own login) is treated as spent, while it is.
+    fn test_spent(&self, key: Option<&str>) -> Option<u64> {
+        let now = fallback::now();
+        self.test_spent.read().unwrap().get(key.unwrap_or(OWN_LOGIN)).copied().filter(|until| *until > now)
+    }
+
     /// The client for hosted APIs (the free tier's provider, its catalog).
     fn client(&self) -> reqwest::Client {
         self.upstream.client(false)
@@ -1362,7 +1382,9 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
     // in place of the agent's own.
     let send = |body: Bytes, account: Option<&accounts::Spare>| {
         let sign: Vec<(&'static str, String)> = account.map(|a| a.sign.clone()).unwrap_or_default();
-        st.upstream.send(on_mac, move |client| {
+        // A Codex account the user said to treat as spent, to try switching (see `Proxy::spend`).
+        let spent = codex.then(|| st.test_spent(account.map(|a| a.key.as_str()))).flatten();
+        let sent = st.upstream.send(on_mac, move |client| {
             let mut up = client.request(method_ref.clone(), url_ref).body(body.clone());
             for (name, value) in headers.iter().filter(|(n, _)| !hop_by_hop(n)) {
                 // Another of Codex's accounts signing: none of the agent's own credentials go with it,
@@ -1380,7 +1402,16 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                 up = up.header(*name, value);
             }
             up
-        })
+        });
+        async move {
+            match spent {
+                Some(until) => {
+                    let body = format!(r#"{{"error":{{"type":"usage_limit_reached","message":"The usage limit has been reached (dino: treated as spent, to try switching)","resets_at":{until}}}}}"#);
+                    Ok(reqwest::Response::from(axum::http::Response::builder().status(429).header("content-type", "application/json").body(body).expect("a response")))
+                }
+                None => sent.await,
+            }
+        }
     };
     // A model call that got no answer to count, for statistics.
     let failed = |status: CallStatus, model: Option<String>| {
@@ -3752,6 +3783,44 @@ mod tests {
         assert!(ask().starts_with("HTTP/1.1 200"));
         assert_eq!(seen(), [(false, false)]);
         assert!(fallback::without_encrypted_reasoning(br#"{"input":[{"type":"message","role":"user","content":"hi"}]}"#).is_none(), "nothing to take out");
+    }
+
+    /// An account treated as spent on request (`Proxy::spend`, to try switching with real ChatGPT):
+    /// its calls never go out, the same call goes on with the next account as at a real limit, and
+    /// once the time is up it's asked again.
+    #[test]
+    fn an_account_treated_as_spent_switches_the_same_call() {
+        use std::io::{Read, Write};
+        let (chatgpt, from) = stand_in(|_| reply("200 OK", "", r#"{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}"#));
+        STAND_INS.lock().unwrap().push(("spend".into(), "chatgpt".into(), chatgpt.trim_end_matches("/api/anthropic").to_string()));
+        let proxy = Proxy::start(HashMap::new()).unwrap();
+        proxy.set_codex_accounts(vec![accounts::Spare { n: 2, key: accounts::codex_key("two"), name: "ChatGPT account 2".into(), sign: accounts::codex_sign("two-at", Some("acct-two")) }], None);
+        let here = format!("127.0.0.1:{}", proxy.port);
+        let ask = || {
+            let path = proxy.base_url("spend", "chatgpt").strip_prefix(&format!("http://{here}")).unwrap().to_string() + "/codex/responses";
+            let body = json!({"model": "gpt-5.5", "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}], "stream": false}).to_string();
+            let mut c = std::net::TcpStream::connect(&here).unwrap();
+            write!(c, "POST {path} HTTP/1.1\r\nHost: {here}\r\nAuthorization: Bearer own-at\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                .unwrap();
+            let mut out = String::new();
+            let _ = c.read_to_string(&mut out);
+            out
+        };
+        let signers = || {
+            std::iter::from_fn(|| from.recv_timeout(std::time::Duration::from_millis(400)).ok())
+                .map(|r| r.lines().find_map(|l| l.strip_prefix("authorization: ")).unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        };
+        let until = fallback::now() + 60;
+        proxy.spend(None, until);
+        assert!(ask().starts_with("HTTP/1.1 200"));
+        assert_eq!(signers(), ["bearer two-at"], "its own login's call never went out");
+        let f = proxy.stats.session("spend").fallback.expect("on account 2");
+        assert_eq!((f.account, f.resets_at), (Some(2), Some(until)));
+        proxy.spend(None, 0);
+        proxy.stats.limited.lock().unwrap().clear();
+        assert!(ask().starts_with("HTTP/1.1 200"));
+        assert_eq!(signers(), ["bearer own-at"], "time up: its own again");
     }
 
     /// The real thing, by hand: `DINO_CLAUDE_ACCOUNT_FILE=<file with a setup-token> cargo test -p
