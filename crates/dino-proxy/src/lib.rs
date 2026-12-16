@@ -557,8 +557,8 @@ impl Stats {
         for k in keys {
             let l = self.limited(k)?;
             // One its organization turned off isn't back at any time it says, nor one whose sign-in
-            // was refused (see `accounts::signed_out`).
-            if !matches!(l.kind, fallback::Kind::TurnedOff | fallback::Kind::Outage) {
+            // was refused (see `accounts::refused`).
+            if !matches!(l.kind, fallback::Kind::TurnedOff | fallback::Kind::Outage | fallback::Kind::SignedOut) {
                 spent.push((l.resets_at.unwrap_or(l.retry_at), k));
             }
         }
@@ -841,10 +841,22 @@ impl Proxy {
         Some(out)
     }
 
-    /// Account `key` was signed in to again: what its old sign-in was refused (see
-    /// `accounts::signed_out`) no longer holds.
+    /// Account `key` was signed in to again, or its login renewed: what its old sign-in was
+    /// refused (see `accounts::refused`) no longer holds.
     pub fn signed_in(&self, key: &str) {
-        self.stats.not_limited(key);
+        if self.stats.limited(key).is_some_and(|l| l.kind == fallback::Kind::SignedOut) {
+            self.stats.not_limited(key);
+        }
+    }
+
+    /// Account `key` (called `name`) is signed out: its login couldn't be renewed. Nothing signs
+    /// with it until it's renewed or signed in to again (`signed_in`).
+    pub fn signed_out(&self, key: &str, name: &str) {
+        self.stats.mark_limited(
+            key,
+            name,
+            &fallback::Trigger { kind: fallback::Kind::SignedOut, resets_at: None, said: "Codex couldn't renew its login: sign in to it again in Settings → Accounts".into() },
+        );
     }
 
     /// Codex's other ChatGPT accounts, in the order they're tried (see `accounts::codex_key`,
@@ -1428,12 +1440,12 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                 && primary.is_some()
                 && let Some(t) = fallback::classify(status.as_u16(), &headers, &text)
                     .filter(|t| matches!(t.kind, fallback::Kind::Quota | fallback::Kind::TurnedOff))
-                    .or_else(|| accounts::signed_out(status.as_u16(), codex && account.is_some()))
+                    .or_else(|| accounts::refused(status.as_u16(), codex && account.is_some()))
             {
                 let (key, name) = (key_of(&account), name_of(&account));
                 st.stats.mark_limited(&key, &name, &t);
                 // Another account's sign-in refused is never passed on: the agent would take it for its own.
-                if t.kind != fallback::Kind::Outage {
+                if t.kind != fallback::Kind::SignedOut {
                     st.stats.refusals.lock().unwrap().insert(key.clone(), Refusal { status, headers: headers.clone(), text: text.clone() });
                 }
                 record_quota(&st.stats, &quota_of(&account), &headers);
@@ -1452,7 +1464,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                             let t2 = read_capped(r, MAX_BODY).await.unwrap_or_default();
                             log(format_args!("{session} {next_name} -> {s2}"));
                             record_quota(&st.stats, &quota_key(&provider, next.as_ref().map(|a| a.key.as_str())), &h2);
-                            if let Some(tr) = fallback::classify(s2.as_u16(), &h2, &t2).or_else(|| accounts::signed_out(s2.as_u16(), codex && next.is_some())) {
+                            if let Some(tr) = fallback::classify(s2.as_u16(), &h2, &t2).or_else(|| accounts::refused(s2.as_u16(), codex && next.is_some())) {
                                 st.stats.mark_limited(&next_key, &next_name, &tr);
                                 if tr.kind == fallback::Kind::Quota {
                                     st.stats.refusals.lock().unwrap().insert(next_key, Refusal { status: s2, headers: h2, text: t2 });
@@ -1539,7 +1551,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                 }
                 // Another of Codex's accounts refused for its sign-in, and no refusal of a spent
                 // one to pass on instead: never that one, which Codex would take for its own.
-                None if codex && account.is_some() && accounts::signed_out(status.as_u16(), true).is_some() => {
+                None if codex && account.is_some() && accounts::refused(status.as_u16(), true).is_some() => {
                     return error(StatusCode::SERVICE_UNAVAILABLE, "dino: none of your ChatGPT accounts can answer now (signed out, or at their limit)".into());
                 }
                 None => (status, headers, text),
@@ -3540,7 +3552,7 @@ mod tests {
         assert_eq!(asked(2), ["bearer two-at", "bearer three-at"]);
         nothing_more();
         let three = proxy.stats.limited(&accounts::codex_key("three")).expect("passed over for a while");
-        assert_eq!(three.kind, fallback::Kind::Outage);
+        assert_eq!(three.kind, fallback::Kind::SignedOut);
 
         // Its own resets: back on it as the next turn starts.
         own_back.store(true, Ordering::Relaxed);
@@ -3649,7 +3661,7 @@ mod tests {
         proxy.set_codex_accounts(vec![spare(2, "barred", "barred-at", Some("acct-barred"))], None);
         let out = ask("cs-403", "/codex/responses");
         assert!(out.starts_with("HTTP/1.1 429") && !out.contains("turned off Codex"), "{out}");
-        assert_eq!(proxy.stats.limited(&accounts::codex_key("barred")).map(|l| l.kind), Some(fallback::Kind::Outage));
+        assert_eq!(proxy.stats.limited(&accounts::codex_key("barred")).map(|l| l.kind), Some(fallback::Kind::TurnedOff), "a 403: refused access, tried again in a while");
         drain(&from);
 
         // Every account spent, a chain set: the chain's route answers with its own key, and nothing

@@ -130,10 +130,6 @@ fn workspace(what: &str) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Accounts whose login Codex couldn't renew, as it isn't signed in any more: signed out until
-/// signed in to again.
-static SIGNED_OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
 /// What a sign-in made: account `n`, its folder `id`; `again` when it was one here already, its
 /// login replaced.
 struct Added {
@@ -154,7 +150,6 @@ fn add(staged: &Path, login: &Login) -> Result<Added, Failed> {
     for (i, other) in ids.iter().enumerate() {
         if read_login(&root().join(other)).is_some_and(|o| same(&o, login)) {
             std::fs::rename(staged.join("auth.json"), root().join(other).join("auth.json")).map_err(anyhow::Error::from)?;
-            SIGNED_OUT.lock().unwrap().retain(|s| s != other);
             return Ok(Added { n: i as u32 + 2, id: other.clone(), again: true });
         }
     }
@@ -418,13 +413,19 @@ fn rows(d: &Daemon) -> Vec<AccountInfo> {
         let login = read_login(&root().join(&id));
         let key = codex_key(&id);
         let spent = d.proxy.stats.limited(&key);
-        // Refused for its sign-in (see `dino_proxy::accounts::signed_out`), Codex couldn't renew it,
-        // or there's no login to sign with.
-        let signed_out = spent.as_ref().is_some_and(|l| l.kind == dino_proxy::fallback::Kind::Outage) || login.is_none() || SIGNED_OUT.lock().unwrap().contains(&id);
+        // As the proxy has it, which signs with it only while it isn't (see
+        // `dino_proxy::accounts::refused`, `Proxy::signed_out`); or there's no login to sign with.
+        let signed_out = spent.as_ref().is_some_and(|l| l.kind == dino_proxy::fallback::Kind::SignedOut) || login.is_none();
         let spent = spent.filter(|_| !signed_out);
         out.push(Row { number: n, spent, quota: d.proxy.stats.quota(&key), name: name(n, Some(&id), login.as_ref()), email: login.and_then(|l| l.email), plan: None, signed_out });
     }
     accounts::rows(out, chosen().or(Some(1)))
+}
+
+/// Account `id` as dino says it, wherever it is in the list.
+fn label_of(id: &str) -> String {
+    let _o = owner();
+    ids_now().iter().position(|o| o == id).map_or_else(|| "ChatGPT account".into(), |at| label_now(at as u32 + 2))
 }
 
 /// As dino says it: "Work", "you@example.com", "Account 3".
@@ -689,32 +690,44 @@ fn renew(codex: &Path, home: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What renewing an account's login came to.
+#[derive(Debug, PartialEq)]
+enum Renewal {
+    /// Codex wrote it a new login, now the account's.
+    Renewed,
+    /// Codex answered, and left it as it was.
+    Unchanged,
+    /// Codex isn't signed in there any more: signed out until signed in to again.
+    SignedOut,
+}
+
 /// Renew account `id`'s login: Codex renews a copy of it in a workspace of its own, and the owner
 /// moves the result in only while the account is still here with the login the copy was made
-/// from, so an account removed meanwhile stays removed. Whether it was renewed.
-fn renew_account(codex: &Path, id: &str) -> anyhow::Result<bool> {
+/// from, so an account removed meanwhile stays removed. A new login Codex wrote is moved in
+/// whatever Codex answered (it may have refreshed, OpenAI rotating the refresh token, and then
+/// failed or answered too late): thrown away, the account would be left with a spent one.
+fn renew_account(codex: &Path, id: &str) -> anyhow::Result<Renewal> {
     let before = {
         let _o = owner();
         std::fs::read(root().join(id).join("auth.json"))?
     };
     let home = workspace("renewing")?;
-    let renewed = (|| -> anyhow::Result<bool> {
+    let outcome = (|| -> anyhow::Result<Renewal> {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(home.join("auth.json"))?.write_all(&before)?;
-        if let Err(e) = renew(codex, &home) {
-            // Its login has stopped working: signed out until signed in to again.
-            if e.to_string().contains("isn't signed in") {
-                let mut out = SIGNED_OUT.lock().unwrap();
-                if !out.iter().any(|s| s == id) {
-                    out.push(id.to_string());
-                }
-            }
-            return Err(e);
+        let answered = renew(codex, &home);
+        let wrote = std::fs::read(home.join("auth.json")).is_ok_and(|now| now != before);
+        if wrote && renewed(id, &before, &home) {
+            return Ok(Renewal::Renewed);
         }
-        Ok(renewed(id, &before, &home))
+        match answered {
+            Ok(()) => Ok(Renewal::Unchanged),
+            Err(e) if e.to_string().contains("isn't signed in") => Ok(Renewal::SignedOut),
+            Err(e) => Err(e),
+        }
     })();
     let _ = std::fs::remove_dir_all(&home);
-    renewed
+    outcome
 }
 
 /// After dinod's start: the proxy told the accounts, and every few minutes each login that's due
@@ -732,22 +745,27 @@ pub(crate) fn start(d: &Arc<Daemon>) {
                     std::thread::sleep(Duration::from_secs(300));
                     continue;
                 };
-                let mut renewed = false;
                 for id in ids() {
-                    if !due(&root().join(&id), SystemTime::now()) || tried.get(&id).is_some_and(|t| t.elapsed() < Duration::from_secs(1800)) {
+                    let key = codex_key(&id);
+                    // Signed out by a refused call (an access token that ran out before its
+                    // renewal, say): renewed as soon as may be, which may bring it back.
+                    let signed_out = d.upgrade().is_some_and(|d| d.proxy.stats.limited(&key).is_some_and(|l| l.kind == dino_proxy::fallback::Kind::SignedOut));
+                    if !(signed_out || due(&root().join(&id), SystemTime::now())) || tried.get(&id).is_some_and(|t| t.elapsed() < Duration::from_secs(1800)) {
                         continue;
                     }
                     tried.insert(id.clone(), Instant::now());
-                    match renew_account(&codex, &id) {
-                        Ok(r) => renewed |= r,
+                    let outcome = renew_account(&codex, &id);
+                    let Some(d) = d.upgrade() else { return };
+                    match outcome {
+                        Ok(Renewal::Renewed) => {
+                            d.proxy.signed_in(&key);
+                            changed(&d);
+                        }
+                        Ok(Renewal::Unchanged) => d.proxy.signed_in(&key),
+                        Ok(Renewal::SignedOut) => d.proxy.signed_out(&key, &label_of(&id)),
                         Err(e) => eprintln!("dinod: Codex couldn't renew ChatGPT account {id}'s login: {e}"),
                     }
                 }
-                let Some(d) = d.upgrade() else { return };
-                if renewed {
-                    changed(&d);
-                }
-                drop(d);
                 std::thread::sleep(Duration::from_secs(300));
             }
         })
@@ -787,7 +805,12 @@ while IFS= read -r line; do
     *'"initialize"'*) echo "{\"id\":$id,\"result\":{\"codexHome\":\"$CODEX_HOME\"}}" ;;
     *'"account/read"'*)
       [ -f "$DINO_TEST_SLOW" ] && sleep 2
-      if [ -f "$CODEX_HOME/auth.json" ]; then sed 's/"refresh_token":"[^"]*"/"refresh_token":"renewed"/' "$CODEX_HOME/auth.json" > "$CODEX_HOME/auth.json.new" && mv "$CODEX_HOME/auth.json.new" "$CODEX_HOME/auth.json"; echo "{\"id\":$id,\"result\":{\"account\":{\"type\":\"chatgpt\",\"email\":null,\"planType\":\"plus\"}}}"
+      mode=""; [ -f "$DINO_TEST_RENEW" ] && mode=$(cat "$DINO_TEST_RENEW")
+      if [ -n "$mode" ]; then
+        sed 's/"refresh_token":"[^"]*"/"refresh_token":"renewed-'"$mode"'"/' "$CODEX_HOME/auth.json" > "$CODEX_HOME/auth.json.new" && mv "$CODEX_HOME/auth.json.new" "$CODEX_HOME/auth.json"
+        [ "$mode" = exit ] && exit 0
+        echo "{\"id\":$id,\"error\":{\"message\":\"timed out\"}}"
+      elif [ -f "$CODEX_HOME/auth.json" ]; then sed 's/"refresh_token":"[^"]*"/"refresh_token":"renewed"/' "$CODEX_HOME/auth.json" > "$CODEX_HOME/auth.json.new" && mv "$CODEX_HOME/auth.json.new" "$CODEX_HOME/auth.json"; echo "{\"id\":$id,\"result\":{\"account\":{\"type\":\"chatgpt\",\"email\":null,\"planType\":\"plus\"}}}"
       else echo "{\"id\":$id,\"result\":{\"account\":null}}"; fi ;;
     *'"account/login/start"'*)
       echo "{\"id\":$id,\"result\":{\"type\":\"chatgpt\",\"loginId\":\"l1\",\"authUrl\":\"https://auth.example/oauth/authorize?x=1\"}}"
@@ -944,7 +967,7 @@ done
             .limited
             .lock()
             .unwrap()
-            .insert(key.clone(), dino_proxy::fallback::Limited { name: "Work".into(), kind: dino_proxy::fallback::Kind::Outage, said: "refused".into(), resets_at: None, retry_at: at });
+            .insert(key.clone(), dino_proxy::fallback::Limited { name: "Work".into(), kind: dino_proxy::fallback::Kind::SignedOut, said: "refused".into(), resets_at: None, retry_at: at });
         let out = |i: &AccountsInfo| i.accounts.iter().map(|a| (a.number, a.signed_out, a.answering)).collect::<Vec<_>>();
         assert_eq!(out(&info(&d)), [(1, false, true), (2, false, false), (3, true, false)]);
         let s = signed_in(&codex, &login("work-again", "work@example.com", "acct-work"));
@@ -961,11 +984,22 @@ done
         let home = root().join(&folders[1]);
         let before = std::fs::read_to_string(home.join("auth.json")).unwrap();
         assert!(!before.contains("renewed"));
-        assert!(renew_account(&codex, &folders[1]).unwrap());
+        assert_eq!(renew_account(&codex, &folders[1]).unwrap(), Renewal::Renewed);
         let after = std::fs::read_to_string(home.join("auth.json")).unwrap();
         assert!(after.contains(r#""refresh_token":"renewed""#) && after != before, "Codex's renewed login, moved in");
         assert!(!due(&home, SystemTime::now()));
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&home).unwrap().permissions()) & 0o777, 0o700, "only its user's");
+        // Codex renews (OpenAI rotating the refresh token), then fails to answer, or stops before
+        // it does: the new login is the account's all the same, never thrown away.
+        for mode in ["error", "exit"] {
+            std::fs::write(dir.join("renew-mode"), mode).unwrap();
+            // SAFETY: as DINO_TEST_LOGIN.
+            unsafe { std::env::set_var("DINO_TEST_RENEW", dir.join("renew-mode")) };
+            let r = renew_account(&codex, &folders[1]);
+            assert!(matches!(r, Ok(Renewal::Renewed)), "{mode}: {r:?}");
+            assert!(std::fs::read_to_string(home.join("auth.json")).unwrap().contains(&format!(r#""refresh_token":"renewed-{mode}""#)), "{mode}");
+        }
+        std::fs::remove_file(dir.join("renew-mode")).unwrap();
 
         // Removed while Codex renews it: it stays removed, nothing left behind, and a renewal of an
         // account that's gone does nothing.
@@ -976,7 +1010,7 @@ done
         let renewing = std::thread::spawn(move || renew_account(&codex2, &id2));
         std::thread::sleep(Duration::from_millis(700));
         let i = serve("remove", None, Some(2), vec![]).unwrap();
-        assert!(!renewing.join().unwrap().unwrap_or(false), "not renewed: it's gone");
+        assert!(!matches!(renewing.join().unwrap(), Ok(Renewal::Renewed)), "not renewed: it's gone");
         std::fs::remove_file(dir.join("slow")).unwrap();
         assert_eq!(listed(&i), [(1, "me@example.com".to_string(), false), (2, "Work".to_string(), true)]);
         let left: Vec<String> = std::fs::read_dir(root()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();

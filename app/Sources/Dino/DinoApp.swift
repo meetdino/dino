@@ -1570,6 +1570,7 @@ struct ClaudeAccountsUsage: View {
         guard a.spent else { return "\(a.short) answers when the accounts tried before it are at their limit." }
         if a.turned_off == true {
             let again = a.retry_at.map { " dino tries it again \(Clock.short($0)), with the next call that would go to it." } ?? ""
+            if kind == .codex { return "ChatGPT refused \(a.short) access, so the accounts after it answer instead.\(again)" }
             return "\(a.short)'s organization turned off Claude Code for subscription accounts, so Anthropic refuses its calls; the accounts after it answer instead.\(again)"
         }
         let windows = (a.windows ?? []).filter(\.isWindow).map { "\($0.name) \(Int((Double($0.utilization) * 100).rounded()))%" }
