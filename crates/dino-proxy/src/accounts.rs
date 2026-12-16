@@ -51,25 +51,29 @@ pub struct Spare {
     pub sign: Vec<(&'static str, String)>,
 }
 
-/// A call another of Codex's ChatGPT accounts signed, refused other than for its limit (which
-/// `fallback::classify` knows): passed over, and the call goes on with the next account. Passed on,
-/// Codex would take the refusal for its own login's, which it isn't. For its sign-in (401):
-/// signed out, until its login is renewed or signed in to again; dinod keeps its tokens fresh
-/// through Codex itself (see dinod's `codex_accounts`), so this is a sign-in revoked since, or one
-/// not renewed yet. For its access (403: a workspace that turned it off, say): tried again in a
-/// while, as Claude's turned off. Anything else it answers with (`body`, its error): left alone for
-/// a few minutes (`fallback::RETRY_OUTAGE`), its answer kept to say why where the accounts are
-/// listed, so a switch that didn't happen is seen there and not only in a log.
+/// A call another of Codex's ChatGPT accounts signed, refused for something about the account
+/// other than its limit (which `fallback::classify` knows): passed over, and the call goes on with
+/// the next account. Passed on, Codex would take the refusal for its own login's, which it isn't.
+/// For its sign-in (401): signed out, until its login is renewed or signed in to again; dinod keeps
+/// its tokens fresh through Codex itself (see dinod's `codex_accounts`), so this is a sign-in
+/// revoked since, or one not renewed yet. For its access (403: a workspace that turned it off,
+/// say): tried again in a while, as Claude's turned off. For its plan, which hasn't the model asked
+/// for (a free plan asked for a Pro model: ChatGPT's 400 `model_not_found`): left alone for a few
+/// minutes (`fallback::RETRY_OUTAGE`), its answer kept to say why where the accounts are listed,
+/// so a switch that didn't happen is seen there and not only in a log. Anything else it answers
+/// with (a server error, a short rate limit, a 400 for what the call itself holds) is the call's,
+/// not the account's: Codex gets it as it is, as from its own login, and the account stays in use.
 pub fn refused(status: u16, body: &[u8], spare: bool) -> Option<crate::fallback::Trigger> {
     let trigger = |kind, said: String| Some(crate::fallback::Trigger { kind, resets_at: None, said });
     match status {
         _ if !spare || (200..300).contains(&status) => None,
         401 => trigger(Kind::SignedOut, "its sign-in was refused: sign in to it again in Settings → Accounts".into()),
         403 => trigger(Kind::TurnedOff, "ChatGPT refused it access".into()),
-        _ => {
+        400 | 404 if crate::codex::model_not_found(body) => {
             let said: String = crate::error_message(body).chars().take(160).collect();
             trigger(Kind::Outage, format!("ChatGPT answered {status}{}", if said.is_empty() { String::new() } else { format!(": {said}") }))
         }
+        _ => None,
     }
 }
 

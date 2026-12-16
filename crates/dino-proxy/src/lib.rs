@@ -3858,11 +3858,12 @@ mod tests {
         assert!(!proxy.stats.sessions.lock().unwrap().get("renewed").unwrap().accounts_mixed, "no other account answered it");
     }
 
-    /// Another account answers with an error that's neither a limit nor a refused sign-in (a 400):
-    /// it's passed over for a while, what it answered kept to say so, and the call goes on with the
+    /// Another account whose plan hasn't the model asked for (ChatGPT's 400 `model_not_found`) is
+    /// passed over for a while, what it answered kept to say so, and the call goes on with the
     /// next; with none left, Codex gets its own spent login's refusal, never the other account's
-    /// error taken for its own, and never its own refusal with nothing said of why nobody else
-    /// answered.
+    /// error taken for its own. An error that's the call's and not the account's (another 400, a
+    /// 500) leaves the account in use: in the walk the next one is asked, and when the account is
+    /// the one answering, Codex gets the error as it is, as it would from its own login.
     #[test]
     fn another_accounts_error_is_passed_over_and_said() {
         use std::io::{Read, Write};
@@ -3870,8 +3871,16 @@ mod tests {
         let (chatgpt, from) = stand_in(move |req| {
             if req.contains("authorization: bearer own-at") {
                 codex_spent(spent_until)
+            } else if req.contains("authorization: bearer plan-at") {
+                reply(
+                    "400 Bad Request",
+                    "",
+                    r#"{"error":{"message":"The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account.","type":"invalid_request_error","code":"model_not_found"}}"#,
+                )
             } else if req.contains("authorization: bearer odd-at") {
                 reply("400 Bad Request", "", r#"{"error":{"message":"Invalid value for header.","type":"invalid_request_error","code":"bad_header"}}"#)
+            } else if req.contains("authorization: bearer down-at") {
+                reply("500 Internal Server Error", "", r#"{"error":{"message":"Something went wrong.","type":"server_error"}}"#)
             } else {
                 reply("200 OK", "", r#"{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}"#)
             }
@@ -3896,26 +3905,48 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        // Its own spent, account 2 answers 400, account 3 answers: the same call, from account 3.
-        proxy.set_codex_accounts(vec![spare(2, "odd", "odd-at"), spare(3, "fine", "fine-at")], None);
+        // Its own spent, account 2's plan hasn't the model, account 3 answers: the same call,
+        // from account 3, and account 2 passed over for a while with what ChatGPT said.
+        proxy.set_codex_accounts(vec![spare(2, "plan", "plan-at"), spare(3, "fine", "fine-at")], None);
         assert!(ask().starts_with("HTTP/1.1 200"));
-        assert_eq!(signers(), ["bearer own-at", "bearer odd-at", "bearer fine-at"]);
-        let odd = proxy.stats.limited(&accounts::codex_key("odd")).expect("passed over for a while");
-        assert_eq!(odd.kind, fallback::Kind::Outage);
-        assert!(odd.said.contains("ChatGPT answered 400") && odd.said.contains("Invalid value for header"), "{}", odd.said);
-        assert!(odd.retry_at <= fallback::now() + fallback::RETRY_OUTAGE + 2);
+        assert_eq!(signers(), ["bearer own-at", "bearer plan-at", "bearer fine-at"]);
+        let plan = proxy.stats.limited(&accounts::codex_key("plan")).expect("passed over for a while");
+        assert_eq!(plan.kind, fallback::Kind::Outage);
+        assert!(plan.said.contains("ChatGPT answered 400") && plan.said.contains("is not supported"), "{}", plan.said);
+        assert!(plan.retry_at <= fallback::now() + fallback::RETRY_OUTAGE + 2);
 
-        // Only account 2, its error again: Codex gets its own login's refusal, not the 400.
+        // Only that account: Codex gets its own login's refusal, not the 400.
         proxy.stats.limited.lock().unwrap().clear();
-        proxy.set_codex_accounts(vec![spare(2, "odd", "odd-at")], None);
+        proxy.set_codex_accounts(vec![spare(2, "plan", "plan-at")], None);
         let out = ask();
-        assert!(out.starts_with("HTTP/1.1 429") && !out.contains("Invalid value"), "{out}");
-        assert_eq!(signers(), ["bearer own-at", "bearer odd-at"]);
+        assert!(out.starts_with("HTTP/1.1 429") && !out.contains("is not supported"), "{out}");
+        assert_eq!(signers(), ["bearer own-at", "bearer plan-at"]);
         // And as the next call starts with account 2 (its own known spent): the same.
-        proxy.stats.limited.lock().unwrap().remove(&accounts::codex_key("odd"));
+        proxy.stats.limited.lock().unwrap().remove(&accounts::codex_key("plan"));
         let out = ask();
-        assert!(out.starts_with("HTTP/1.1 429") && !out.contains("Invalid value"), "{out}");
-        assert_eq!(signers(), ["bearer odd-at"]);
+        assert!(out.starts_with("HTTP/1.1 429") && !out.contains("is not supported"), "{out}");
+        assert_eq!(signers(), ["bearer plan-at"]);
+
+        // An error that's the call's (a 400 for what it holds, a 500): in the walk the next
+        // account is asked and the one that erred isn't held off.
+        for (id, token) in [("odd", "odd-at"), ("down", "down-at")] {
+            proxy.stats.limited.lock().unwrap().clear();
+            proxy.set_codex_accounts(vec![spare(2, id, token), spare(3, "fine", "fine-at")], None);
+            assert!(ask().starts_with("HTTP/1.1 200"), "{id}");
+            assert_eq!(signers(), ["bearer own-at", &format!("bearer {token}"), "bearer fine-at"]);
+            assert!(proxy.stats.limited(&accounts::codex_key(id)).is_none(), "{id} stays in use");
+        }
+        // And when that account is the one answering (its own known spent), Codex gets its error
+        // as it is, not its own login's limit, and nothing is held off.
+        for (id, token, status, said) in [("odd", "odd-at", "400", "Invalid value"), ("down", "down-at", "500", "Something went wrong")] {
+            proxy.stats.limited.lock().unwrap().remove(&accounts::codex_key("fine"));
+            proxy.stats.limited.lock().unwrap().remove(&accounts::codex_key(id));
+            proxy.set_codex_accounts(vec![spare(2, id, token)], None);
+            let out = ask();
+            assert!(out.starts_with(&format!("HTTP/1.1 {status}")) && out.contains(said), "{id}: {out}");
+            assert_eq!(signers(), [format!("bearer {token}")]);
+            assert!(proxy.stats.limited(&accounts::codex_key(id)).is_none(), "{id} stays in use");
+        }
     }
 
     /// An account treated as spent on request (`Proxy::spend`, to try switching with real ChatGPT):
