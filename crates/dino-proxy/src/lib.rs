@@ -184,6 +184,8 @@ pub struct SessionStats {
     /// The Claude account that answered its last call, by key (see `fallback::route_key` and
     /// `accounts::key`): one turn stays on one account, unless that one is spent.
     pub(crate) signer: Option<String>,
+    /// Codex's conversation was answered by more than one of its ChatGPT accounts.
+    pub(crate) accounts_mixed: bool,
     /// Server errors from it in a row, and when the last came (Unix seconds).
     pub(crate) outages: (u32, u64),
     /// A fallback answered part of the conversation: what it thought stays behind when the first
@@ -642,6 +644,7 @@ impl Stats {
         s.fallback = None;
         s.substitute = None;
         s.signer = None;
+        s.accounts_mixed = false;
         s.outages = (0, 0);
         true
     }
@@ -1308,11 +1311,27 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
     // isn't; one turn stays on one account, so a choice made mid-turn waits for the next.
     let mut account: Signer = home.clone();
     if primary.is_some() && !accounts.is_empty() {
-        let mut last = None;
-        st.stats.update(&session, |s| last = s.signer.clone());
-        let mid_turn = last.filter(|_| api.is_some_and(|a| !fallback::turn_start(a, &body))).and_then(|k| order.iter().find(|s| key_of(s) == k));
+        let (mut last, mut mixed) = (None, false);
+        st.stats.update(&session, |s| (last, mixed) = (s.signer.clone(), s.accounts_mixed));
+        let mid_turn = last.clone().filter(|_| api.is_some_and(|a| !fallback::turn_start(a, &body))).and_then(|k| order.iter().find(|s| key_of(s) == k));
         account = mid_turn.filter(|s| spare(s)).or_else(|| order.iter().find(|s| spare(s))).unwrap_or(&home).clone();
+        // Codex's conversation, answered by another of its accounts before or from now: the
+        // encrypted reasoning in it, which the account that made it may alone read, stays behind.
+        // Not known who answered it so far (dinod started since, say): only its own login is
+        // taken to have.
+        let other = match last {
+            Some(k) => k != key_of(&account),
+            None => account.is_some(),
+        };
+        if codex
+            && (mixed || other)
+            && let Some(b) = fallback::without_encrypted_reasoning(&body)
+        {
+            body = b;
+        }
     }
+    // The account the call was first sent as: another answering it (see below) mixes accounts.
+    let sent_as = account.clone();
     let chain = api.and_then(|_| st.chains.read().unwrap().get(&session).cloned());
     let query_ref = query.as_str();
     // The chain was asked already, and nothing in it answered: not again for the same call.
@@ -1449,9 +1468,12 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                     st.stats.refusals.lock().unwrap().insert(key.clone(), Refusal { status, headers: headers.clone(), text: text.clone() });
                 }
                 record_quota(&st.stats, &quota_of(&account), &headers);
+                // Codex's conversation goes on with another account: its encrypted reasoning stays
+                // behind (as above).
+                let next_body = if codex { fallback::without_encrypted_reasoning(&body).unwrap_or_else(|| body.clone()) } else { body.clone() };
                 for next in order.iter().filter(|s| **s != account && spare(s)) {
                     let (next_key, next_name) = (key_of(next), name_of(next));
-                    match send(body.clone(), next.as_ref()).await {
+                    match send(next_body.clone(), next.as_ref()).await {
                         Ok(r) if r.status().is_success() => {
                             log(format_args!("{session} {name} is spent; {next_name} answers"));
                             // The refusal is a call of its own, for statistics.
@@ -1595,7 +1617,9 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
             }
             s.outages = (0, 0);
             if !accounts.is_empty() {
-                s.signer = Some(key_of(&account));
+                let key = key_of(&account);
+                s.accounts_mixed |= account != sent_as || s.signer.as_ref().is_some_and(|k| *k != key);
+                s.signer = Some(key);
             }
             // Answered by another of the user's Claude accounts than the first, that one spent:
             // shown, and noticed once, as a fallback; back on the first, as any. (Not spent: a turn
@@ -3676,6 +3700,58 @@ mod tests {
         assert!(!got.contains("chatgpt-account-id") && !got.contains("spent-at") && !got.contains("own-at"), "no ChatGPT account's credentials: {got}");
         let tried: Vec<String> = drain(&from).iter().map(|r| r.lines().find_map(|l| l.strip_prefix("authorization: ")).unwrap_or_default().to_string()).collect();
         assert_eq!(tried, ["bearer own-at", "bearer spent-at"]);
+    }
+
+    /// A Codex conversation one account answered goes on with another: the encrypted reasoning of
+    /// its earlier answers stays behind from then on, with the account that wrote it. With one
+    /// login, or before any switch, the request goes out as it came.
+    #[test]
+    fn another_account_gets_no_encrypted_reasoning() {
+        use std::io::{Read, Write};
+        let spent_until = fallback::now() + 3600;
+        let (chatgpt, from) = stand_in(move |req| {
+            if req.contains("authorization: bearer own-at") {
+                codex_spent(spent_until)
+            } else {
+                reply("200 OK", "", r#"{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}"#)
+            }
+        });
+        STAND_INS.lock().unwrap().push(("enc".into(), "chatgpt".into(), chatgpt.trim_end_matches("/api/anthropic").to_string()));
+        let proxy = Proxy::start(HashMap::new()).unwrap();
+        let here = format!("127.0.0.1:{}", proxy.port);
+        let input = json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "think"}]},
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAAA-made-by-own"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "more"}]},
+        ]);
+        let ask = || {
+            let path = proxy.base_url("enc", "chatgpt").strip_prefix(&format!("http://{here}")).unwrap().to_string() + "/codex/responses";
+            let body = json!({"model": "gpt-5.5", "input": input, "include": ["reasoning.encrypted_content"], "stream": false}).to_string();
+            let mut c = std::net::TcpStream::connect(&here).unwrap();
+            write!(c, "POST {path} HTTP/1.1\r\nHost: {here}\r\nAuthorization: Bearer own-at\r\nChatGPT-Account-Id: acct-own\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut out = String::new();
+            let _ = c.read_to_string(&mut out);
+            out
+        };
+        let seen = || {
+            std::iter::from_fn(|| from.recv_timeout(std::time::Duration::from_millis(400)).ok())
+                .map(|r| (r.contains("bearer own-at"), r.contains("gAAAA-made-by-own")))
+                .collect::<Vec<_>>()
+        };
+        // One login: as it came.
+        ask();
+        assert_eq!(seen(), [(true, true)]);
+        // Another account answers its spent own: it gets none of the encrypted reasoning; its own
+        // login, asked first, got it all.
+        proxy.stats.limited.lock().unwrap().clear();
+        proxy.set_codex_accounts(vec![accounts::Spare { n: 2, key: accounts::codex_key("two"), name: "ChatGPT account 2".into(), sign: accounts::codex_sign("two-at", Some("acct-two")) }], None);
+        assert!(ask().starts_with("HTTP/1.1 200"));
+        assert_eq!(seen(), [(true, true), (false, false)]);
+        // From then on, as the conversation goes on there.
+        assert!(ask().starts_with("HTTP/1.1 200"));
+        assert_eq!(seen(), [(false, false)]);
+        assert!(fallback::without_encrypted_reasoning(br#"{"input":[{"type":"message","role":"user","content":"hi"}]}"#).is_none(), "nothing to take out");
     }
 
     /// The real thing, by hand: `DINO_CLAUDE_ACCOUNT_FILE=<file with a setup-token> cargo test -p

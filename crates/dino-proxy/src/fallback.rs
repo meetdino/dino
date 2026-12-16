@@ -386,6 +386,20 @@ pub(crate) fn for_step(body: &[u8], api: Api, model: &str) -> Option<Bytes> {
     serde_json::to_vec(&v).ok().map(Bytes::from)
 }
 
+/// A Responses request (Codex's) without the encrypted reasoning of its earlier answers, for
+/// another of the agent's accounts than the one that wrote it: OpenAI may let only the account
+/// (organization) that encrypted it read it back. Reasoning is optional context, so the
+/// conversation goes on without it. Codex's compaction output is left as it is: it holds the
+/// conversation's history. `None`: nothing to take out.
+pub(crate) fn without_encrypted_reasoning(body: &[u8]) -> Option<Bytes> {
+    memchr::memmem::find(body, b"encrypted_content")?;
+    let mut v: Value = serde_json::from_slice(body).ok()?;
+    let items = v.get_mut("input").and_then(Value::as_array_mut)?;
+    let before = items.len();
+    items.retain(|i| !(i["type"] == "reasoning" && i["encrypted_content"].is_string()));
+    (items.len() != before).then(|| serde_json::to_vec(&v).ok().map(Bytes::from)).flatten()
+}
+
 /// The request as the first route takes it again after a fallback answered part of the
 /// conversation: what the fallback thought can't be verified there (Anthropic checks the
 /// signature of every thinking block; OpenAI looks up reasoning it didn't write). Only turns
