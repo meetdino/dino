@@ -3,8 +3,10 @@
 //! no file of its conversation open, and Codex keeps no record of which terminal runs which (asked
 //! for in openai/codex#48880). What it does keep: the conversations its server has loaded, each a
 //! lock file named for it (`~/.codex/thread-writer-locks/<id>.lock`, in the Codex home it runs
-//! with: `$CODEX_HOME`), made as it loads it and gone once it lets it go; and when each began, in
-//! its id (a UUIDv7). Each Codex home has a server of its own.
+//! with: `$CODEX_HOME`), made as it loads it and gone once it lets it go, held open while it has
+//! it; and when each began, in its id (a UUIDv7). Each Codex home has a server of its own. A lock
+//! file alone says nothing: a Codex running on its own takes one too, and one that's killed leaves
+//! its file behind until the next Codex that starts clears it.
 //!
 //! A Codex begins its conversation as it starts, in its folder: its server has it loaded within a
 //! fraction of a second, and keeps it loaded while the Codex is on it. One that starts on a Codex
@@ -245,24 +247,26 @@ struct Written {
 
 static WRITTEN: Mutex<Option<HashMap<String, Written>>> = Mutex::new(None);
 
-/// The conversations Codex's shared server (of Codex home `home`) has loaded now: its writer
-/// locks. Those of a subagent or a headless run aren't a terminal's, and aren't listed.
+/// The conversations Codex's shared server (of Codex home `home`) has loaded now: the writer
+/// locks it holds. Those of a subagent or a headless run aren't a terminal's, and aren't listed.
 pub fn loaded_in(home: &Path) -> Vec<Loaded> {
     let dir = home.join("thread-writer-locks");
     let mut out = vec![];
     let mut seen = HashSet::new();
-    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let name = e.file_name();
-        let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".lock")) else { continue };
-        let Some(begun) = begun_ms(id) else { continue };
+    for id in held_in(home) {
+        // Once each, though it held it open twice.
+        let Some(begun) = begun_ms(&id).filter(|_| seen.insert(id.clone())) else { continue };
         // Made as it was loaded (again, for one resumed after it was let go); its id's time else.
-        let at_ms = e.metadata().ok().and_then(|m| m.created().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(begun, |d| d.as_millis() as u64);
-        seen.insert(id.to_string());
-        let written = written(home, id, begun);
+        let at_ms = std::fs::metadata(dir.join(format!("{id}.lock")))
+            .ok()
+            .and_then(|m| m.created().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(begun, |d| d.as_millis() as u64);
+        let written = written(home, &id, begun);
         if written.as_ref().is_some_and(|w| w.hidden) {
             continue;
         }
-        out.push(Loaded { id: id.to_string(), at_ms, written: written.is_some(), cwd: written.and_then(|w| w.cwd) });
+        out.push(Loaded { id, at_ms, written: written.is_some(), cwd: written.and_then(|w| w.cwd) });
     }
     // Forget the ones it let go.
     if let Some(w) = WRITTEN.lock().unwrap().as_mut() {
@@ -288,18 +292,35 @@ fn written(home: &Path, id: &str, begun_ms: u64) -> Option<Written> {
 /// `app-server.pid` where Codex runs it from its standalone package), still the one that started
 /// when the record says (its pid may be another process's since).
 pub fn up_in(home: &Path) -> Option<u64> {
+    server_in(home).map(|(_, started_us)| started_us / 1000)
+}
+
+/// Codex's shared server of Codex home `home`, while it runs: its pid, and when it started in
+/// microseconds since the epoch (see [`up_in`]).
+fn server_in(home: &Path) -> Option<(u32, u64)> {
     let dir = home.join("app-server-daemon");
     ["daemon.pid", "app-server.pid"].iter().find_map(|f| {
         let record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(f)).ok()?).ok()?;
         let started = &record["processIdentity"];
         let started_us = started["startSeconds"].as_u64()? * 1_000_000 + started["startMicroseconds"].as_u64()?;
-        procinfo::alive(u32::try_from(record["pid"].as_u64()?).ok()?, started_us).then_some(started_us / 1000)
+        let pid = u32::try_from(record["pid"].as_u64()?).ok()?;
+        procinfo::alive(pid, started_us).then_some((pid, started_us))
     })
 }
 
-/// Conversation `id` is loaded by a Codex server of Codex home `home` (its lock is there).
+/// The conversations whose writer locks the shared server of Codex home `home` holds open: the
+/// ones it has loaded. Not every lock file there: a Codex running on its own has one too, and one
+/// killed leaves its file behind (as Codexes did when dinod went down with them), which taken
+/// for the server's would resume that conversation without the provider it was saved with.
+fn held_in(home: &Path) -> Vec<String> {
+    let Some((pid, _)) = server_in(home) else { return vec![] };
+    let dir = resolved(&home.join("thread-writer-locks"));
+    procinfo::open_files(pid).into_iter().filter_map(|f| Path::new(&f).strip_prefix(&dir).ok()?.to_str()?.strip_suffix(".lock").map(String::from)).collect()
+}
+
+/// Conversation `id` is loaded by the shared server of Codex home `home` (it holds its lock).
 pub fn in_server(home: &Path, id: &str) -> bool {
-    begun_ms(id).is_some() && home.join("thread-writer-locks").join(format!("{id}.lock")).exists()
+    begun_ms(id).is_some() && held_in(home).iter().any(|h| h == id)
 }
 
 /// Loaded conversation `id`'s rollout, once [`loaded_in`] has seen it written.
