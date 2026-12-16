@@ -51,13 +51,15 @@ pub struct Spare {
     pub sign: Vec<(&'static str, String)>,
 }
 
-/// A call another of Codex's ChatGPT accounts signed, refused for its sign-in (401): passed over for a
+/// A call another of Codex's ChatGPT accounts signed, refused for its sign-in (401) or its access
+/// (403: a workspace that turned it off, say): passed over for a
 /// while (`fallback::RETRY_OUTAGE`) as if down, and the call goes on with the next account. Passed
 /// on, Codex would take the refusal for its own login's, which it isn't. dinod keeps that account's
 /// tokens fresh through Codex itself (see dinod's `codex_accounts`), so this is for a sign-in
 /// revoked since, or one not renewed yet.
 pub fn signed_out(status: u16, spare: bool) -> Option<crate::fallback::Trigger> {
-    (spare && status == 401).then(|| crate::fallback::Trigger { kind: Kind::Outage, resets_at: None, said: "its sign-in was refused: sign in to it again in Settings → Accounts".into() })
+    (spare && matches!(status, 401 | 403))
+        .then(|| crate::fallback::Trigger { kind: Kind::Outage, resets_at: None, said: "its sign-in was refused: sign in to it again in Settings → Accounts".into() })
 }
 
 /// The key of Codex's other ChatGPT account `id` (a folder of dinod's that never changes for the
