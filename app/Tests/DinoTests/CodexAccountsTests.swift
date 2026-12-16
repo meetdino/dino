@@ -25,6 +25,11 @@ final class CodexAccountsTests: XCTestCase {
         // Claude's as before.
         let claude = try! JSONDecoder().decode(ClaudeAccountInfo.self, from: Data(#"{"number":3,"answering":false,"spent":false}"#.utf8))
         XCTAssertEqual(claude.short, "Claude account 3")
+        // Signed out: said so, whatever else it was found.
+        let out = account(#"{"number":3,"answering":false,"spent":false,"signed_out":true}"#)
+        XCTAssertTrue(out.isSignedOut)
+        XCTAssertEqual(AccountsSection.status(out), "Signed out: sign in to it again")
+        XCTAssertFalse(plain.isSignedOut, "from an older dinod, or signed in")
         XCTAssertEqual(AccountsKind.codex.title, "ChatGPT Accounts for Codex")
         XCTAssertEqual(AccountsKind.claude.title, "Claude Accounts")
     }

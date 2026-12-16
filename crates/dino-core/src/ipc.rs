@@ -1694,6 +1694,10 @@ pub struct AccountLoginInfo {
     /// `failed` because that account is here already: its number (1 for Claude Code's own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate: Option<u32>,
+    /// `added` by signing in again to an account that's here already (its sign-in had stopped
+    /// working): the same account, its name and place kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
 }
 
 /// One of your accounts.
@@ -1734,6 +1738,10 @@ pub struct AccountInfo {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
+    /// Its sign-in stopped working (refused, or its login can't be renewed): it answers nothing
+    /// until the user signs in to it again (`login`), which keeps its name and place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_out: bool,
 }
 
 impl AccountInfo {

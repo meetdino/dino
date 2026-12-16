@@ -1137,6 +1137,7 @@ fn account_row_name(a: &dino_core::ipc::AccountInfo, own: &str) -> String {
 /// "chosen, …" for the one the user chose to answer first.
 fn account_state(a: &dino_core::ipc::ClaudeAccountInfo) -> String {
     let state = match (a.answering, a.spent, a.resets_at, a.retry_at) {
+        _ if a.signed_out => "signed out: sign in to it again (`dino codex-accounts add`)".into(),
         (true, ..) => "answering now".into(),
         (_, true, Some(t), _) => format!("at its limit until {}", automations::when(t)),
         (_, true, None, Some(t)) => format!("at its limit, tried again {}", automations::when(t)),
@@ -1294,7 +1295,11 @@ fn add_codex_account(ask: &impl Fn(&str, Option<String>, Option<u32>) -> anyhow:
             "added" => {
                 let n = l.account.unwrap_or_default();
                 let name = info.accounts.iter().find(|a| a.number == n).map_or_else(|| format!("Account {n}"), |a| a.label());
-                println!("{} added. When an account hits its limit, Codex switches to the next one until the limit resets.", printable(&name));
+                if l.again {
+                    println!("Signed in to {} again, in its place in the list.", printable(&name));
+                } else {
+                    println!("{} added. When an account hits its limit, Codex switches to the next one until the limit resets.", printable(&name));
+                }
                 return Ok(());
             }
             "failed" => anyhow::bail!("{}", printable(l.error.as_deref().unwrap_or("The sign-in failed."))),

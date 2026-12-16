@@ -130,27 +130,41 @@ fn workspace(what: &str) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
-/// The login Codex signed in to in `staged`, made an account: a new one at the end of the list.
-/// One here already, Codex's own login included, isn't added again.
-fn add(staged: &Path, login: &Login) -> Result<u32, Failed> {
+/// Accounts whose login Codex couldn't renew, as it isn't signed in any more: signed out until
+/// signed in to again.
+static SIGNED_OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What a sign-in made: account `n`, its folder `id`; `again` when it was one here already, its
+/// login replaced.
+struct Added {
+    n: u32,
+    id: String,
+    again: bool,
+}
+
+/// The login Codex signed in to in `staged`, made an account: a new one at the end of the list, or,
+/// for one that's here already (its sign-in had stopped working, say), that one's login replaced,
+/// its name and place kept. Codex's own login isn't added.
+fn add(staged: &Path, login: &Login) -> Result<Added, Failed> {
     let _o = owner();
     if own().is_some_and(|o| same(&o, login)) {
         return Err(Failed { said: format!("That's {}, the one Codex is signed in with. Switch to another ChatGPT account in your browser, then try again.", label_now(1)), duplicate: Some(1) });
     }
     let ids = ids_now();
     for (i, other) in ids.iter().enumerate() {
-        let n = i as u32 + 2;
         if read_login(&root().join(other)).is_some_and(|o| same(&o, login)) {
-            return Err(Failed { said: format!("That's {}, already added. Switch to another ChatGPT account in your browser, then try again.", label_now(n)), duplicate: Some(n) });
+            std::fs::rename(staged.join("auth.json"), root().join(other).join("auth.json")).map_err(anyhow::Error::from)?;
+            SIGNED_OUT.lock().unwrap().retain(|s| s != other);
+            return Ok(Added { n: i as u32 + 2, id: other.clone(), again: true });
         }
     }
     let id = random_id();
     std::fs::rename(staged, root().join(&id)).map_err(anyhow::Error::from)?;
     let mut k = kept_now();
     k.order = ids;
-    k.order.push(id);
+    k.order.push(id.clone());
     keep_now(&k)?;
-    Ok(k.order.len() as u32 + 1)
+    Ok(Added { n: k.order.len() as u32 + 1, id, again: false })
 }
 
 /// The login of account `id` renewed in `staged`: moved in, while the account is still here and its
@@ -314,7 +328,11 @@ pub(crate) fn serve(d: &Arc<Daemon>, action: &str, value: Option<String>, accoun
         "login" | "add" => {
             let codex = dino_core::which("codex").ok_or_else(|| anyhow::anyhow!("Codex isn't installed: install it first (Settings → Agents)"))?;
             let d2 = d.clone();
-            login(&codex, move || changed(&d2))?;
+            login(&codex, move |id| {
+                // Signed in to again: what its old sign-in was refused no longer holds.
+                d2.proxy.signed_in(&codex_key(id));
+                changed(&d2);
+            })?;
         }
         "login_cancel" => cancel(),
         "rename" => {
@@ -386,13 +404,25 @@ pub(crate) fn now(d: &Daemon) -> Option<Vec<AccountInfo>> {
 /// found them.
 fn rows(d: &Daemon) -> Vec<AccountInfo> {
     let own = own();
-    let mut out =
-        vec![Row { number: 1, spent: d.proxy.own_limited("chatgpt"), quota: d.proxy.stats.quota("chatgpt"), name: name(1, None, own.as_ref()), email: own.and_then(|l| l.email), plan: None }];
+    let mut out = vec![Row {
+        number: 1,
+        spent: d.proxy.own_limited("chatgpt"),
+        quota: d.proxy.stats.quota("chatgpt"),
+        name: name(1, None, own.as_ref()),
+        email: own.and_then(|l| l.email),
+        plan: None,
+        signed_out: false,
+    }];
     for (i, id) in ids().into_iter().enumerate() {
         let n = i as u32 + 2;
         let login = read_login(&root().join(&id));
         let key = codex_key(&id);
-        out.push(Row { number: n, spent: d.proxy.stats.limited(&key), quota: d.proxy.stats.quota(&key), name: name(n, Some(&id), login.as_ref()), email: login.and_then(|l| l.email), plan: None });
+        let spent = d.proxy.stats.limited(&key);
+        // Refused for its sign-in (see `dino_proxy::accounts::signed_out`), Codex couldn't renew it,
+        // or there's no login to sign with.
+        let signed_out = spent.as_ref().is_some_and(|l| l.kind == dino_proxy::fallback::Kind::Outage) || login.is_none() || SIGNED_OUT.lock().unwrap().contains(&id);
+        let spent = spent.filter(|_| !signed_out);
+        out.push(Row { number: n, spent, quota: d.proxy.stats.quota(&key), name: name(n, Some(&id), login.as_ref()), email: login.and_then(|l| l.email), plan: None, signed_out });
     }
     accounts::rows(out, chosen().or(Some(1)))
 }
@@ -539,8 +569,9 @@ fn cancel() {
 /// Start signing in to another account with Codex `codex`, unless a sign-in is under way (then
 /// it's that one). Codex's server, in a new home of dinod's, gives the page to open (shown as the
 /// sign-in's `url`, for the app or `dino` to open) and finishes the sign-in itself; the account is
-/// added once it's one that isn't here already. `added` is called when it is.
-pub(crate) fn login(codex: &Path, added: impl FnOnce() + Send + 'static) -> anyhow::Result<AccountLoginInfo> {
+/// added once it's one that isn't here already, or one here already is signed in to again. `added`
+/// is called with its folder id when it is.
+pub(crate) fn login(codex: &Path, added: impl FnOnce(&str) + Send + 'static) -> anyhow::Result<AccountLoginInfo> {
     let mut run = RUNNING.lock().unwrap();
     if let Some(r) = *run
         && let Some(i) = shown().filter(|i| i.id == r && underway(i))
@@ -561,12 +592,14 @@ pub(crate) fn login(codex: &Path, added: impl FnOnce() + Send + 'static) -> anyh
             outcome
         });
         let was_running = RUNNING.lock().unwrap().take_if(|r| *r == id).is_some();
+        let folder = outcome.as_ref().ok().map(|a| a.id.clone());
         show(id, |i| {
             i.url = None;
             match outcome {
-                Ok(n) => {
+                Ok(a) => {
                     i.stage = "added".into();
-                    i.account = Some(n);
+                    i.account = Some(a.n);
+                    i.again = a.again;
                 }
                 Err(_) if !was_running => i.stage = "cancelled".into(),
                 Err(f) => {
@@ -576,8 +609,8 @@ pub(crate) fn login(codex: &Path, added: impl FnOnce() + Send + 'static) -> anyh
                 }
             }
         });
-        if shown().is_some_and(|i| i.id == id && i.stage == "added") {
-            added();
+        if let Some(folder) = folder {
+            added(&folder);
         }
     })?;
     Ok(info)
@@ -595,7 +628,7 @@ impl From<anyhow::Error> for Failed {
     }
 }
 
-fn sign_in(id: u64, codex: &Path, home: &Path) -> Result<u32, Failed> {
+fn sign_in(id: u64, codex: &Path, home: &Path) -> Result<Added, Failed> {
     let mut s = Server::start(codex, home)?;
     let r = s.call("account/login/start", json!({"type": "chatgpt"}), ANSWER_WITHIN)?;
     let url = r["authUrl"].as_str().ok_or_else(|| anyhow::anyhow!("Codex gave no sign-in page"))?.to_string();
@@ -668,7 +701,16 @@ fn renew_account(codex: &Path, id: &str) -> anyhow::Result<bool> {
     let renewed = (|| -> anyhow::Result<bool> {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(home.join("auth.json"))?.write_all(&before)?;
-        renew(codex, &home)?;
+        if let Err(e) = renew(codex, &home) {
+            // Its login has stopped working: signed out until signed in to again.
+            if e.to_string().contains("isn't signed in") {
+                let mut out = SIGNED_OUT.lock().unwrap();
+                if !out.iter().any(|s| s == id) {
+                    out.push(id.to_string());
+                }
+            }
+            return Err(e);
+        }
         Ok(renewed(id, &before, &home))
     })();
     let _ = std::fs::remove_dir_all(&home);
@@ -762,6 +804,11 @@ done
         bin
     }
 
+    /// The two accounts' folders after `[personal, work]` were reordered: personal first.
+    fn moved_order(folders: &[String]) -> Vec<String> {
+        vec![folders[1].clone(), folders[0].clone()]
+    }
+
     /// Sign in with the stand-in, the login it brings as `login` says; how it ended.
     fn signed_in(codex: &Path, login: &Path) -> AccountLoginInfo {
         let info = login_with(codex, login);
@@ -778,7 +825,7 @@ done
     fn login_with(codex: &Path, brings: &Path) -> AccountLoginInfo {
         // SAFETY: only these tests read it, one at a time (the accounts lock).
         unsafe { std::env::set_var("DINO_TEST_LOGIN", brings) };
-        login(codex, || {}).unwrap()
+        login(codex, |_| {}).unwrap()
     }
 
     /// What `auth.json` gives: whose login it is, in which ChatGPT account, until when; an API key
@@ -851,8 +898,6 @@ done
         // Codex's own login, or one added already: not again.
         let s = signed_in(&codex, &login("again", "me@example.com", "acct-me"));
         assert_eq!((s.stage.as_str(), s.duplicate), ("failed", Some(1)), "{:?}", s.error);
-        let s = signed_in(&codex, &login("again2", "work@example.com", "acct-work"));
-        assert_eq!((s.stage.as_str(), s.duplicate), ("failed", Some(2)));
         // A sign-in that fails, or is cancelled: nothing left, no number taken.
         std::fs::write(dir.join("fail"), "fail").unwrap();
         let s = signed_in(&codex, &dir.join("fail"));
@@ -889,6 +934,28 @@ done
         before.sort();
         assert_eq!(moved, before, "no folder moved");
         assert_eq!(chosen_key(), Some(codex_key(&folders[0])));
+
+        // Work's sign-in refused (its login stopped working): listed as signed out, never answering.
+        // Signing in to it again replaces its login where it is: the same account, name and place.
+        let key = codex_key(&folders[0]);
+        let at = crate::now_secs() + 300;
+        d.proxy
+            .stats
+            .limited
+            .lock()
+            .unwrap()
+            .insert(key.clone(), dino_proxy::fallback::Limited { name: "Work".into(), kind: dino_proxy::fallback::Kind::Outage, said: "refused".into(), resets_at: None, retry_at: at });
+        let out = |i: &AccountsInfo| i.accounts.iter().map(|a| (a.number, a.signed_out, a.answering)).collect::<Vec<_>>();
+        assert_eq!(out(&info(&d)), [(1, false, true), (2, false, false), (3, true, false)]);
+        let s = signed_in(&codex, &login("work-again", "work@example.com", "acct-work"));
+        assert_eq!((s.stage.as_str(), s.account, s.again), ("added", Some(3), true), "{:?}", s.error);
+        d.proxy.signed_in(&key);
+        let i = info(&d);
+        assert_eq!(listed(&i), [(1, "me@example.com".to_string(), false), (2, "personal@example.com".to_string(), false), (3, "Work".to_string(), true)], "its name, place and choice kept");
+        assert_eq!(out(&i), [(1, false, false), (2, false, false), (3, false, true)], "signed in again, it answers");
+        let brought: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("work-again")).unwrap()).unwrap();
+        assert_eq!(read_login(&root().join(&folders[0])).unwrap().access, brought["tokens"]["access_token"].as_str().unwrap(), "the new login, in its own folder");
+        assert_eq!(ids(), moved_order(&folders), "no new account");
 
         // Renewed by Codex, in a copy of its own: the new login moved in, and only once it's due.
         let home = root().join(&folders[1]);

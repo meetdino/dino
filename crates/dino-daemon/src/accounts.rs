@@ -15,6 +15,8 @@ pub(crate) struct Row {
     pub name: Option<String>,
     pub email: Option<String>,
     pub plan: Option<String>,
+    /// Its sign-in stopped working: it answers nothing until signed in to again.
+    pub signed_out: bool,
 }
 
 /// Each account as it stands, in list order: the first that isn't spent answers, tried from
@@ -22,7 +24,7 @@ pub(crate) struct Row {
 pub(crate) fn rows(accounts: Vec<Row>, first: Option<u32>) -> Vec<AccountInfo> {
     let first = first.filter(|c| accounts.iter().any(|a| a.number == *c)).or(accounts.first().map(|a| a.number)).unwrap_or(1);
     let at = accounts.iter().position(|a| a.number == first).unwrap_or(0);
-    let answering = accounts[at..].iter().chain(&accounts[..at]).find(|a| a.spent.is_none()).map(|a| a.number);
+    let answering = accounts[at..].iter().chain(&accounts[..at]).find(|a| a.spent.is_none() && !a.signed_out).map(|a| a.number);
     accounts
         .into_iter()
         .map(|a| AccountInfo {
@@ -36,6 +38,7 @@ pub(crate) fn rows(accounts: Vec<Row>, first: Option<u32>) -> Vec<AccountInfo> {
             turned_off: a.spent.as_ref().is_some_and(|l| l.kind == Kind::TurnedOff),
             resets_at: a.spent.as_ref().and_then(|l| l.resets_at),
             retry_at: a.spent.as_ref().map(|l| l.retry_at),
+            signed_out: a.signed_out,
             windows: a.quota.map(|q| q.windows.into_iter().map(|(name, w)| WindowInfo { name, utilization: w.utilization, resets_at: w.resets_at }).collect()).unwrap_or_default(),
         })
         .collect()

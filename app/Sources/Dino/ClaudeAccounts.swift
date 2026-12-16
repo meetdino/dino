@@ -26,12 +26,17 @@ struct ClaudeAccountInfo: Codable, Equatable, Identifiable {
     /// Account 1's email and plan ("max"), as `claude auth status` says; never known for the others.
     var email: String?
     var plan: String?
+    /// Its sign-in stopped working: it answers nothing until signed in to again (Sign In Again…,
+    /// which keeps its name and place). Nil from an older dinod.
+    var signed_out: Bool?
 
     /// Whose accounts these are, as the proxy names a session on one: "Claude", or "ChatGPT" for
     /// Codex's. Not in dinod's answer: set as the list comes in.
     var agent = "Claude"
 
-    enum CodingKeys: String, CodingKey { case number, answering, chosen, spent, turned_off, resets_at, retry_at, windows, name, email, plan }
+    enum CodingKeys: String, CodingKey { case number, answering, chosen, spent, turned_off, resets_at, retry_at, windows, name, email, plan, signed_out }
+
+    var isSignedOut: Bool { signed_out == true }
 
     var id: UInt32 { number }
     /// What it's called: "Work", "you@example.com", "Account 2".
@@ -73,6 +78,8 @@ struct ClaudeLoginInfo: Codable, Equatable {
     var error: String?
     /// Failed because that account is here already: its number (1 for Claude Code's own).
     var duplicate: UInt32?
+    /// Added by signing in again to one here already: its name and place kept.
+    var again: Bool?
 
     var underWay: Bool { ["starting", "browser", "checking"].contains(stage) }
 }
@@ -296,6 +303,10 @@ struct AccountsSection: View {
             Button("Use This Account") { use(a) }.disabled(a.isChosen)
             Divider()
         }
+        if a.isSignedOut {
+            Button("Sign In Again…") { adding = true }
+            Divider()
+        }
         Button("Rename…") { renaming = a }
         if !a.isOwn {
             let at = others.firstIndex(of: a) ?? 0
@@ -309,10 +320,11 @@ struct AccountsSection: View {
 
     /// "Answering now", "Ready", "At its limit until 14:00".
     private func status(_ a: ClaudeAccountInfo) -> (text: String, color: Color) {
-        (Self.status(a), a.answering ? .green : a.spent ? .orange : .secondary)
+        (Self.status(a), a.answering ? .green : a.spent || a.isSignedOut ? .orange : .secondary)
     }
 
     static func status(_ a: ClaudeAccountInfo) -> String {
+        if a.isSignedOut { return "Signed out: sign in to it again" }
         if a.answering { return "Answering now" }
         guard a.spent else { return "Ready" }
         if let t = a.resets_at { return "At its limit until \(Clock.short(t))" }
@@ -742,9 +754,31 @@ private struct AddCodexAccountSheet: View {
         }
     }
 
+    @ViewBuilder
     private var done: some View {
         let n = current?.account ?? 0
-        return VStack(alignment: .leading, spacing: 14) {
+        if current?.again == true {
+            // One here already, signed in to again: it keeps its name, so nothing to ask.
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Signed in to \(added?.label ?? "Account \(n)") again")
+                        Text("It's back in its place in the list.").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button("Done") { close() }.keyboardShortcut(.defaultAction)
+                }
+            }
+        } else {
+            named(n)
+        }
+    }
+
+    private func named(_ n: UInt32) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title2)
                 VStack(alignment: .leading, spacing: 2) {

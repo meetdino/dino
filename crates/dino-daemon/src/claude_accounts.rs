@@ -250,7 +250,7 @@ fn rows(accounts: impl Iterator<Item = (u32, Option<Limited>, Option<Quota>, Opt
     let accounts = accounts
         .map(|(number, spent, quota, name)| {
             let me = me.as_ref().filter(|_| number == 1);
-            Row { number, spent, quota, name: if number == 1 { self::name(1, None) } else { name }, email: me.and_then(|m| m.email.clone()), plan: me.and_then(|m| m.plan.clone()) }
+            Row { number, spent, quota, name: if number == 1 { self::name(1, None) } else { name }, email: me.and_then(|m| m.email.clone()), plan: me.and_then(|m| m.plan.clone()), signed_out: false }
         })
         .collect();
     accounts::rows(accounts, chosen.or(Some(1)))

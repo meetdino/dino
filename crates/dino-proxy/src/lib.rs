@@ -841,6 +841,12 @@ impl Proxy {
         Some(out)
     }
 
+    /// Account `key` was signed in to again: what its old sign-in was refused (see
+    /// `accounts::signed_out`) no longer holds.
+    pub fn signed_in(&self, key: &str) {
+        self.stats.not_limited(key);
+    }
+
     /// Codex's other ChatGPT accounts, in the order they're tried (see `accounts::codex_key`,
     /// `accounts::codex_sign`), and the key of the one chosen to answer first (`None`: Codex's own
     /// login). From each session's next turn, one signs Codex's calls to ChatGPT when it's the one
