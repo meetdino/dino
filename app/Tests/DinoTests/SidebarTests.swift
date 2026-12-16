@@ -141,6 +141,25 @@ final class StateSectionTests: XCTestCase {
         XCTAssertEqual(places["r"]?.name, "devbox")
         XCTAssertEqual(places["l"]?.name, "scratch")
     }
+
+    /// Two sessions in one worktree, one with a worktree its subagent made: the worktree is no row
+    /// that opens (both sessions are rows of the repo's), the session with something under it is.
+    func testAWorktreeIsNoRowOverItsSessions() {
+        let wt = "/code/acme-api/.claude/worktrees/rate-limit"
+        let sub = wt + "/.claude/worktrees/agent-ab12"
+        let repo = RepoInfo(path: "/code/acme-api", name: "acme-api", worktrees: [
+            Worktree(path: "/code/acme-api", branch: "main", dino: false),
+            Worktree(path: wt, branch: "rate-limit", dino: false),
+            Worktree(path: sub, branch: "agent-ab12", dino: false, owner: WorktreeOwner(session: "a", description: "Review", agentType: nil, running: false)),
+        ], defaultBranch: "main")
+        let node = SessionTree.build(repos: [repo], sessions: [session("a", "A", cwd: wt), session("b", "B", cwd: wt)]).repos[0]
+        XCTAssertEqual(node.worktreePlaces.map(\.path), [wt])
+        XCTAssertEqual(node.worktreePlaces[0].sessions.map(\.id), ["a", "b"])
+        XCTAssertNil(node.opening("dir:\(wt)"))
+        XCTAssertNil(node.opening("b"))
+        XCTAssertEqual(node.opening("a")?.key, "subagents:a")
+        XCTAssertEqual(node.subagents["a"]?.map(\.path), [sub])
+    }
 }
 
 final class SidebarSettingsTests: XCTestCase {

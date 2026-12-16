@@ -138,8 +138,6 @@ struct PlaceNode: Identifiable, Equatable {
     /// It held only forks, now shown under the sessions they came from (see `RepoNode.forks`).
     var heldForks = false
     var id: String { path }
-    /// Its identity as a sidebar row: a plain row and one that opens to sessions aren't the same row.
-    var rowID: String { sessions.isEmpty ? path : sessions.count == 1 ? path + "#one" : path + "#open" }
 
     /// Nothing in it would be lost by removing it: no uncommitted work, nobody in it.
     var cleanable: Bool {
@@ -198,10 +196,6 @@ struct RepoNode: Identifiable, Equatable {
     func opening(_ tag: String) -> (key: String, startsOpen: Bool)? {
         if tag == "repo:\(repo.path)" { return (repo.path, true) }
         if tag == "others:\(id)", !others.isEmpty { return ("open:\(tag)", false) }
-        if tag.hasPrefix("dir:"), let p = worktreePlaces.first(where: { "dir:\($0.path)" == tag }),
-           p.sessions.count > 1 || p.sessions.contains(where: { subagents[$0.id] != nil || forks[$0.id] != nil }) {
-            return (p.path, true)
-        }
         if subagents[tag] != nil || forks[tag] != nil { return ("subagents:\(tag)", true) }
         return nil
     }
@@ -209,7 +203,7 @@ struct RepoNode: Identifiable, Equatable {
     /// The main checkout (or the folder): its sessions go right under the repo's row. Not there
     /// when a filter left it with none.
     var main: PlaceNode? { places.first { $0.path == repo.path } }
-    /// The worktrees with sessions in them, each a row of its own.
+    /// The worktrees with sessions in them: their sessions are rows of the repo's too.
     var worktreePlaces: [PlaceNode] { places.filter { $0.path != repo.path } }
     var sessionCount: Int { places.reduce(0) { $0 + $1.sessions.count } }
 }
@@ -607,12 +601,16 @@ struct OpeningRows<Label: View, Content: View>: View {
     @Binding var open: Bool
     /// The opening row's tag, when it can be selected; the rows under it carry their own.
     let tag: String?
+    /// Under another opening row: its chevron goes in the step its rows were moved in by, so its
+    /// label starts where the rows beside it that don't open start, not a chevron further in.
+    var nested = false
     @ViewBuilder var label: Label
     @ViewBuilder var content: Content
 
-    init(open: Binding<Bool>, tag: String?, @ViewBuilder label: () -> Label, @ViewBuilder content: () -> Content) {
+    init(open: Binding<Bool>, tag: String?, nested: Bool = false, @ViewBuilder label: () -> Label, @ViewBuilder content: () -> Content) {
         _open = open
         self.tag = tag
+        self.nested = nested
         self.label = label()
         self.content = content()
     }
@@ -625,12 +623,12 @@ struct OpeningRows<Label: View, Content: View>: View {
         }
         if open {
             // Under the opening row's icon, a step further in for each level.
-            content.padding(.leading, OpeningRows.chevron + 4)
+            content.padding(.leading, OpeningRows.step)
         }
     }
 
     private var header: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: OpeningRows.step - OpeningRows.chevron) {
             Button { open.toggle() } label: {
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
@@ -644,12 +642,15 @@ struct OpeningRows<Label: View, Content: View>: View {
             .accessibilityLabel(open ? "Collapse" : "Expand")
             label
         }
+        .padding(.leading, nested ? -OpeningRows.step : 0)
         .accessibilityAddTraits(.isHeader)
     }
 }
 
 extension OpeningRows {
     static var chevron: CGFloat { 10 }
+    /// The chevron and the gap after it: how far the rows under an opening row are moved in.
+    static var step: CGFloat { chevron + 4 }
 }
 
 /// Rows for one repo or folder: a row that opens; a click on it opens or closes it, and new
@@ -671,30 +672,15 @@ struct RepoRows: View {
             if let main = node.main {
                 sessionRows(main.sessions, root: main.path)
             }
-            // A worktree that gains or loses sessions changes kind (its one session's row, or one
-            // that opens): a new identity then, so the list replaces the row instead of morphing it.
-            ForEach(node.worktreePlaces, id: \.rowID) { place in
-                if let s = sole(place) {
-                    // No header over one session: its branch goes on the row.
-                    SessionRow(session: s, index: 0, branch: branchName(place), root: place.path)
-                        .tag(s.id)
-                        .contextMenu {
-                            SessionMenu(session: s)
-                            Divider()
-                            placeMenu(place)
-                        }
-                } else {
-                    // The menu on the label only, as for the repo's row.
-                    OpeningRows(open: expanded(place.id), tag: "dir:\(place.path)") {
-                        WorktreeRow(place: place, title: headerTitle(place))
-                            .contextMenu { placeMenu(place) }
-                    } content: {
-                        sessionRows(place.sessions, root: place.path)
-                    }
-                }
+            // Nor is a worktree with sessions in it: each is a row here like the main checkout's,
+            // however many share the worktree and whatever hangs under them; its tooltip says the
+            // branch. (A session was a level down, under its worktree's row, once another started
+            // in the same worktree or its subagents made worktrees of their own.)
+            ForEach(node.worktreePlaces) { place in
+                sessionRows(place.sessions, root: place.path, place: place)
             }
             if !node.others.isEmpty {
-                OpeningRows(open: opened("others:\(node.id)"), tag: "others:\(node.id)") {
+                OpeningRows(open: opened("others:\(node.id)"), tag: "others:\(node.id)", nested: true) {
                     OtherWorktreesHeader(others: node.others)
                         .contextMenu { CleanUpItems(others: node.others) }
                 } content: {
@@ -753,33 +739,13 @@ struct RepoRows: View {
         Button("Show in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: place.path) }
     }
 
-    /// Its only session, when nothing else hangs under it (subagents' worktrees keep the header).
-    private func sole(_ place: PlaceNode) -> SessionInfo? {
-        guard place.sessions.count == 1, let s = place.sessions.first, node.subagents[s.id] == nil, node.forks[s.id] == nil else { return nil }
-        return s
-    }
-
     /// The branch itself for the chip, as `git` would print it, not a commit subject.
     private func branchName(_ place: PlaceNode) -> String {
         node.repo.worktrees.first { $0.path == place.path }?.branch.map(Self.readable) ?? place.label
     }
 
-    /// A worktree dino named for a session ("claude-ab12") reads as its first session's name.
-    private func headerTitle(_ place: PlaceNode) -> String? {
-        guard place.owner?.description == nil, Self.autoNamed(place.label), let first = place.sessions.first else { return nil }
-        return first.display
-    }
-
     static func readable(_ branch: String) -> String {
         branch.hasPrefix("dino/") ? String(branch.dropFirst(5)) : branch
-    }
-
-    /// "claude-ab12", "Subagent a367461": made up by dino or an agent, not by a person.
-    static func autoNamed(_ label: String) -> Bool {
-        if label.hasPrefix("Subagent ") { return true }
-        guard let dash = label.lastIndex(of: "-") else { return false }
-        let tail = label[label.index(after: dash)...]
-        return tail.count >= 4 && tail.allSatisfy(\.isHexDigit) && tail.contains(where: \.isNumber)
     }
 
     private func placeMenu(_ place: PlaceNode) -> some View {
@@ -794,24 +760,34 @@ struct RepoRows: View {
         }
     }
 
-    /// A session's rows, each with the worktrees its subagents made under it.
-    private func sessionRows(_ sessions: [SessionInfo], root: String) -> some View {
+    /// A session's rows, each with the worktrees its subagents made under it. One in a worktree
+    /// (`place`) has that worktree's branch in its tooltip and its menu after its own.
+    private func sessionRows(_ sessions: [SessionInfo], root: String, place: PlaceNode? = nil) -> some View {
         // With or without subagents' worktrees under it, as for folders.
         ForEach(sessions.map { (key: node.subagents[$0.id] == nil && node.forks[$0.id] == nil ? $0.id : "\($0.id)#sub", session: $0) }, id: \.key) { row in
             let s = row.session
             if node.subagents[s.id] != nil || node.forks[s.id] != nil {
-                OpeningRows(open: expanded("subagents:\(s.id)"), tag: s.id) {
-                    SessionRow(session: s, index: 0, root: root)
-                        .contextMenu { SessionMenu(session: s) }
+                OpeningRows(open: expanded("subagents:\(s.id)"), tag: s.id, nested: true) {
+                    SessionRow(session: s, index: 0, branch: place.map(branchName), root: root)
+                        .contextMenu { sessionMenu(s, place: place) }
                 } content: {
                     worktreeRows(node.subagents[s.id] ?? [])
                     forkRows(node.forks[s.id] ?? [], parentRoot: root)
                 }
             } else {
-                SessionRow(session: s, index: 0, root: root)
+                SessionRow(session: s, index: 0, branch: place.map(branchName), root: root)
                     .tag(s.id)
-                    .contextMenu { SessionMenu(session: s) }
+                    .contextMenu { sessionMenu(s, place: place) }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func sessionMenu(_ s: SessionInfo, place: PlaceNode?) -> some View {
+        SessionMenu(session: s)
+        if let place {
+            Divider()
+            placeMenu(place)
         }
     }
 
@@ -1095,14 +1071,12 @@ struct CleanUpPlan: Equatable {
 /// "● Review code button   +312 −20   running"
 struct WorktreeRow: View {
     let place: PlaceNode
-    /// In place of an auto-made branch name.
-    var title: String?
 
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: "arrow.triangle.branch").foregroundStyle(.secondary).frame(width: 16)
                 .accessibilityHidden(true)
-            Text(title ?? place.owner?.description ?? place.label).lineLimit(1).truncationMode(.tail).layoutPriority(1)
+            Text(place.owner?.description ?? place.label).lineLimit(1).truncationMode(.tail).layoutPriority(1)
             Spacer(minLength: 4)
             if let git = place.git {
                 if git.added + git.removed > 0 {
@@ -1140,7 +1114,7 @@ struct WorktreeRow: View {
 
     private var help: String {
         var lines = [place.path]
-        if let label = place.git?.label, label != (title ?? place.owner?.description ?? place.label) { lines.insert(label, at: 0) }
+        if let label = place.git?.label, label != (place.owner?.description ?? place.label) { lines.insert(label, at: 0) }
         if let t = place.owner?.agentType { lines.append("Made by a \(t) subagent") }
         if let ahead = place.git?.ahead, ahead > 0 { lines.append("\(ahead) commit\(ahead == 1 ? "" : "s") not on the main branch") }
         return lines.joined(separator: "\n")
