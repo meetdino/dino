@@ -17,6 +17,9 @@ pub(crate) struct Row {
     pub plan: Option<String>,
     /// Its sign-in stopped working: it answers nothing until signed in to again.
     pub signed_out: bool,
+    /// What it answered instead of an answer, other than a limit or a refused sign-in: left alone
+    /// until `spent` says (it isn't spent itself).
+    pub trouble: Option<String>,
 }
 
 /// Each account as it stands, in list order: the first that isn't spent answers, tried from
@@ -34,11 +37,12 @@ pub(crate) fn rows(accounts: Vec<Row>, first: Option<u32>) -> Vec<AccountInfo> {
             number: a.number,
             answering: Some(a.number) == answering,
             chosen: a.number == first,
-            spent: a.spent.is_some(),
+            spent: a.spent.is_some() && a.trouble.is_none(),
             turned_off: a.spent.as_ref().is_some_and(|l| l.kind == Kind::TurnedOff),
             resets_at: a.spent.as_ref().and_then(|l| l.resets_at),
             retry_at: a.spent.as_ref().map(|l| l.retry_at),
             signed_out: a.signed_out,
+            trouble: a.trouble,
             windows: a.quota.map(|q| q.windows.into_iter().map(|(name, w)| WindowInfo { name, utilization: w.utilization, resets_at: w.resets_at }).collect()).unwrap_or_default(),
         })
         .collect()

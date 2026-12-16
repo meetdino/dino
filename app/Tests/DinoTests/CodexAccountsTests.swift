@@ -30,6 +30,9 @@ final class CodexAccountsTests: XCTestCase {
         XCTAssertTrue(out.isSignedOut)
         XCTAssertEqual(AccountsSection.status(out), "Signed out: sign in to it again")
         XCTAssertFalse(plain.isSignedOut, "from an older dinod, or signed in")
+        // It answered with an error: said so, with what.
+        let odd = account(#"{"number":2,"answering":false,"spent":false,"trouble":"ChatGPT answered 400: bad header"}"#)
+        XCTAssertEqual(AccountsSection.status(odd), "Didn't answer (ChatGPT answered 400: bad header)")
         XCTAssertEqual(AccountsKind.codex.title, "ChatGPT Accounts for Codex")
         XCTAssertEqual(AccountsKind.claude.title, "Claude Accounts")
     }

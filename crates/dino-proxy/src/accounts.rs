@@ -51,19 +51,26 @@ pub struct Spare {
     pub sign: Vec<(&'static str, String)>,
 }
 
-/// A call another of Codex's ChatGPT accounts signed, refused for its sign-in (401: signed out,
-/// until its login is renewed or signed in to again) or its access (403: a workspace that turned
-/// it off, say; tried again in a while, as Claude's turned off): passed over, and the call goes on
-/// with the next account. Passed on, Codex would take the refusal for its own login's, which it
-/// isn't. dinod keeps that account's tokens fresh through Codex itself (see dinod's
-/// `codex_accounts`), so a 401 is a sign-in revoked since, or one not renewed yet.
-pub fn refused(status: u16, spare: bool) -> Option<crate::fallback::Trigger> {
-    let said = match status {
-        401 if spare => "its sign-in was refused: sign in to it again in Settings → Accounts",
-        403 if spare => "ChatGPT refused it access",
-        _ => return None,
-    };
-    Some(crate::fallback::Trigger { kind: if status == 401 { Kind::SignedOut } else { Kind::TurnedOff }, resets_at: None, said: said.into() })
+/// A call another of Codex's ChatGPT accounts signed, refused other than for its limit (which
+/// `fallback::classify` knows): passed over, and the call goes on with the next account. Passed on,
+/// Codex would take the refusal for its own login's, which it isn't. For its sign-in (401):
+/// signed out, until its login is renewed or signed in to again; dinod keeps its tokens fresh
+/// through Codex itself (see dinod's `codex_accounts`), so this is a sign-in revoked since, or one
+/// not renewed yet. For its access (403: a workspace that turned it off, say): tried again in a
+/// while, as Claude's turned off. Anything else it answers with (`body`, its error): left alone for
+/// a few minutes (`fallback::RETRY_OUTAGE`), its answer kept to say why where the accounts are
+/// listed, so a switch that didn't happen is seen there and not only in a log.
+pub fn refused(status: u16, body: &[u8], spare: bool) -> Option<crate::fallback::Trigger> {
+    let trigger = |kind, said: String| Some(crate::fallback::Trigger { kind, resets_at: None, said });
+    match status {
+        _ if !spare || (200..300).contains(&status) => None,
+        401 => trigger(Kind::SignedOut, "its sign-in was refused: sign in to it again in Settings → Accounts".into()),
+        403 => trigger(Kind::TurnedOff, "ChatGPT refused it access".into()),
+        _ => {
+            let said: String = crate::error_message(body).chars().take(160).collect();
+            trigger(Kind::Outage, format!("ChatGPT answered {status}{}", if said.is_empty() { String::new() } else { format!(": {said}") }))
+        }
+    }
 }
 
 /// The key of Codex's other ChatGPT account `id` (a folder of dinod's that never changes for the

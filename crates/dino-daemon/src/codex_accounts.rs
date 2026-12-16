@@ -416,6 +416,7 @@ fn rows(d: &Daemon) -> Vec<AccountInfo> {
         email: own.and_then(|l| l.email),
         plan: None,
         signed_out: false,
+        trouble: None,
     }];
     for (i, id) in ids().into_iter().enumerate() {
         let n = i as u32 + 2;
@@ -426,7 +427,9 @@ fn rows(d: &Daemon) -> Vec<AccountInfo> {
         // `dino_proxy::accounts::refused`, `Proxy::signed_out`); or there's no login to sign with.
         let signed_out = spent.as_ref().is_some_and(|l| l.kind == dino_proxy::fallback::Kind::SignedOut) || login.is_none();
         let spent = spent.filter(|_| !signed_out);
-        out.push(Row { number: n, spent, quota: d.proxy.stats.quota(&key), name: name(n, Some(&id), login.as_ref()), email: login.and_then(|l| l.email), plan: None, signed_out });
+        // It answered with an error, not an answer: what, until it's tried again.
+        let trouble = spent.as_ref().filter(|l| l.kind == dino_proxy::fallback::Kind::Outage).map(|l| l.said.clone());
+        out.push(Row { number: n, spent, quota: d.proxy.stats.quota(&key), name: name(n, Some(&id), login.as_ref()), email: login.and_then(|l| l.email), plan: None, signed_out, trouble });
     }
     accounts::rows(out, chosen().or(Some(1)))
 }
@@ -990,6 +993,15 @@ done
         let brought: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("work-again")).unwrap()).unwrap();
         assert_eq!(read_login(&root().join(&folders[0])).unwrap().access, brought["tokens"]["access_token"].as_str().unwrap(), "the new login, in its own folder");
         assert_eq!(ids(), moved_order(&folders), "no new account");
+        // ChatGPT answered it with an error (not its limit, not its sign-in): said so, not
+        // answering, not spent, until it's tried again.
+        d.proxy.stats.limited.lock().unwrap().insert(
+            key.clone(),
+            dino_proxy::fallback::Limited { name: "Work".into(), kind: dino_proxy::fallback::Kind::Outage, said: "ChatGPT answered 400: bad header".into(), resets_at: None, retry_at: at },
+        );
+        let row = info(&d).accounts.into_iter().find(|a| a.number == 3).unwrap();
+        assert_eq!((row.trouble.as_deref(), row.spent, row.answering, row.signed_out, row.retry_at), (Some("ChatGPT answered 400: bad header"), false, false, false, Some(at)));
+        d.proxy.stats.limited.lock().unwrap().remove(&key);
 
         // Renewed by Codex, in a copy of its own: the new login moved in, and only once it's due.
         let home = root().join(&folders[1]);

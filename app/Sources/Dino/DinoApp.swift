@@ -1540,11 +1540,13 @@ struct ClaudeAccountsUsage: View {
             }
             ForEach(accounts.filter { !$0.answering }) { a in
                 HStack(spacing: 5) {
-                    Circle().fill(a.turned_off == true ? Color.red : a.spent || a.isSignedOut ? Color.orange : Color.secondary.opacity(0.5)).frame(width: 6, height: 6)
+                    Circle().fill(a.turned_off == true ? Color.red : a.spent || a.isSignedOut || a.trouble != nil ? Color.orange : Color.secondary.opacity(0.5)).frame(width: 6, height: 6)
                     Text(a.short).lineLimit(1).truncationMode(.middle)
                     Spacer()
                     if a.isSignedOut {
                         Text("signed out").foregroundStyle(.secondary)
+                    } else if a.trouble != nil {
+                        Text("didn't answer").foregroundStyle(.secondary)
                     } else if a.turned_off == true {
                         Text("turned off").foregroundStyle(.secondary)
                     } else if a.spent {
@@ -1567,6 +1569,7 @@ struct ClaudeAccountsUsage: View {
 
     private func help(_ a: ClaudeAccountInfo) -> String {
         if a.isSignedOut { return "\(a.short)'s sign-in stopped working: sign in to it again in Settings → Accounts." }
+        if let t = a.trouble { return "\(a.short) didn't answer (\(t)); the accounts after it answer instead" + (a.retry_at.map { ", and dino tries it again at \(Clock.short($0))." } ?? ".") }
         guard a.spent else { return "\(a.short) answers when the accounts tried before it are at their limit." }
         if a.turned_off == true {
             let again = a.retry_at.map { " dino tries it again \(Clock.short($0)), with the next call that would go to it." } ?? ""

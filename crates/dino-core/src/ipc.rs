@@ -1742,6 +1742,10 @@ pub struct AccountInfo {
     /// until the user signs in to it again (`login`), which keeps its name and place.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signed_out: bool,
+    /// What it answered instead of an answer, other than its limit or a refused sign-in (ChatGPT
+    /// answered 400, say): passed over until `retry_at`, so a switch that didn't happen is said here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trouble: Option<String>,
 }
 
 impl AccountInfo {

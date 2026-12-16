@@ -1138,6 +1138,7 @@ fn account_row_name(a: &dino_core::ipc::AccountInfo, own: &str) -> String {
 fn account_state(a: &dino_core::ipc::ClaudeAccountInfo) -> String {
     let state = match (a.answering, a.spent, a.resets_at, a.retry_at) {
         _ if a.signed_out => "signed out: sign in to it again (`dino codex-accounts add`)".into(),
+        (_, _, _, Some(t)) if a.trouble.is_some() => format!("didn't answer ({}), tried again {}", printable(a.trouble.as_deref().unwrap_or_default()), automations::when(t)),
         (true, ..) => "answering now".into(),
         (_, true, Some(t), _) => format!("at its limit until {}", automations::when(t)),
         (_, true, None, Some(t)) => format!("at its limit, tried again {}", automations::when(t)),

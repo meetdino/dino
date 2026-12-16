@@ -29,12 +29,15 @@ struct ClaudeAccountInfo: Codable, Equatable, Identifiable {
     /// Its sign-in stopped working: it answers nothing until signed in to again (Sign In Again…,
     /// which keeps its name and place). Nil from an older dinod.
     var signed_out: Bool?
+    /// What it answered instead of an answer, other than a limit or a refused sign-in ("ChatGPT
+    /// answered 400: …"): passed over until `retry_at`. Nil from an older dinod.
+    var trouble: String?
 
     /// Whose accounts these are, as the proxy names a session on one: "Claude", or "ChatGPT" for
     /// Codex's. Not in dinod's answer: set as the list comes in.
     var agent = "Claude"
 
-    enum CodingKeys: String, CodingKey { case number, answering, chosen, spent, turned_off, resets_at, retry_at, windows, name, email, plan, signed_out }
+    enum CodingKeys: String, CodingKey { case number, answering, chosen, spent, turned_off, resets_at, retry_at, windows, name, email, plan, signed_out, trouble }
 
     var isSignedOut: Bool { signed_out == true }
 
@@ -322,11 +325,12 @@ struct AccountsSection: View {
 
     /// "Answering now", "Ready", "At its limit until 14:00".
     private func status(_ a: ClaudeAccountInfo) -> (text: String, color: Color) {
-        (Self.status(a), a.answering ? .green : a.spent || a.isSignedOut ? .orange : .secondary)
+        (Self.status(a), a.answering ? .green : a.spent || a.isSignedOut || a.trouble != nil ? .orange : .secondary)
     }
 
     static func status(_ a: ClaudeAccountInfo) -> String {
         if a.isSignedOut { return "Signed out: sign in to it again" }
+        if let t = a.trouble { return a.retry_at.map { "Didn't answer (\(t)), trying again at \(Clock.short($0))" } ?? "Didn't answer (\(t))" }
         if a.answering { return "Answering now" }
         guard a.spent else { return "Ready" }
         if let t = a.resets_at { return "At its limit until \(Clock.short(t))" }

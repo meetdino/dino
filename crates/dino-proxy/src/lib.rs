@@ -1497,7 +1497,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                 && primary.is_some()
                 && let Some(t) = fallback::classify(status.as_u16(), &headers, &text)
                     .filter(|t| matches!(t.kind, fallback::Kind::Quota | fallback::Kind::TurnedOff))
-                    .or_else(|| accounts::refused(status.as_u16(), codex && account.is_some()))
+                    .or_else(|| accounts::refused(status.as_u16(), &text, codex && account.is_some()))
             {
                 let (key, name) = (key_of(&account), name_of(&account));
                 st.stats.mark_limited(&key, &name, &t);
@@ -1524,7 +1524,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                             let t2 = read_capped(r, MAX_BODY).await.unwrap_or_default();
                             log(format_args!("{session} {next_name} -> {}", refusal_shape(s2.as_u16(), &h2, &t2)));
                             record_quota(&st.stats, &quota_key(&provider, next.as_ref().map(|a| a.key.as_str())), &h2);
-                            if let Some(tr) = fallback::classify(s2.as_u16(), &h2, &t2).or_else(|| accounts::refused(s2.as_u16(), codex && next.is_some())) {
+                            if let Some(tr) = fallback::classify(s2.as_u16(), &h2, &t2).or_else(|| accounts::refused(s2.as_u16(), &t2, codex && next.is_some())) {
                                 st.stats.mark_limited(&next_key, &next_name, &tr);
                                 if tr.kind == fallback::Kind::Quota {
                                     st.stats.refusals.lock().unwrap().insert(next_key, Refusal { status: s2, headers: h2, text: t2 });
@@ -1611,7 +1611,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                 }
                 // Another of Codex's accounts refused for its sign-in, and no refusal of a spent
                 // one to pass on instead: never that one, which Codex would take for its own.
-                None if codex && account.is_some() && accounts::refused(status.as_u16(), true).is_some() => {
+                None if codex && account.is_some() && matches!(status.as_u16(), 401 | 403) => {
                     return error(StatusCode::SERVICE_UNAVAILABLE, "dino: none of your ChatGPT accounts can answer now (signed out, or at their limit)".into());
                 }
                 None => (status, headers, text),
@@ -3856,6 +3856,66 @@ mod tests {
             assert!(got.contains(&format!("bearer {token}")) && got.contains("gAAAA-own-reasoning"), "its own login, its reasoning untouched: {token}");
         }
         assert!(!proxy.stats.sessions.lock().unwrap().get("renewed").unwrap().accounts_mixed, "no other account answered it");
+    }
+
+    /// Another account answers with an error that's neither a limit nor a refused sign-in (a 400):
+    /// it's passed over for a while, what it answered kept to say so, and the call goes on with the
+    /// next; with none left, Codex gets its own spent login's refusal, never the other account's
+    /// error taken for its own, and never its own refusal with nothing said of why nobody else
+    /// answered.
+    #[test]
+    fn another_accounts_error_is_passed_over_and_said() {
+        use std::io::{Read, Write};
+        let spent_until = fallback::now() + 3600;
+        let (chatgpt, from) = stand_in(move |req| {
+            if req.contains("authorization: bearer own-at") {
+                codex_spent(spent_until)
+            } else if req.contains("authorization: bearer odd-at") {
+                reply("400 Bad Request", "", r#"{"error":{"message":"Invalid value for header.","type":"invalid_request_error","code":"bad_header"}}"#)
+            } else {
+                reply("200 OK", "", r#"{"id":"r","object":"response","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}"#)
+            }
+        });
+        STAND_INS.lock().unwrap().push(("odd".into(), "chatgpt".into(), chatgpt.trim_end_matches("/api/anthropic").to_string()));
+        let proxy = Proxy::start(HashMap::new()).unwrap();
+        let spare = |n: u32, id: &str, access: &str| accounts::Spare { n, key: accounts::codex_key(id), name: format!("ChatGPT account {n}"), sign: accounts::codex_sign(access, Some("acct")) };
+        let here = format!("127.0.0.1:{}", proxy.port);
+        let ask = || {
+            let path = proxy.base_url("odd", "chatgpt").strip_prefix(&format!("http://{here}")).unwrap().to_string() + "/codex/responses";
+            let body = json!({"model": "gpt-5.5", "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}], "stream": false}).to_string();
+            let mut c = std::net::TcpStream::connect(&here).unwrap();
+            write!(c, "POST {path} HTTP/1.1\r\nHost: {here}\r\nAuthorization: Bearer own-at\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                .unwrap();
+            let mut out = String::new();
+            let _ = c.read_to_string(&mut out);
+            out
+        };
+        let signers = || {
+            std::iter::from_fn(|| from.recv_timeout(std::time::Duration::from_millis(400)).ok())
+                .map(|r| r.lines().find_map(|l| l.strip_prefix("authorization: ")).unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // Its own spent, account 2 answers 400, account 3 answers: the same call, from account 3.
+        proxy.set_codex_accounts(vec![spare(2, "odd", "odd-at"), spare(3, "fine", "fine-at")], None);
+        assert!(ask().starts_with("HTTP/1.1 200"));
+        assert_eq!(signers(), ["bearer own-at", "bearer odd-at", "bearer fine-at"]);
+        let odd = proxy.stats.limited(&accounts::codex_key("odd")).expect("passed over for a while");
+        assert_eq!(odd.kind, fallback::Kind::Outage);
+        assert!(odd.said.contains("ChatGPT answered 400") && odd.said.contains("Invalid value for header"), "{}", odd.said);
+        assert!(odd.retry_at <= fallback::now() + fallback::RETRY_OUTAGE + 2);
+
+        // Only account 2, its error again: Codex gets its own login's refusal, not the 400.
+        proxy.stats.limited.lock().unwrap().clear();
+        proxy.set_codex_accounts(vec![spare(2, "odd", "odd-at")], None);
+        let out = ask();
+        assert!(out.starts_with("HTTP/1.1 429") && !out.contains("Invalid value"), "{out}");
+        assert_eq!(signers(), ["bearer own-at", "bearer odd-at"]);
+        // And as the next call starts with account 2 (its own known spent): the same.
+        proxy.stats.limited.lock().unwrap().remove(&accounts::codex_key("odd"));
+        let out = ask();
+        assert!(out.starts_with("HTTP/1.1 429") && !out.contains("Invalid value"), "{out}");
+        assert_eq!(signers(), ["bearer odd-at"]);
     }
 
     /// An account treated as spent on request (`Proxy::spend`, to try switching with real ChatGPT):
