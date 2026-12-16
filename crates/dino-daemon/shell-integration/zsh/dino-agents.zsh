@@ -70,7 +70,7 @@ _dino_codex_chatgpt() {
     local home=${CODEX_HOME:-$HOME/.codex}
     command grep -Eq '"auth_mode"[[:space:]]*:[[:space:]]*"chatgpt"' "$home/auth.json" 2>/dev/null || return 1
     [[ -r $home/config.toml ]] || return 0
-    ! command sed -n '/^[[:space:]]*\[/q;p' "$home/config.toml" | command grep -Eq '^[[:space:]]*(model_provider|openai_base_url|chatgpt_base_url)[[:space:]]*='
+    ! command sed -n '/^[[:space:]]*\[/q;p' "$home/config.toml" | command grep -Eq '^[[:space:]]*["'"'"']?(model_provider|openai_base_url|chatgpt_base_url)["'"'"']?[[:space:]]*='
 }
 
 codex() {
@@ -82,7 +82,8 @@ codex() {
             unsetopt xtrace
             DINO_PROXY_KEY=$(<${DINO_CODEX_ARGS:h}/codex-key)
             export DINO_PROXY_KEY
-            exec codex "${args[@]}" "$@"
+            # `command`: zsh's exec runs a function of that name, this one again.
+            exec command codex "${args[@]}" "$@"
         )
         return
     fi

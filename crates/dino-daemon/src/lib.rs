@@ -2185,11 +2185,11 @@ fn shell_codex(d: &Daemon, id: &str, settings: &Settings) -> Option<(Vec<String>
 /// The user's Codex config names a provider or a base URL of its own (at its top level).
 fn codex_provider_of_their_own() -> bool {
     let config = std::fs::read_to_string(dino_core::models::codex_home().join("config.toml")).unwrap_or_default();
-    config
-        .lines()
-        .map(str::trim)
-        .take_while(|l| !l.starts_with('['))
-        .any(|l| ["model_provider", "openai_base_url", "chatgpt_base_url"].iter().any(|k| l.strip_prefix(k).is_some_and(|r| r.trim_start().starts_with('='))))
+    config.lines().map(str::trim).take_while(|l| !l.starts_with('[')).any(|l| {
+        ["model_provider", "openai_base_url", "chatgpt_base_url"]
+            .iter()
+            .any(|k| l.trim_start_matches(['"', '\'']).strip_prefix(k).is_some_and(|r| r.trim_start_matches(['"', '\'']).trim_start().starts_with('=')))
+    })
 }
 
 /// "Keep as terminal" for shell `id`: agents typed there stay plain processes.

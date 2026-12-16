@@ -71,7 +71,7 @@ if [[ -z ${TMUX-} ]] && ! declare -F codex >/dev/null; then
         local home=${CODEX_HOME:-$HOME/.codex}
         command grep -Eq '"auth_mode"[[:space:]]*:[[:space:]]*"chatgpt"' "$home/auth.json" 2>/dev/null || return 1
         [[ -r $home/config.toml ]] || return 0
-        ! command sed -n '/^[[:space:]]*\[/q;p' "$home/config.toml" | command grep -Eq '^[[:space:]]*(model_provider|openai_base_url|chatgpt_base_url)[[:space:]]*='
+        ! command sed -n '/^[[:space:]]*\[/q;p' "$home/config.toml" | command grep -Eq '^[[:space:]]*["'"'"']?(model_provider|openai_base_url|chatgpt_base_url)["'"'"']?[[:space:]]*='
     }
 
     codex() {

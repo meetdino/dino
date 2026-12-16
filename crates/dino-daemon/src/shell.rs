@@ -282,7 +282,18 @@ mod tests {
             assert_eq!(run("", "codex"), plain(""), "{shell}: a provider of their own now");
             std::fs::write(home.join("config.toml"), "model = \"gpt-5.5\"\n[profiles.x]\nmodel_provider = \"mine\"\n").unwrap();
             assert_eq!(run("", "codex"), through(""), "{shell}: only a profile's provider: still through dino");
+            std::fs::write(home.join("config.toml"), "\"model_provider\" = \"mine\"\n").unwrap();
+            assert_eq!(run("", "codex"), plain(""), "{shell}: a provider of their own, its key quoted");
             std::fs::remove_file(home.join("config.toml")).unwrap();
+            // Arguments that name no provider (dinod's always do, `model_provider…`, which a nested
+            // call of the function takes for the user's own and so hands on as typed, hiding it):
+            // it runs once, never the function again in its place.
+            let alone = dir.join("alone");
+            std::fs::create_dir_all(&alone).unwrap();
+            std::fs::write(alone.join("codex-args"), "-c\nmodel_reasoning_effort=\"low\"").unwrap();
+            std::fs::write(alone.join("codex-key"), "test-key").unwrap();
+            let once = full("FUNCNEST=20;", &format!("DINO_CODEX_ARGS='{}'; codex", alone.join("codex-args").display()));
+            assert_eq!(String::from_utf8_lossy(&once.stdout).trim(), "-c|model_reasoning_effort=\"low\"|key=test-key", "{shell}: {}", String::from_utf8_lossy(&once.stderr));
             // With xtrace on, the key is never printed.
             let traced = full("set -x;", "codex");
             let (out, err) = (String::from_utf8_lossy(&traced.stdout), String::from_utf8_lossy(&traced.stderr));
