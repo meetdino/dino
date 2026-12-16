@@ -48,11 +48,24 @@ struct Kept {
     names: HashMap<String, String>,
 }
 
-fn kept() -> Kept {
+// The accounts' one owner: which accounts there are, in what order and under what names. Every
+// change to the account folders and to codex-accounts.json is made here, under one lock, and
+// nothing else makes or deletes an account folder. Codex never runs in an account's folder: it
+// signs in, and renews a login, in a dot folder of its own (`workspace`), which isn't an account,
+// and what it brings back is moved in here (`add`, `renewed`). No child process and no network
+// call is made under the lock.
+
+static OWNER: Mutex<()> = Mutex::new(());
+
+fn owner() -> std::sync::MutexGuard<'static, ()> {
+    OWNER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn kept_now() -> Kept {
     std::fs::read(list_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn keep(k: &Kept) -> anyhow::Result<()> {
+fn keep_now(k: &Kept) -> anyhow::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = list_file();
     let tmp = path.with_extension("tmp");
@@ -60,6 +73,128 @@ fn keep(k: &Kept) -> anyhow::Result<()> {
     std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?.write_all(&serde_json::to_vec_pretty(k)?)?;
     std::fs::rename(tmp, path)?;
     Ok(())
+}
+
+fn ids_now() -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(root())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    found.sort();
+    let mut out: Vec<String> = kept_now().order.into_iter().filter(|id| found.contains(id)).collect();
+    out.extend(found.into_iter().filter(|id| !out.contains(id)).collect::<Vec<_>>());
+    out
+}
+
+fn kept() -> Kept {
+    let _o = owner();
+    kept_now()
+}
+
+/// Each account's folder id, in the order they're tried after Codex's own: as kept, then any
+/// folder not listed yet. A dot folder (a sign-in or a renewal under way, one being removed) isn't
+/// an account.
+fn ids() -> Vec<String> {
+    let _o = owner();
+    ids_now()
+}
+
+/// Account `n`'s folder id (2 on).
+fn id_of(n: u32) -> Option<String> {
+    ids().into_iter().nth((n as usize).checked_sub(2)?)
+}
+
+/// Change the order and names (`change` is shown them and the accounts there are), and the chosen
+/// account with them, as one.
+fn change<T>(change: impl FnOnce(&mut Kept, &[String]) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let _o = owner();
+    let mut k = kept_now();
+    let ids = ids_now();
+    let r = change(&mut k, &ids)?;
+    keep_now(&k)?;
+    Ok(r)
+}
+
+/// A dot folder of its own for Codex to work in, only its user's (0700): a sign-in, or a login
+/// being renewed.
+fn workspace(what: &str) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    static N: AtomicU64 = AtomicU64::new(1);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(root())?;
+    let dir = root().join(format!(".{what}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    Ok(dir)
+}
+
+/// The login Codex signed in to in `staged`, made an account: a new one at the end of the list.
+/// One here already, Codex's own login included, isn't added again.
+fn add(staged: &Path, login: &Login) -> Result<u32, Failed> {
+    let _o = owner();
+    if own().is_some_and(|o| same(&o, login)) {
+        return Err(Failed { said: format!("That's {}, the one Codex is signed in with. Switch to another ChatGPT account in your browser, then try again.", label_now(1)), duplicate: Some(1) });
+    }
+    let ids = ids_now();
+    for (i, other) in ids.iter().enumerate() {
+        let n = i as u32 + 2;
+        if read_login(&root().join(other)).is_some_and(|o| same(&o, login)) {
+            return Err(Failed { said: format!("That's {}, already added. Switch to another ChatGPT account in your browser, then try again.", label_now(n)), duplicate: Some(n) });
+        }
+    }
+    let id = random_id();
+    std::fs::rename(staged, root().join(&id)).map_err(anyhow::Error::from)?;
+    let mut k = kept_now();
+    k.order = ids;
+    k.order.push(id);
+    keep_now(&k)?;
+    Ok(k.order.len() as u32 + 1)
+}
+
+/// The login of account `id` renewed in `staged`: moved in, while the account is still here and its
+/// login is still the one the renewal started from (`before`). Whether it was.
+fn renewed(id: &str, before: &[u8], staged: &Path) -> bool {
+    let _o = owner();
+    let file = root().join(id).join("auth.json");
+    std::fs::read(&file).is_ok_and(|now| now == before) && std::fs::rename(staged.join("auth.json"), &file).is_ok()
+}
+
+/// Forget account `id`: out of the list first (its folder becomes a dot folder, no account), its
+/// place, its name and the choice of it with it; then its folder, Codex's sign-in in it and all.
+fn remove(id: &str) -> anyhow::Result<()> {
+    static N: AtomicU64 = AtomicU64::new(1);
+    let gone = root().join(format!(".removed-{id}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    {
+        let _o = owner();
+        let ids = ids_now();
+        let n = ids.iter().position(|o| o == id).ok_or_else(|| anyhow::anyhow!("that account isn't here"))? as u32 + 2;
+        std::fs::rename(root().join(id), &gone)?;
+        let mut k = kept_now();
+        k.order = ids.into_iter().filter(|o| o != id).collect();
+        k.names.remove(id);
+        keep_now(&k)?;
+        // The chosen one gone: Codex's own login again; one after it moves up a number.
+        match chosen() {
+            Some(c) if c == n => choose(None)?,
+            Some(c) if c > n => choose(Some(c - 1))?,
+            _ => {}
+        }
+    }
+    std::fs::remove_dir_all(gone)?;
+    Ok(())
+}
+
+/// At dinod's start: what a dinod that stopped meanwhile left (a sign-in, a renewal, a removal
+/// under way: dot folders, never accounts) goes.
+fn sweep() {
+    let _o = owner();
+    for e in std::fs::read_dir(root()).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with('.') && e.path().is_dir() {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// A Codex login, as its `auth.json` has it. This is dino's reading of a file Codex doesn't
@@ -109,28 +244,6 @@ fn same(a: &Login, b: &Login) -> bool {
     }
 }
 
-/// Each account's folder id, in the order they're tried after Codex's own: as kept, then any
-/// folder not listed yet. A sign-in under way (a dot folder) isn't one yet.
-fn ids() -> Vec<String> {
-    let mut found: Vec<String> = std::fs::read_dir(root())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().to_str().map(String::from))
-        .filter(|n| !n.starts_with('.'))
-        .collect();
-    found.sort();
-    let mut out: Vec<String> = kept().order.into_iter().filter(|id| found.contains(id)).collect();
-    out.extend(found.into_iter().filter(|id| !out.contains(id)).collect::<Vec<_>>());
-    out
-}
-
-/// Account `n`'s folder id (2 on).
-fn id_of(n: u32) -> Option<String> {
-    ids().into_iter().nth((n as usize).checked_sub(2)?)
-}
-
 /// Codex's own login (account 1), as its home has it.
 fn own() -> Option<Login> {
     read_login(&dino_core::models::codex_home())
@@ -138,7 +251,10 @@ fn own() -> Option<Login> {
 
 /// What account `n` is called: the name given, else its email; `None` for "Account <n>".
 fn name(n: u32, id: Option<&str>, login: Option<&Login>) -> Option<String> {
-    let k = kept();
+    name_in(&kept(), n, id, login)
+}
+
+fn name_in(k: &Kept, n: u32, id: Option<&str>, login: Option<&Login>) -> Option<String> {
     let given = if n == 1 { k.names.get("own") } else { id.and_then(|id| k.names.get(id)) };
     given.cloned().or_else(|| login.and_then(|l| l.email.clone()))
 }
@@ -206,65 +322,54 @@ pub(crate) fn serve(d: &Arc<Daemon>, action: &str, value: Option<String>, accoun
             let id = if n == 1 { None } else { Some(id_of(n).ok_or_else(|| anyhow::anyhow!("there's no Account {n} to rename"))?) };
             let email = if n == 1 { own() } else { id.as_deref().and_then(|id| read_login(&root().join(id))) }.and_then(|l| l.email);
             let name = tidy(value.as_deref().unwrap_or_default(), email.as_deref())?;
-            let mut k = kept();
             let key = id.unwrap_or_else(|| "own".into());
-            match name {
-                Some(name) => k.names.insert(key, name),
-                None => k.names.remove(&key),
-            };
-            keep(&k)?;
+            change(|k, ids| {
+                anyhow::ensure!(key == "own" || ids.contains(&key), "there's no Account {n} to rename");
+                match name {
+                    Some(name) => k.names.insert(key, name),
+                    None => k.names.remove(&key),
+                };
+                Ok(())
+            })?;
             changed(d);
         }
         "remove" => {
             let n = account.ok_or_else(|| anyhow::anyhow!("which account?"))?;
             let id = id_of(n).ok_or_else(|| anyhow::anyhow!("there's no Account {n}"))?;
             remove(&id)?;
-            // The chosen one gone: Codex's own login again; one after it moves up a number.
-            match chosen() {
-                Some(c) if c == n => choose(None)?,
-                Some(c) if c > n => choose(Some(c - 1))?,
-                _ => {}
-            }
             changed(d);
         }
         "order" => {
-            let have = ids();
-            let numbers: Vec<u32> = (2..have.len() as u32 + 2).collect();
-            let mut asked = order.clone();
-            asked.sort();
-            anyhow::ensure!(asked == numbers, "your accounts changed in the meantime; try again");
-            let mut k = kept();
-            k.order = order.iter().map(|n| have[*n as usize - 2].clone()).collect();
-            keep(&k)?;
-            // The chosen one stays chosen, under the number it moved to.
-            if let Some(c) = chosen()
-                && let Some(at) = order.iter().position(|n| *n == c)
-            {
-                choose(Some(at as u32 + 2))?;
-            }
+            change(|k, have| {
+                let numbers: Vec<u32> = (2..have.len() as u32 + 2).collect();
+                let mut asked = order.clone();
+                asked.sort();
+                anyhow::ensure!(asked == numbers, "your accounts changed in the meantime; try again");
+                k.order = order.iter().map(|n| have[*n as usize - 2].clone()).collect();
+                // The chosen one stays chosen, under the number it moved to.
+                if let Some(c) = chosen()
+                    && let Some(at) = order.iter().position(|n| *n == c)
+                {
+                    choose(Some(at as u32 + 2))?;
+                }
+                Ok(())
+            })?;
             changed(d);
         }
         "use" => {
             let n = account.unwrap_or(1);
+            let _o = owner();
             if n != 1 {
-                anyhow::ensure!(id_of(n).is_some(), "there's no Account {n}");
+                anyhow::ensure!(ids_now().len() + 1 >= n as usize, "there's no Account {n}");
                 anyhow::ensure!(Settings::load().routing.proxy, "Codex's calls go through dino only with Route agent traffic through dino on (Settings → Providers): turn it on to choose an account");
             }
             choose(Some(n))?;
+            drop(_o);
             changed(d);
         }
         _ => anyhow::bail!("unknown action {action}"),
     }
     Ok(info(d))
-}
-
-/// Forget account `id`: its folder (Codex's sign-in in it, tokens and all), its place and its name.
-fn remove(id: &str) -> anyhow::Result<()> {
-    std::fs::remove_dir_all(root().join(id))?;
-    let mut k = kept();
-    k.order.retain(|o| o != id);
-    k.names.remove(id);
-    keep(&k)
 }
 
 pub(crate) fn info(d: &Daemon) -> AccountsInfo {
@@ -294,9 +399,15 @@ fn rows(d: &Daemon) -> Vec<AccountInfo> {
 
 /// As dino says it: "Work", "you@example.com", "Account 3".
 pub(crate) fn label(n: u32) -> String {
-    let id = if n == 1 { None } else { id_of(n) };
+    let _o = owner();
+    label_now(n)
+}
+
+/// `label`, the owner's lock held.
+fn label_now(n: u32) -> String {
+    let id = if n == 1 { None } else { ids_now().into_iter().nth(n as usize - 2) };
     let login = if n == 1 { own() } else { id.as_deref().and_then(|id| read_login(&root().join(id))) };
-    dino_core::ipc::account_label(n, name(n, id.as_deref(), login.as_ref()).as_deref())
+    dino_core::ipc::account_label(n, name_in(&kept_now(), n, id.as_deref(), login.as_ref()).as_deref())
 }
 
 // Codex's own server, which signs in and keeps a login fresh.
@@ -313,8 +424,9 @@ struct Server {
 }
 
 impl Server {
+    /// In Codex home `home`, which is there already: never made here.
     fn start(codex: &Path, home: &Path) -> anyhow::Result<Server> {
-        std::fs::create_dir_all(home)?;
+        anyhow::ensure!(home.is_dir(), "{} isn't there", home.display());
         let mut cmd = Command::new(codex);
         cmd.arg("app-server").env("CODEX_HOME", home).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         // Its own login only: no key from dinod's environment stands in for it.
@@ -442,10 +554,12 @@ pub(crate) fn login(codex: &Path, added: impl FnOnce() + Send + 'static) -> anyh
     *SHOWN.lock().unwrap() = Some(info.clone());
     let codex = codex.to_path_buf();
     std::thread::Builder::new().name("codex-login".into()).spawn(move || {
-        // Where Codex signs in until it's an account: a dot folder, which isn't listed.
-        let home = root().join(format!(".adding-{}-{id}", std::process::id()));
-        let outcome = sign_in(id, &codex, &home);
-        let _ = std::fs::remove_dir_all(&home);
+        // Where Codex signs in until it's an account: a dot folder of its own, which isn't one.
+        let outcome = workspace("adding").map_err(Failed::from).and_then(|home| {
+            let outcome = sign_in(id, &codex, &home);
+            let _ = std::fs::remove_dir_all(&home);
+            outcome
+        });
         let was_running = RUNNING.lock().unwrap().take_if(|r| *r == id).is_some();
         show(id, |i| {
             i.url = None;
@@ -482,7 +596,6 @@ impl From<anyhow::Error> for Failed {
 }
 
 fn sign_in(id: u64, codex: &Path, home: &Path) -> Result<u32, Failed> {
-    let _ = std::fs::remove_dir_all(home);
     let mut s = Server::start(codex, home)?;
     let r = s.call("account/login/start", json!({"type": "chatgpt"}), ANSWER_WITHIN)?;
     let url = r["authUrl"].as_str().ok_or_else(|| anyhow::anyhow!("Codex gave no sign-in page"))?.to_string();
@@ -509,22 +622,7 @@ fn sign_in(id: u64, codex: &Path, home: &Path) -> Result<u32, Failed> {
     }
     drop(s);
     let login = read_login(home).ok_or_else(|| anyhow::anyhow!("Codex signed in, but not with a ChatGPT account dino can use"))?;
-    // One here already, Codex's own login included, isn't added again.
-    if own().is_some_and(|o| same(&o, &login)) {
-        return Err(Failed { said: format!("That's {}, the one Codex is signed in with. Switch to another ChatGPT account in your browser, then try again.", label(1)), duplicate: Some(1) });
-    }
-    for (i, other) in ids().into_iter().enumerate() {
-        let n = i as u32 + 2;
-        if read_login(&root().join(&other)).is_some_and(|o| same(&o, &login)) {
-            return Err(Failed { said: format!("That's {}, already added. Switch to another ChatGPT account in your browser, then try again.", label(n)), duplicate: Some(n) });
-        }
-    }
-    let new_id = random_id();
-    std::fs::rename(home, root().join(&new_id)).map_err(anyhow::Error::from)?;
-    let mut k = kept();
-    k.order = ids();
-    keep(&k)?;
-    Ok(k.order.iter().position(|o| *o == new_id).map_or(2, |at| at as u32 + 2))
+    add(home, &login)
 }
 
 fn random_id() -> String {
@@ -541,8 +639,9 @@ fn random_id() -> String {
 fn due(home: &Path, now: SystemTime) -> bool {
     const DAY: Duration = Duration::from_secs(24 * 3600);
     let file = home.join("auth.json");
-    let written = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-    let old = written.is_none_or(|w| now.duration_since(w).unwrap_or_default() > DAY);
+    // No login there (an account gone meanwhile): nothing to renew.
+    let Ok(written) = std::fs::metadata(&file).and_then(|m| m.modified()) else { return false };
+    let old = now.duration_since(written).unwrap_or_default() > DAY;
     let at = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let ending = read_login(home).and_then(|l| l.expires_at).is_some_and(|e| e < at + DAY.as_secs());
     old || ending
@@ -557,9 +656,29 @@ fn renew(codex: &Path, home: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Renew account `id`'s login: Codex renews a copy of it in a workspace of its own, and the owner
+/// moves the result in only while the account is still here with the login the copy was made
+/// from, so an account removed meanwhile stays removed. Whether it was renewed.
+fn renew_account(codex: &Path, id: &str) -> anyhow::Result<bool> {
+    let before = {
+        let _o = owner();
+        std::fs::read(root().join(id).join("auth.json"))?
+    };
+    let home = workspace("renewing")?;
+    let renewed = (|| -> anyhow::Result<bool> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(home.join("auth.json"))?.write_all(&before)?;
+        renew(codex, &home)?;
+        Ok(renewed(id, &before, &home))
+    })();
+    let _ = std::fs::remove_dir_all(&home);
+    renewed
+}
+
 /// After dinod's start: the proxy told the accounts, and every few minutes each login that's due
 /// renewed by Codex, at most every half hour each, the proxy told when one was.
 pub(crate) fn start(d: &Arc<Daemon>) {
+    sweep();
     changed(d);
     let d = Arc::downgrade(d);
     std::thread::Builder::new()
@@ -573,13 +692,12 @@ pub(crate) fn start(d: &Arc<Daemon>) {
                 };
                 let mut renewed = false;
                 for id in ids() {
-                    let home = root().join(&id);
-                    if !due(&home, SystemTime::now()) || tried.get(&id).is_some_and(|t| t.elapsed() < Duration::from_secs(1800)) {
+                    if !due(&root().join(&id), SystemTime::now()) || tried.get(&id).is_some_and(|t| t.elapsed() < Duration::from_secs(1800)) {
                         continue;
                     }
                     tried.insert(id.clone(), Instant::now());
-                    match renew(&codex, &home) {
-                        Ok(()) => renewed = true,
+                    match renew_account(&codex, &id) {
+                        Ok(r) => renewed |= r,
                         Err(e) => eprintln!("dinod: Codex couldn't renew ChatGPT account {id}'s login: {e}"),
                     }
                 }
@@ -626,7 +744,8 @@ while IFS= read -r line; do
   case "$line" in
     *'"initialize"'*) echo "{\"id\":$id,\"result\":{\"codexHome\":\"$CODEX_HOME\"}}" ;;
     *'"account/read"'*)
-      if [ -f "$CODEX_HOME/auth.json" ]; then cp "$CODEX_HOME/auth.json" "$CODEX_HOME/auth.json.new" && mv "$CODEX_HOME/auth.json.new" "$CODEX_HOME/auth.json"; echo "{\"id\":$id,\"result\":{\"account\":{\"type\":\"chatgpt\",\"email\":null,\"planType\":\"plus\"}}}"
+      [ -f "$DINO_TEST_SLOW" ] && sleep 2
+      if [ -f "$CODEX_HOME/auth.json" ]; then sed 's/"refresh_token":"[^"]*"/"refresh_token":"renewed"/' "$CODEX_HOME/auth.json" > "$CODEX_HOME/auth.json.new" && mv "$CODEX_HOME/auth.json.new" "$CODEX_HOME/auth.json"; echo "{\"id\":$id,\"result\":{\"account\":{\"type\":\"chatgpt\",\"email\":null,\"planType\":\"plus\"}}}"
       else echo "{\"id\":$id,\"result\":{\"account\":null}}"; fi ;;
     *'"account/login/start"'*)
       echo "{\"id\":$id,\"result\":{\"type\":\"chatgpt\",\"loginId\":\"l1\",\"authUrl\":\"https://auth.example/oauth/authorize?x=1\"}}"
@@ -771,19 +890,43 @@ done
         assert_eq!(moved, before, "no folder moved");
         assert_eq!(chosen_key(), Some(codex_key(&folders[0])));
 
-        // Renewed by Codex: its login written again, and only once it's due.
+        // Renewed by Codex, in a copy of its own: the new login moved in, and only once it's due.
         let home = root().join(&folders[1]);
-        let at = std::fs::metadata(home.join("auth.json")).unwrap().modified().unwrap();
-        renew(&codex, &home).unwrap();
-        assert!(std::fs::metadata(home.join("auth.json")).unwrap().modified().unwrap() >= at);
+        let before = std::fs::read_to_string(home.join("auth.json")).unwrap();
+        assert!(!before.contains("renewed"));
+        assert!(renew_account(&codex, &folders[1]).unwrap());
+        let after = std::fs::read_to_string(home.join("auth.json")).unwrap();
+        assert!(after.contains(r#""refresh_token":"renewed""#) && after != before, "Codex's renewed login, moved in");
         assert!(!due(&home, SystemTime::now()));
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&home).unwrap().permissions()) & 0o777, 0o700, "only its user's");
+
+        // Removed while Codex renews it: it stays removed, nothing left behind, and a renewal of an
+        // account that's gone does nothing.
+        std::fs::write(dir.join("slow"), "").unwrap();
+        // SAFETY: as DINO_TEST_LOGIN.
+        unsafe { std::env::set_var("DINO_TEST_SLOW", dir.join("slow")) };
+        let (codex2, id2) = (codex.clone(), folders[1].clone());
+        let renewing = std::thread::spawn(move || renew_account(&codex2, &id2));
+        std::thread::sleep(Duration::from_millis(700));
+        let i = serve("remove", None, Some(2), vec![]).unwrap();
+        assert!(!renewing.join().unwrap().unwrap_or(false), "not renewed: it's gone");
+        std::fs::remove_file(dir.join("slow")).unwrap();
+        assert_eq!(listed(&i), [(1, "me@example.com".to_string(), false), (2, "Work".to_string(), true)]);
+        let left: Vec<String> = std::fs::read_dir(root()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, [folders[0].clone()], "no folder came back, and no workspace is left");
+        assert!(!due(&root().join(&folders[1]), SystemTime::now()) && renew_account(&codex, &folders[1]).is_err());
+        assert!(!root().join(&folders[1]).exists());
+        // What a dinod that stopped mid-sign-in left goes as the next starts.
+        let left_over = workspace("adding").unwrap();
+        std::fs::write(left_over.join("auth.json"), auth("x@example.com", "acct-x", "x")).unwrap();
+        sweep();
+        assert!(!left_over.exists() && ids() == [folders[0].clone()]);
 
         // The one in use removed: Codex's own login goes first again; its folder and name go.
-        let i = serve("remove", None, Some(3), vec![]).unwrap();
-        assert_eq!(listed(&i), [(1, "me@example.com".to_string(), true), (2, "personal@example.com".to_string(), false)]);
+        let i = serve("remove", None, Some(2), vec![]).unwrap();
+        assert_eq!(listed(&i), [(1, "me@example.com".to_string(), true)]);
         assert!(!root().join(&folders[0]).exists() && !std::fs::read_to_string(list_file()).unwrap().contains("Work"));
         assert_eq!(chosen_key(), None);
-        serve("remove", None, Some(2), vec![]).unwrap();
         assert!(ids().is_empty() && proxy_accounts().is_empty());
         let _ = std::fs::remove_file(own_home.join("auth.json"));
     }
