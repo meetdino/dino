@@ -91,6 +91,16 @@ pub struct Limited {
     pub model: Option<String>,
 }
 
+impl Limited {
+    /// When a limit's refusal should say it's over, where that isn't what the refusal says
+    /// itself: `retry_at`, for a mark that is one model's (the refusal's overall reset is another
+    /// window's) or that dino tries again before the reset named (nothing said how long it is
+    /// for). The agent goes on by itself at the time it's told.
+    pub fn told(&self) -> Option<u64> {
+        (self.kind == Kind::Quota && (self.model.is_some() || self.resets_at.is_some_and(|at| self.retry_at < at))).then_some(self.retry_at)
+    }
+}
+
 /// A session answered by a fallback route.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OnFallback {
@@ -297,11 +307,17 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8]) -> Option<Trigger
 /// models refused (`7d_oi`, which answers to Fable calls carry and answers to Opus calls don't),
 /// or when it names none.
 pub fn account_window_refused(headers: &HeaderMap) -> bool {
+    window_refused(headers, false)
+}
+
+/// Whether a window that refused, and says when it resets, is one of the account's own
+/// (`of_models` false) or one of some of its models (true): the latter have a `_` in their name.
+fn window_refused(headers: &HeaderMap, of_models: bool) -> bool {
     headers.iter().any(|(n, v)| {
         n.as_str()
             .strip_prefix("anthropic-ratelimit-unified-")
             .and_then(|r| r.strip_suffix("-status"))
-            .is_some_and(|w| !w.contains('_') && v.to_str().is_ok_and(|v| v.trim() == "rejected") && headers.contains_key(format!("anthropic-ratelimit-unified-{w}-reset")))
+            .is_some_and(|w| w.contains('_') == of_models && v.to_str().is_ok_and(|v| v.trim() == "rejected") && headers.contains_key(format!("anthropic-ratelimit-unified-{w}-reset")))
     })
 }
 
@@ -310,6 +326,13 @@ pub fn account_window_refused(headers: &HeaderMap) -> bool {
 /// refusal, which carries none of these headers.
 pub fn one_model_refused(headers: &HeaderMap) -> bool {
     headers.get("anthropic-ratelimit-unified-status").and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim() == "rejected") && !account_window_refused(headers)
+}
+
+/// For `Stats::mark_limited`: the call's `model` when the refusal speaks for it alone (see
+/// `one_model_refused`), and whether a window of that model's own refused, which says when it
+/// resets (`classify` reads it). `false`: nothing says which limit it is, nor for how long.
+pub fn one_model<'a>(model: Option<&'a str>, headers: &HeaderMap) -> Option<(&'a str, bool)> {
+    model.filter(|_| one_model_refused(headers)).map(|m| (m, window_refused(headers, true)))
 }
 
 /// A server error or overload: an outage, if it goes on.
@@ -507,6 +530,20 @@ mod tests {
         ])));
         let none_named = headers(&[("anthropic-ratelimit-unified-status", "rejected"), ("anthropic-ratelimit-unified-reset", "1790000000")]);
         assert!(!account_window_refused(&none_named) && one_model_refused(&none_named));
+        // Which says whether the model's own window named its reset, or nothing says how long.
+        assert_eq!(one_model(Some("claude-fable-5-2"), &none_named), Some(("claude-fable-5-2", false)));
+        let its_window = headers(&[
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-reset", "1790000000"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d_oi-reset", "1790400000"),
+        ]);
+        assert_eq!(one_model(Some("claude-fable-5-2"), &its_window), Some(("claude-fable-5-2", true)));
+        assert_eq!(classify(429, &its_window, b"{}").and_then(|t| t.resets_at), Some(1790400000), "that window's reset");
+        assert_eq!(one_model(None, &its_window), None);
+        let accounts = headers(&[("anthropic-ratelimit-unified-status", "rejected"), ("anthropic-ratelimit-unified-5h-status", "rejected"), ("anthropic-ratelimit-unified-5h-reset", "1790000000")]);
+        assert_eq!(one_model(Some("claude-fable-5-2"), &accounts), None);
         // An API key's refusal says nothing of a subscription's windows: never one model's.
         assert!(!one_model_refused(&headers(&[("retry-after", "30")])));
     }
