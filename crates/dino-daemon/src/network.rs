@@ -39,13 +39,17 @@ impl Addresses {
 
     /// Ask `bin` for each of `sessions` (id, agent as Reason Network names it, conversation) whose
     /// answer is older than `EVERY` or another conversation's, and forget the sessions not among
-    /// them.
-    fn refresh(&self, bin: &Path, sessions: &[(String, &'static str, String)]) {
+    /// them. Each is asked only while Reason Network is `running`, looked at just before: the
+    /// round ends where it isn't (a round can take a while, and it may stop meanwhile).
+    fn refresh(&self, bin: &Path, running: impl Fn() -> bool, sessions: &[(String, &'static str, String)]) {
         self.0.lock().unwrap().retain(|id, _| sessions.iter().any(|(s, ..)| s == id));
         for (id, agent, conversation) in sessions {
             let fresh = self.0.lock().unwrap().get(id).is_some_and(|k| &k.conversation == conversation && k.at.elapsed() < EVERY);
             if fresh {
                 continue;
+            }
+            if !running() {
+                return;
             }
             // Not answered (it couldn't be run, or took too long): what was known stands.
             let Some(address) = ask(bin, agent, conversation) else { continue };
@@ -124,13 +128,15 @@ pub(crate) fn watch(d: &Daemon) {
     let (bin, socket) = (folder().join("bin/reason-network"), folder().join("network/network.sock"));
     loop {
         std::thread::sleep(Duration::from_secs(10));
+        // Gone (uninstalled, or stopped): nothing is offered. Stopped mid-round, what was known
+        // stands until the next look, here.
         if !bin.is_file() || !running(&socket) {
             d.network.0.lock().unwrap().clear();
             continue;
         }
         let live = d.sessions.lock().unwrap().clone();
         let sessions: Vec<_> = live.iter().filter_map(|s| asked_as(s).map(|(agent, conversation)| (s.id.clone(), agent, conversation))).collect();
-        d.network.refresh(&bin, &sessions);
+        d.network.refresh(&bin, || running(&socket), &sessions);
     }
 }
 
@@ -223,7 +229,7 @@ echo " {{\"address\":\"ada/api-codex\",\"machine\":\"ada-mac\",\"agent\":\"codex
             ("3".to_string(), "claude-code", "conv-unknown".to_string()),
             ("4".to_string(), "claude-code", "down".to_string()),
         ];
-        known.refresh(&bin, &sessions);
+        known.refresh(&bin, || true, &sessions);
         assert_eq!(known.of("1", "conv-1").as_deref(), Some("ada/api-claude@ada-mac"));
         assert_eq!(known.of("2", "thread-2").as_deref(), Some("ada/api-codex@ada-mac"));
         assert_eq!(known.of("3", "conv-unknown"), None, "not on the network");
@@ -233,22 +239,41 @@ echo " {{\"address\":\"ada/api-codex\",\"machine\":\"ada-mac\",\"agent\":\"codex
         assert_eq!(known.of("1", "conv-9"), None);
 
         // Again at once: only the one that got no answer is asked again.
-        known.refresh(&bin, &sessions);
+        known.refresh(&bin, || true, &sessions);
         assert_eq!(asked().len(), 5);
         assert_eq!(asked()[4], "who --json claude-code down clean");
 
         // Due again (a minute on), and renamed meanwhile: the new address. A session gone is forgotten.
         std::fs::write(dir.join("renamed"), "").unwrap();
         known.0.lock().unwrap().values_mut().for_each(|k| k.at -= EVERY);
-        known.refresh(&bin, &sessions[..1]);
+        known.refresh(&bin, || true, &sessions[..1]);
         assert_eq!(known.of("1", "conv-1").as_deref(), Some("ada/api-fix-the-login@ada-mac"));
         assert_eq!(known.of("2", "thread-2"), None);
 
         // Reason Network failing later: the address known stands.
         known.0.lock().unwrap().values_mut().for_each(|k| k.at -= EVERY);
         std::fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
-        known.refresh(&bin, &sessions[..1]);
+        known.refresh(&bin, || true, &sessions[..1]);
         assert_eq!(known.of("1", "conv-1").as_deref(), Some("ada/api-fix-the-login@ada-mac"));
+
+        // Reason Network stopped: nothing is asked (the program would start it). Stopped during a
+        // round, after its first answer: the rest of the round isn't asked either.
+        std::fs::remove_file(dir.join("asked")).unwrap();
+        stand_in(&dir);
+        let stopped = Addresses::default();
+        stopped.refresh(&bin, || false, &sessions);
+        assert!(asked().is_empty() && stopped.of("1", "conv-1").is_none());
+        let looks = std::cell::Cell::new(0);
+        stopped.refresh(
+            &bin,
+            || {
+                looks.set(looks.get() + 1);
+                looks.get() == 1
+            },
+            &sessions,
+        );
+        assert_eq!(asked().len(), 1, "{:?}", asked());
+        assert!(stopped.of("1", "conv-1").is_some() && stopped.of("2", "thread-2").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
