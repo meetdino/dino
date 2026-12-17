@@ -91,6 +91,16 @@ pub struct Limited {
     pub model: Option<String>,
 }
 
+impl Limited {
+    /// When a limit's refusal should say it's over, where that isn't what the refusal says
+    /// itself: `retry_at`, for a mark that is one model's (the refusal's overall reset is another
+    /// window's) or that dino tries again before the reset named (nothing said how long it is
+    /// for). The agent goes on by itself at the time it's told.
+    pub fn told(&self) -> Option<u64> {
+        (self.kind == Kind::Quota && (self.model.is_some() || self.resets_at.is_some_and(|at| self.retry_at < at))).then_some(self.retry_at)
+    }
+}
+
 /// A session answered by a fallback route.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OnFallback {

@@ -568,19 +568,19 @@ impl Stats {
             // One its organization turned off isn't back at any time it says, nor one whose sign-in
             // was refused (see `accounts::refused`).
             if !matches!(l.kind, fallback::Kind::TurnedOff | fallback::Kind::Outage | fallback::Kind::SignedOut) {
-                // One that refused this model alone is asked again at `retry_at`, whatever reset
-                // it named (see `mark_limited`): that's when it's back, as far as the agent goes.
-                let one_model = l.model.is_some();
-                spent.push((if one_model { l.retry_at } else { l.resets_at.unwrap_or(l.retry_at) }, one_model, k));
+                // One asked again at another time than its refusal says (see `Limited::told`):
+                // that's when it's back, as far as the agent goes.
+                let told = l.told();
+                spent.push((told.unwrap_or_else(|| l.resets_at.unwrap_or(l.retry_at)), told.is_some(), k));
             }
         }
-        let (at, one_model, key) = spent.into_iter().min()?;
+        let (at, told, key) = spent.into_iter().min()?;
         let mut r = self.refusals.lock().unwrap().get(key)?.clone();
         if r.headers.contains_key("retry-after") {
             let left = at.saturating_sub(fallback::now()).max(1);
             r.headers.insert("retry-after", HeaderValue::from(left));
         }
-        if one_model {
+        if told {
             wait_until(&mut r.headers, at);
         }
         Some((key.clone(), r))
@@ -594,13 +594,15 @@ impl Stats {
         let now = fallback::now();
         let mut limited = self.limited.lock().unwrap();
         // (A mark that isn't a limit's, an outage's say, says nothing of its models.)
-        let model = model
-            .filter(|_| t.kind == fallback::Kind::Quota)
-            .filter(|(m, _)| limited.get(key).filter(|l| l.retry_at > now && l.kind == fallback::Kind::Quota).is_none_or(|l| l.model.as_deref() == Some(*m)));
+        let model = model.filter(|_| t.kind == fallback::Kind::Quota);
+        // One model's refusal that names no window: nothing says how long this is for (it has
+        // been minutes), so it's asked again soon, also where it makes the mark the route's (a
+        // second model refused), which would else be for the days its overall reset names.
+        let unnamed = matches!(model, Some((_, false)));
+        let model = model.filter(|(m, _)| limited.get(key).filter(|l| l.retry_at > now && l.kind == fallback::Kind::Quota).is_none_or(|l| l.model.as_deref() == Some(*m)));
         let retry_at = fallback::retry_at(t);
-        // A window of the model's own says when it's back. With none named, nothing says how
-        // long this is for (it has been minutes): asked again soon.
-        let retry_at = if matches!(model, Some((_, false))) { retry_at.min(now + fallback::RETRY_ONE_MODEL) } else { retry_at };
+        // (A window of the model's own, or of the route's, says when it's back.)
+        let retry_at = if unnamed { retry_at.min(now + fallback::RETRY_ONE_MODEL) } else { retry_at };
         let model = model.map(|(m, _)| m);
         let l = fallback::Limited { name: name.into(), kind: t.kind, said: t.said.clone(), resets_at: t.resets_at, retry_at, model: model.map(String::from) };
         // Said once, not each time it's found the same again.
@@ -1658,13 +1660,14 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                 None if codex && account.is_some() && matches!(status.as_u16(), 401 | 403) => {
                     return error(StatusCode::SERVICE_UNAVAILABLE, "dino: none of your ChatGPT accounts can answer now (signed out, or at their limit)".into());
                 }
-                // The one asked is asked again for this model sooner than it said, or said nothing of
-                // (see `mark_limited`): that's what the agent waits for.
+                // The one asked is asked again at another time than its refusal says (see
+                // `Limited::told`): that's what the agent waits for. (A limit's refusal only:
+                // another failure's own wait stands.)
                 None => {
                     let mut headers = headers;
                     let keys = [Some(key_of(&account)), primary.as_ref().map(|p| p.key.clone())];
-                    if let Some(l) = keys.iter().flatten().find_map(|k| st.stats.limited_for(k, scope.as_deref()).filter(|l| l.model.is_some())) {
-                        wait_until(&mut headers, l.retry_at);
+                    if quota && let Some(at) = keys.iter().flatten().find_map(|k| st.stats.limited_for(k, scope.as_deref()).and_then(|l| l.told())) {
+                        wait_until(&mut headers, at);
                     }
                     (status, headers, text)
                 }
@@ -3338,17 +3341,21 @@ mod tests {
         assert_eq!(asked(), ["sk-ant-oat01-two"]);
         assert_eq!(proxy.stats.session("onemodel").fallback.as_ref().map(|f| f.since), Some(on_two.since));
 
-        // It refuses Opus too: the account is spent, for every model, until its reset.
+        // It refuses Opus too: the account is spent, for every model. With no window named
+        // still, for a quarter of an hour at most, not until the reset days away.
         opus_too.store(true, Ordering::Relaxed);
         let out = send("claude-opus-5-5");
         assert!(out.starts_with("http/1.1 429"), "{out}");
         assert_eq!(asked(), ["sk-ant-oat01-two"]);
         let l = proxy.stats.limited(&two).unwrap();
-        assert_eq!((l.model, l.retry_at), (None, two_back));
+        assert_eq!((l.model.as_deref(), l.resets_at), (None, Some(two_back)));
+        assert!(l.retry_at <= fallback::now() + fallback::RETRY_ONE_MODEL, "{l:?}");
         assert!(proxy.spent(&two, false).is_some());
+        assert_eq!(reset(&out), Some(l.retry_at), "{out}");
         let out = send("claude-haiku-5-5");
         assert!(out.starts_with("http/1.1 429"), "{out}");
         assert_eq!(asked(), ["sk-ant-oat01-own"], "a third model doesn't ask it");
+        assert_eq!(reset(&out), Some(l.retry_at), "told when account 2 is asked again, sooner than its own account's reset: {out}");
     }
 
     /// A model's own window refusing (`7d_oi` rejected, with its reset) says how long that model
@@ -3359,8 +3366,12 @@ mod tests {
     fn a_models_own_window_says_how_long_it_is_gone() {
         use std::io::{Read, Write};
         let back = fallback::now() + 2 * 86400;
+        let overloaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let o = overloaded.clone();
         let (anthropic, from) = stand_in(move |req| {
-            if req.contains("claude-fable-5-2") {
+            if req.contains("claude-fable-5-2") && o.load(Ordering::Relaxed) {
+                reply("529 Overloaded", "retry-after: 7\r\n", r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
+            } else if req.contains("claude-fable-5-2") {
                 let headers = format!(
                     "anthropic-ratelimit-unified-status: rejected\r\nanthropic-ratelimit-unified-7d-status: allowed\r\n\
                      anthropic-ratelimit-unified-7d-reset: {}\r\nanthropic-ratelimit-unified-7d_oi-status: rejected\r\n\
@@ -3428,6 +3439,25 @@ mod tests {
         // Opus goes on with its own account.
         assert!(send("claude-opus-5-5").contains("own"));
         assert_eq!(asked(), ["sk-ant-oat01-own"]);
+        // A failure that isn't a limit's, while Fable is marked: the wait it names stands (the
+        // agent tries again in seconds, not in two days).
+        overloaded.store(true, Ordering::Relaxed);
+        let out = send("claude-fable-5-2");
+        assert!(out.starts_with("http/1.1 529") && out.contains("retry-after: 7\r\n"), "{out}");
+        let _ = asked();
+
+        // Another model refused with no window named, on an account whose Fable is gone for days:
+        // the account is left alone (two models refused), but for a quarter of an hour, not for
+        // the days that refusal's overall reset names.
+        let two = accounts::key("sk-ant-oat01-two");
+        let far = fallback::now() + 5 * 86400;
+        let t = fallback::Trigger { kind: fallback::Kind::Quota, resets_at: Some(far), said: "refused".into() };
+        let l = proxy.stats.mark_limited(&two, "Claude account 2", &t, Some(("claude-opus-5-5", false)));
+        assert_eq!(l.model, None);
+        assert!(l.retry_at <= fallback::now() + fallback::RETRY_ONE_MODEL, "{l:?}");
+        // An account's own window refusing says how long, as ever.
+        let l = proxy.stats.mark_limited(&two, "Claude account 2", &t, None);
+        assert_eq!((l.model, l.retry_at), (None, far));
     }
 
     /// The first account at one model's limit, another with room: that model's calls go to the
