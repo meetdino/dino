@@ -54,7 +54,7 @@ pub fn stuck(socket: &Path) -> bool {
 
 /// Run `cmd` (stdin empty, stderr dropped) for at most `most`: whether it succeeded and its output,
 /// or `None` when it couldn't start or had to be stopped.
-fn timed(cmd: &mut Command, most: Duration) -> Option<(bool, String)> {
+pub(crate) fn timed(cmd: &mut Command, most: Duration) -> Option<(bool, String)> {
     let deadline = Instant::now() + most;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdout = child.stdout.take()?;

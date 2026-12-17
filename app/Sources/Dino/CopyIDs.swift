@@ -3,7 +3,8 @@ import SwiftUI
 
 /// What can be copied to name a session elsewhere, each for what takes it: dino's id (`dino
 /// attach`, `dino kill`, `dino resume`), the agent's own conversation id (to resume or look it
-/// up), and the name the agent's own messaging reaches it by (Claude Code's `SendMessage`).
+/// up), the name the agent's own messaging reaches it by (Claude Code's `SendMessage`), and its
+/// address on Reason Network, where this Mac has that and the agent is on it.
 /// Only what's known is offered.
 struct SessionCopy: Equatable {
     let title: String
@@ -25,6 +26,10 @@ struct SessionCopy: Equatable {
         if let name = s.peer_name.flatMap(nonEmpty) {
             out.append(SessionCopy(title: "Copy Agent Name", value: name,
                                    help: "The name your other \(AgentNames.of(s.agent)) sessions message it by: tell an agent to message “\(name)”"))
+        }
+        if let address = s.network_address.flatMap(nonEmpty) {
+            out.append(SessionCopy(title: "Copy Reason Network Address", value: address,
+                                   help: "Where any agent on your Reason Network reaches it, from this Mac or a teammate's: tell an agent to message “\(address)”"))
         }
         return out
     }

@@ -1204,6 +1204,10 @@ pub struct SessionInfo {
     /// Code's `SendMessage`), while it runs on this Mac; `None` for agents that have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_name: Option<String>,
+    /// Where its agent is reached on Reason Network (`person/name@machine`), while this Mac has
+    /// Reason Network and the agent is on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_address: Option<String>,
     /// Where a shell with shell integration says it is now (`cwd` is where it started), and the
     /// exit code of the last command it ran.
     #[serde(default)]
