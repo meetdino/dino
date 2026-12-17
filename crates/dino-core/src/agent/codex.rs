@@ -763,6 +763,18 @@ impl Agent for Codex {
         history::codex_turns(text)
     }
 
+    /// A message is in a rollout twice (see `history::codex_turns`), and a page shows one of the
+    /// two: here both count, so the later is the one found, and a page up to it has both.
+    fn line_turns(&self, line: &str, _path: &Path, _start: u64) -> Vec<Turn> {
+        history::codex_line_turns(line)
+    }
+
+    /// As `recent` lists them, each in the file a page of it is read from (`transcript`).
+    fn transcripts(&self) -> Vec<(String, PathBuf)> {
+        let listed = self.recent(&|_, _| false);
+        listed.into_iter().filter_map(|f| Some((f.session_id.clone(), self.transcript(&f.session_id)?))).collect()
+    }
+
     fn usage(&self, seen: &mut crate::usage::Seen) -> Vec<crate::usage::Used> {
         let mut out = vec![];
         for p in history::codex_rollouts() {

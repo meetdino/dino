@@ -251,6 +251,10 @@ pub enum Request {
         /// The ones the user hid (see `Hide`), instead of the rest.
         #[serde(default)]
         hidden: bool,
+        /// Look for `query` in what was said in conversations too (`said::said`). An error is the
+        /// answer when a newer such search was asked for meanwhile.
+        #[serde(default)]
+        said: bool,
     },
     /// Hide a found session from "On this Mac" and the session browser, or (`hidden` false) show
     /// it again: a running one until its process ends, a finished conversation until shown again.
@@ -658,13 +662,16 @@ pub enum Response {
         cost: SessionCost,
     },
     /// `more`: older finished conversations were left out (past `limit`). `hidden`: how many the
-    /// user hid (none of them are listed, unless asked for).
+    /// user hid (none of them are listed, unless asked for). `said`: when asked for, where the
+    /// query was said, by conversation id: of the sessions listed, and of dino's own, which aren't.
     Found {
         sessions: Vec<crate::found::FoundSession>,
         #[serde(default)]
         more: bool,
         #[serde(default)]
         hidden: usize,
+        #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+        said: std::collections::HashMap<String, crate::said::Said>,
     },
     /// Shown in the tmux client on `tty`; `session` is the dino tab that client runs in, if any.
     /// Neither when no client is attached.
@@ -1792,10 +1799,11 @@ mod tests {
     #[test]
     fn found_asks_for_all_history_unless_told_otherwise() {
         // An app or CLI from before the window asks as it did, and gets every conversation.
-        let Request::Found { cloud, running_only, limit, query, hidden } = serde_json::from_str(r#"{"type":"found","cloud":true}"#).unwrap() else { panic!() };
+        let Request::Found { cloud, running_only, limit, query, hidden, said: false } = serde_json::from_str(r#"{"type":"found","cloud":true}"#).unwrap() else { panic!() };
         assert_eq!((cloud, running_only, limit, query, hidden), (true, false, None, None, false));
         // And an answer from a dinod before it reads as nothing left out or hidden.
-        let Response::Found { sessions, more, hidden } = serde_json::from_str(r#"{"type":"found","sessions":[]}"#).unwrap() else { panic!() };
+        let Response::Found { sessions, more, hidden, said } = serde_json::from_str(r#"{"type":"found","sessions":[]}"#).unwrap() else { panic!() };
+        assert!(said.is_empty());
         assert!(sessions.is_empty() && !more && hidden == 0);
     }
 

@@ -417,11 +417,16 @@ extension DinoModel {
         }
         let q = sidebarQuery.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return true }
+        return searched(s).contains { $0.localizedCaseInsensitiveContains(q) }
+    }
+
+    /// What a search for a session looks in: its name, title, branch, folder, agent and host.
+    func searched(_ s: SessionInfo) -> [String] {
+        let cwd = s.here ?? ""
         let branch = s.host == nil
             ? repos.flatMap(\.worktrees).filter { SessionTree.contains($0.path, cwd) }.max { $0.path.count < $1.path.count }?.branch
             : nil
         return [s.display, s.name, s.title ?? "", branch ?? "", cwd, s.agent_id, launchers.first { $0.agent_id == s.agent_id }?.label ?? "", s.host ?? "", s.inside?.title ?? ""]
-            .contains { $0.localizedCaseInsensitiveContains(q) }
     }
 
     /// Esc in the search: show everything again and go back to typing in the session.

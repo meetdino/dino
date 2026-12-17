@@ -460,6 +460,17 @@ pub trait Agent: Sync {
     fn transcript(&self, session_id: &str) -> Option<PathBuf>;
     /// A page of that file as turns; `start` is where `text` begins in it.
     fn turns(&self, text: &str, path: &Path, start: u64) -> Vec<Turn>;
+    /// The conversations it lists (`recent`) that are kept as files of lines, by id: those are
+    /// searched for what was said in them (`said::said`).
+    fn transcripts(&self) -> Vec<(String, PathBuf)> {
+        vec![]
+    }
+    /// One line of such a file as turns, read by itself (`start` is where it begins in the file).
+    /// A turn it has must be among `turns` of any page that ends with a later line or this one:
+    /// the search says where the newest such line ends, and the page up to there is shown.
+    fn line_turns(&self, line: &str, path: &Path, start: u64) -> Vec<Turn> {
+        self.turns(line, path, start)
+    }
     /// Its latest turns as text, within `budget` characters, for another agent to read.
     fn tail(&self, _session_id: &str, _budget: usize) -> Option<String> {
         None

@@ -34,6 +34,8 @@ struct ConversationView: View {
     var task: String?
     var loading = false
     var unreadable = "This conversation can’t be read."
+    /// A search's words: a turn with all of them is set off.
+    var find: [String] = []
     var earlier: ((UInt64) async -> ConversationPage?)?
 
     /// Earlier parts the user loaded, joined to the newest part as it was then.
@@ -83,7 +85,11 @@ struct ConversationView: View {
                     }
                     ForEach(blocks(shown.turns)) { block in
                         switch block {
-                        case .turn(let t): TurnBubble(turn: t, agent: agent)
+                        case .turn(let t):
+                            let found = !find.isEmpty && t.role != "note" && find.allSatisfy { t.text.localizedCaseInsensitiveContains($0) }
+                            TurnBubble(turn: t, agent: agent)
+                                .padding(found ? 6 : 0)
+                                .background(RoundedRectangle(cornerRadius: 8).stroke(Color.yellow, lineWidth: found ? 2 : 0))
                         case .tools(_, let calls): ToolRun(calls: calls)
                         }
                     }

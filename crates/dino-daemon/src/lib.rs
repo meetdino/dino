@@ -19,6 +19,7 @@ use dino_core::found::{self, FoundSession, Source};
 use dino_core::ipc::{self, LauncherInfo, QuotaInfo, Request, Response, SessionInfo, WindowInfo};
 use dino_core::models::Catalog;
 use dino_core::providers::{Format, ProviderRoute, pick_format, route_path};
+use dino_core::said::Said;
 use dino_core::settings::{self, Settings};
 use dino_core::{claude_config, claude_token, detect_agents, load_keys, new_uuid, pr, proxy_wiring, ssh, trust, user_shell, worktree};
 use dino_proxy::{Activity, Proxy, SessionStats};
@@ -1594,9 +1595,15 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error { message: e.to_string() },
             },
-            Request::Found { cloud, running_only, limit, query, hidden } => {
-                let (sessions, more, hidden) = discover(d, cloud, running_only, limit, query.as_deref().unwrap_or(""), hidden);
-                Response::Found { sessions, more, hidden }
+            Request::Found { cloud, running_only, limit, query, hidden, said } => {
+                let query = query.as_deref().unwrap_or("");
+                match if said { history_said(d, query) } else { Some(HashMap::new()) } {
+                    Some(said) => {
+                        let (sessions, more, hidden) = discover(d, cloud, running_only, limit, query, hidden, &said);
+                        Response::Found { sessions, more, hidden, said }
+                    }
+                    None => Response::Error { message: "A newer search took this one's place.".into() },
+                }
             }
             Request::Hide { session, hidden } => match hidden::set(&d.home, &session, hidden) {
                 Ok(()) => Response::Ok,
@@ -3741,9 +3748,9 @@ fn home() -> PathBuf {
 
 /// Found sessions minus the ones dino itself is running, or that run inside its shells, and the
 /// ones the user hid (only those, with `hidden`). Of the finished ones, the newest `limit`, or
-/// those matching `query` (see `history::finished`). Also whether older ones were left out, and
-/// how many are hidden.
-fn discover(d: &Daemon, cloud: bool, running_only: bool, limit: Option<usize>, query: &str, hidden: bool) -> (Vec<FoundSession>, bool, usize) {
+/// those matching `query` or among `said` (see `history::finished`). Also whether older ones were
+/// left out, and how many are hidden.
+fn discover(d: &Daemon, cloud: bool, running_only: bool, limit: Option<usize>, query: &str, hidden: bool, said: &HashMap<String, Said>) -> (Vec<FoundSession>, bool, usize) {
     let sessions = d.sessions.lock().unwrap().clone();
     let inside: Vec<FoundSession> = sessions.iter().filter_map(|s| s.inside.lock().unwrap().found.clone()).collect();
     // dino's own conversations, live or archived, are listed as dino sessions already.
@@ -3764,8 +3771,8 @@ fn discover(d: &Daemon, cloud: bool, running_only: bool, limit: Option<usize>, q
     let (mut out, mut more) = match (running_only, hidden) {
         (true, _) => (vec![], false),
         // Hidden ones, however old.
-        (false, true) => (history(d, None, query).0, false),
-        (false, false) => history(d, limit, query),
+        (false, true) => (history(d, None, query, said).0, false),
+        (false, false) => history(d, limit, query, said),
     };
     out.retain(|f| !ours.contains(&f.session_id) && hid.has(f) == hidden);
     if let Some(n) = limit.filter(|_| !hidden) {
@@ -3782,24 +3789,37 @@ fn discover(d: &Daemon, cloud: bool, running_only: bool, limit: Option<usize>, q
 /// The conversations on disk nothing runs (`history::finished`). What's read of them is kept in
 /// dino's folder between runs. Asked for the newest few, it reads the rest once in the background,
 /// so a search through all of them needn't wait for that.
-fn history(d: &Daemon, limit: Option<usize>, query: &str) -> (Vec<FoundSession>, bool) {
-    static LOADED: std::sync::Once = std::sync::Once::new();
+fn history(d: &Daemon, limit: Option<usize>, query: &str, said: &HashMap<String, Said>) -> (Vec<FoundSession>, bool) {
     static READ_ALL: std::sync::Once = std::sync::Once::new();
-    let file = d.home.join("history-cache.json");
-    LOADED.call_once(|| dino_core::history::load_cache(&file));
-    let found = dino_core::history::finished(&found::live(), limit, query);
+    let file = history_kept(d);
+    let found = dino_core::history::finished(&found::live(), limit, query, said);
     let read_all = limit.is_none() || !query.trim().is_empty();
     READ_ALL.call_once(|| {
         if !read_all {
             let file = file.clone();
             std::thread::spawn(move || {
-                dino_core::history::finished(&[], None, "");
+                dino_core::history::finished(&[], None, "", &HashMap::new());
                 keep_history(&file);
             });
         }
     });
     std::thread::spawn(move || keep_history(&file));
     found
+}
+
+/// Where what dinod read of conversations is kept between runs, read in on the first call.
+fn history_kept(d: &Daemon) -> PathBuf {
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    let file = d.home.join("history-cache.json");
+    LOADED.call_once(|| dino_core::history::load_cache(&file));
+    file
+}
+
+/// Where `query` was said in conversations (`said::said`): which of them are listed is read from
+/// what's kept of them, as `history` does.
+fn history_said(d: &Daemon, query: &str) -> Option<HashMap<String, Said>> {
+    history_kept(d);
+    dino_core::said::said(query)
 }
 
 /// Keep what dinod read of conversations for its next run (`history::keep_cache`), one at a time.

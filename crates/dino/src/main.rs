@@ -1537,7 +1537,7 @@ fn cmd_found(args: &[String]) -> anyhow::Result<()> {
     }
     // Through dinod, so its own sessions aren't listed as "elsewhere".
     // The whole history: piped or `--all`, every conversation is listed.
-    let every = Request::Found { cloud: true, running_only: false, limit: None, query: None, hidden: false };
+    let every = Request::Found { cloud: true, running_only: false, limit: None, query: None, hidden: false, said: false };
     let Response::Found { sessions, .. } = client::request(&every)? else { return Err(unexpected()) };
     if json {
         println!("{}", serde_json::to_string_pretty(&sessions)?);
@@ -1757,7 +1757,7 @@ fn cmd_continue(prefix: &str) -> anyhow::Result<()> {
     // Hidden ones too: hiding only keeps a session out of the lists.
     let mut sessions = vec![];
     for hidden in [false, true] {
-        let every = Request::Found { cloud: false, running_only: false, limit: None, query: None, hidden };
+        let every = Request::Found { cloud: false, running_only: false, limit: None, query: None, hidden, said: false };
         let Response::Found { sessions: found, .. } = client::request(&every)? else { return Err(unexpected()) };
         sessions.extend(found);
     }
