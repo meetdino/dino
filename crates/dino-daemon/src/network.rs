@@ -159,7 +159,8 @@ mod tests {
 
     #[test]
     fn it_runs_only_while_its_daemon_takes_a_connection() {
-        let socket = std::env::temp_dir().join(format!("dino-network-{}.sock", std::process::id()));
+        // In /tmp, not the tests' own temporary folder: a socket's path is at most 104 bytes.
+        let socket = PathBuf::from(format!("/tmp/dino-network-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket);
         assert!(!running(&socket), "never started");
         let daemon = std::os::unix::net::UnixListener::bind(&socket).unwrap();
