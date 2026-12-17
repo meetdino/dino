@@ -85,6 +85,10 @@ pub struct Limited {
     pub resets_at: Option<u64>,
     /// When to try it again: its reset, or a while from now when it doesn't say.
     pub retry_at: u64,
+    /// Only calls for this model were refused: the account still answers its other models
+    /// (Anthropic limits some models on their own: an account at its Fable limit answers Opus).
+    /// `None`: the route itself is spent.
+    pub model: Option<String>,
 }
 
 /// A session answered by a fallback route.
@@ -114,6 +118,10 @@ pub struct OnFallback {
 
 /// How long a route that didn't say when it resets is left alone before it's tried again.
 pub const RETRY_UNKNOWN: u64 = 15 * 60;
+/// A limit that refused one model's calls, with no window of the whole account's refusing: how
+/// long that lasts isn't known from one refusal (it has lasted minutes), so the account is asked
+/// for that model again after this long, or at the reset it named if that's sooner.
+pub const RETRY_ONE_MODEL: u64 = 15 * 60;
 /// How long a route that's down is left alone.
 pub const RETRY_OUTAGE: u64 = 5 * 60;
 /// How long an account turned off by its organization is left alone: then one real call finds out
@@ -282,6 +290,26 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8]) -> Option<Trigger
         };
     }
     None
+}
+
+/// Whether a Claude subscription's refusal says one of the account's own windows refused (`5h`,
+/// `7d`): then the account is spent, whatever the model. Not so when only a window of some of its
+/// models refused (`7d_oi`, which answers to Fable calls carry and answers to Opus calls don't),
+/// or when it names none.
+pub fn account_window_refused(headers: &HeaderMap) -> bool {
+    headers.iter().any(|(n, v)| {
+        n.as_str()
+            .strip_prefix("anthropic-ratelimit-unified-")
+            .and_then(|r| r.strip_suffix("-status"))
+            .is_some_and(|w| !w.contains('_') && v.to_str().is_ok_and(|v| v.trim() == "rejected") && headers.contains_key(format!("anthropic-ratelimit-unified-{w}-reset")))
+    })
+}
+
+/// A Claude subscription's limit refusal that doesn't say the account is spent (see
+/// `account_window_refused`): it speaks for the model of the call it refused. Never an API key's
+/// refusal, which carries none of these headers.
+pub fn one_model_refused(headers: &HeaderMap) -> bool {
+    headers.get("anthropic-ratelimit-unified-status").and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim() == "rejected") && !account_window_refused(headers)
 }
 
 /// A server error or overload: an outage, if it goes on.
@@ -459,6 +487,30 @@ mod tests {
 
     /// Every shape that means "spent", as each provider documents or sends it, and the ones that
     /// don't: a short rate limit, an overload, a bad request.
+    #[test]
+    fn a_window_of_the_accounts_own_refusing_is_the_account_spent() {
+        // The week of every model: the account.
+        assert!(account_window_refused(&headers(&[
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d-reset", "1790500000"),
+        ])));
+        // The week of some models (`7d_oi`: Fable's), or no window named: not the account. Every
+        // answer says `overage-status: rejected` where extra usage is off; it's no window.
+        assert!(!account_window_refused(&headers(&[
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-reset", "1790500000"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d_oi-reset", "1790500000"),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+        ])));
+        let none_named = headers(&[("anthropic-ratelimit-unified-status", "rejected"), ("anthropic-ratelimit-unified-reset", "1790000000")]);
+        assert!(!account_window_refused(&none_named) && one_model_refused(&none_named));
+        // An API key's refusal says nothing of a subscription's windows: never one model's.
+        assert!(!one_model_refused(&headers(&[("retry-after", "30")])));
+    }
+
     #[test]
     fn what_counts_as_a_spent_route() {
         let none = HeaderMap::new();

@@ -976,12 +976,10 @@ done
         // Signing in to it again replaces its login where it is: the same account, name and place.
         let key = codex_key(&folders[0]);
         let at = crate::now_secs() + 300;
-        d.proxy
-            .stats
-            .limited
-            .lock()
-            .unwrap()
-            .insert(key.clone(), dino_proxy::fallback::Limited { name: "Work".into(), kind: dino_proxy::fallback::Kind::SignedOut, said: "refused".into(), resets_at: None, retry_at: at });
+        d.proxy.stats.limited.lock().unwrap().insert(
+            key.clone(),
+            dino_proxy::fallback::Limited { name: "Work".into(), kind: dino_proxy::fallback::Kind::SignedOut, said: "refused".into(), resets_at: None, retry_at: at, model: None },
+        );
         let out = |i: &AccountsInfo| i.accounts.iter().map(|a| (a.number, a.signed_out, a.answering)).collect::<Vec<_>>();
         assert_eq!(out(&info(&d)), [(1, false, true), (2, false, false), (3, true, false)]);
         let s = signed_in(&codex, &login("work-again", "work@example.com", "acct-work"));
@@ -997,7 +995,14 @@ done
         // answering, not spent, until it's tried again.
         d.proxy.stats.limited.lock().unwrap().insert(
             key.clone(),
-            dino_proxy::fallback::Limited { name: "Work".into(), kind: dino_proxy::fallback::Kind::Outage, said: "ChatGPT answered 400: bad header".into(), resets_at: None, retry_at: at },
+            dino_proxy::fallback::Limited {
+                name: "Work".into(),
+                kind: dino_proxy::fallback::Kind::Outage,
+                said: "ChatGPT answered 400: bad header".into(),
+                resets_at: None,
+                retry_at: at,
+                model: None,
+            },
         );
         let row = info(&d).accounts.into_iter().find(|a| a.number == 3).unwrap();
         assert_eq!((row.trouble.as_deref(), row.spent, row.answering, row.signed_out, row.retry_at), (Some("ChatGPT answered 400: bad header"), false, false, false, Some(at)));
