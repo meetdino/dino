@@ -4,7 +4,8 @@
 //! Reason Network names its sessions itself, and the name changes (once the agent has titled its
 //! conversation, or on a rename). Its list doesn't say which conversation a name is; asked as a
 //! session (`REASON_NETWORK_AGENT`, `REASON_NETWORK_SESSION`) it marks that one. So each session
-//! is asked for on its own, once a minute. Nothing is asked where it isn't installed.
+//! is asked for on its own, once a minute. Nothing is asked where it isn't installed, or while it
+//! isn't running: a question would start it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -53,9 +54,16 @@ impl Addresses {
     }
 }
 
-/// Reason Network's program, where its installer puts it.
-fn binary() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".reason/bin/reason-network")
+/// Reason Network's folder, where its installer puts it.
+fn folder() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".reason")
+}
+
+/// Whether Reason Network is running: its daemon takes a connection at `socket`. Asked first,
+/// each time, since its program starts the daemon when it finds none: one its person stopped
+/// would be back, and started from here it would run with what `ask` gives the question.
+fn running(socket: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket).is_ok()
 }
 
 /// The agent as Reason Network names it, for the ones it can be asked as.
@@ -113,10 +121,10 @@ fn address(answer: &str) -> Option<Option<String>> {
 /// Every few seconds: ask for the sessions due (see `Addresses::refresh`), so a new session's
 /// address is there soon after it joins.
 pub(crate) fn watch(d: &Daemon) {
-    let bin = binary();
+    let (bin, socket) = (folder().join("bin/reason-network"), folder().join("network/network.sock"));
     loop {
         std::thread::sleep(Duration::from_secs(10));
-        if !bin.is_file() {
+        if !bin.is_file() || !running(&socket) {
             d.network.0.lock().unwrap().clear();
             continue;
         }
@@ -147,6 +155,19 @@ mod tests {
         assert_eq!(address("{}"), None);
         // One that already names its machine is left as it is.
         assert_eq!(address(&ANSWER.replace("ada/api-fix-the-login\"", "ada/api-fix-the-login@ada-mac\"")), Some(Some("ada/api-fix-the-login@ada-mac".into())));
+    }
+
+    #[test]
+    fn it_runs_only_while_its_daemon_takes_a_connection() {
+        let socket = std::env::temp_dir().join(format!("dino-network-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        assert!(!running(&socket), "never started");
+        let daemon = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(running(&socket));
+        // Stopped, its socket's file left behind.
+        drop(daemon);
+        assert!(socket.exists() && !running(&socket));
+        let _ = std::fs::remove_file(&socket);
     }
 
     #[test]
