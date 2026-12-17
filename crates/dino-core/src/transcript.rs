@@ -47,19 +47,22 @@ pub fn codex_path(id: &str) -> Option<PathBuf> {
     codex_path_in(&crate::models::codex_home().join("sessions"), id)
 }
 
-/// Codex's rollout for conversation `id` among those kept in `sessions` (a Codex home's).
+/// Codex's rollout for conversation `id` among those kept in `sessions` (a Codex home's). Where
+/// it has more than one (Codex went on with it in a new file), the one written last, as the
+/// conversation is listed by (`Agent::recent`).
 pub fn codex_path_in(sessions: &Path, id: &str) -> Option<PathBuf> {
+    let mut found = vec![];
     let mut stack = vec![sessions.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for p in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()) {
             if p.is_dir() {
                 stack.push(p);
             } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| crate::history::is_rollout_of(n, id)) {
-                return Some(p);
+                found.push(p);
             }
         }
     }
-    None
+    found.into_iter().max_by_key(|p| crate::history::rollout_age(p))
 }
 
 /// How full Codex's context window is, as its rollout last said: (tokens in it, its size).
@@ -156,8 +159,18 @@ mod tests {
         std::fs::write(&one, "").unwrap();
         std::fs::write(&two, "").unwrap();
         assert_eq!(codex_path_in(&sessions, "01a27100-0000-7000-8000-000000000001"), Some(one));
-        assert_eq!(codex_path_in(&sessions, "01a27238-5d91-7130-92a7-f3f932a8bc4f"), Some(two));
+        assert_eq!(codex_path_in(&sessions, "01a27238-5d91-7130-92a7-f3f932a8bc4f"), Some(two.clone()));
         assert_eq!(codex_path_in(&sessions, "01a27a91-cfac-76a2-91a9-70dcdb9101ba"), None);
+        // A conversation Codex went on with in a new file has two: the one written last is it,
+        // wherever the other is.
+        for older in ["2026/12/13", "2026/12/16"] {
+            let before = sessions.join(older).join("rollout-2026-12-13T17-43-46-01a27238-5d91-7130-92a7-f3f932a8bc4f.jsonl");
+            std::fs::create_dir_all(before.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&before).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+            assert_eq!(codex_path_in(&sessions, "01a27238-5d91-7130-92a7-f3f932a8bc4f"), Some(two.clone()), "{older}");
+            std::fs::remove_file(before).unwrap();
+        }
         let _ = std::fs::remove_dir_all(sessions);
     }
 

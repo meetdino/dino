@@ -573,7 +573,20 @@ enum Mode {
     static func help(_ id: String) -> String { all.first { $0.id == id }?.help ?? "" }
 }
 
+/// Where a search's words were said in a conversation: its newest turn with all of them (see
+/// crates/dino-core/src/said.rs).
+struct Said: Codable, Equatable {
+    /// Who said it: a `ConversationTurn`'s role.
+    var role: String
+    /// The words around the first of them, on one line.
+    var text: String
+    /// Where that turn's line ends in the conversation's file: `before` for the page ending with it.
+    var at: UInt64
+}
+
 /// A session dino didn't start: running in another terminal, recent on disk, or in the cloud.
+/// The session browser lists dino's own beside them when searched: `source` "dino" (a session,
+/// `ours` its id) or "archived" (an archived one's).
 struct FoundSession: Codable, Identifiable, Equatable {
     var source: String
     var agent: String
@@ -591,8 +604,10 @@ struct FoundSession: Codable, Identifiable, Equatable {
     /// Running, but dino can't tell which conversation it's on (Codex's shared server runs every
     /// terminal's Codex, and more than one fits): nothing to continue.
     var unsure: Unsure?
+    /// Of dino's own, made here for the session browser: the session's id, or the archived one's.
+    var ours: String?
 
-    var id: String { "\(source)-\(agent)-\(session_id)-\(pid ?? 0)" }
+    var id: String { "\(source)-\(agent)-\(session_id)-\(pid ?? 0)\(ours.map { "-" + $0 } ?? "")" }
     var isBusy: Bool { status == "busy" || status == "needs" }
     /// Asking for something (a permission) in its tmux pane.
     var asking: Bool { status == "needs" }
@@ -745,6 +760,8 @@ private struct FoundResponse: Decodable {
     var more: Bool?
     /// How many the user hid.
     var hidden: Int?
+    /// Where the query was said, by conversation id, when asked for.
+    var said: [String: Said]?
 }
 
 private struct ConversationResponse: Decodable {
@@ -958,13 +975,18 @@ final class DinoConnection: @unchecked Sendable {
     }
 
     /// Found sessions with only the newest `limit` finished conversations on disk, or those
-    /// matching `query` however old; with `hidden`, only the ones the user hid. `more`: older ones
-    /// were left out. `hiddenCount`: how many are hidden.
-    func found(cloud: Bool, limit: Int, query: String, hidden: Bool = false) throws -> (sessions: [FoundSession], more: Bool, hiddenCount: Int) {
+    /// matching `query` however old (by title, folder or id, and by what was said in them: `said`
+    /// has where, by conversation id, dino's own sessions' too); with `hidden`, only the ones the
+    /// user hid. `more`: older ones were left out. `hiddenCount`: how many are hidden. Throws when
+    /// a newer search took this one's place.
+    func found(cloud: Bool, limit: Int, query: String, hidden: Bool = false) throws -> (sessions: [FoundSession], more: Bool, hiddenCount: Int, said: [String: Said]) {
         var body: [String: Any] = ["type": "found", "cloud": cloud, "limit": limit, "hidden": hidden]
-        if !query.isEmpty { body["query"] = query }
+        if !query.isEmpty {
+            body["query"] = query
+            body["said"] = true
+        }
         let r = try JSONDecoder().decode(FoundResponse.self, from: send(body))
-        return (r.sessions, r.more ?? false, r.hidden ?? 0)
+        return (r.sessions, r.more ?? false, r.hidden ?? 0, r.said ?? [:])
     }
 
     /// Hide a found session from "On this Mac" and the browser (a running one until it ends), or

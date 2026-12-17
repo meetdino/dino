@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Every agent session on this Mac and in the cloud: running elsewhere, idle, done. Pick one to
-/// read its conversation, then resume or move it into dino.
+/// ⌘K. Every agent session on this Mac and in the cloud: running elsewhere, idle, done. Pick one to
+/// read its conversation, then resume or move it into dino. A search looks in what was said in
+/// conversations too, and lists dino's own sessions with the rest: Return goes to one.
 struct ContinueSheet: View {
     @EnvironmentObject var model: DinoModel
     @Environment(\.dismiss) private var dismiss
@@ -12,19 +13,28 @@ struct ContinueSheet: View {
     @State private var doneShown = 50
     /// Showing what the user hid, to show some again.
     @State private var showHidden = false
+    @FocusState private var typing: Bool
 
     private var sessions: [FoundSession] { showHidden ? model.hiddenFound : model.found }
+
+    /// The search's words.
+    private var words: [String] { Self.words(query) }
+    /// Where they were said, once dinod has answered for these words.
+    private var said: [String: Said] { Self.words(model.saidQuery) == words ? model.said : [:] }
 
     private func matches(_ f: FoundSession) -> Bool {
         if agent != "all" && f.agent != agent { return false }
         if let folder, f.cwd != folder { return false }
-        guard !query.isEmpty else { return true }
-        return [f.title, f.cwd ?? "", f.terminal ?? "", f.session_id].contains { $0.localizedCaseInsensitiveContains(query) }
+        // dino's own are listed only when they match.
+        if f.ours != nil || words.isEmpty { return true }
+        return Self.has(words, in: [f.title, f.cwd ?? "", f.terminal ?? "", f.session_id]) || said[f.session_id] != nil
     }
 
     private var groups: [Bucket] {
-        let all = sessions.filter(matches)
+        let ours = showHidden ? [] : Self.ours(words: words, sessions: model.sessions, archived: model.archived, said: said, searched: model.searched)
+        let all = (ours + sessions).filter(matches)
         return [
+            Bucket(id: "dino", title: "In dino", note: "↩ goes to it", items: all.filter { $0.ours != nil }),
             Bucket(id: "running", title: "Running", note: "Working in another terminal. dino can continue one once its current turn ends.",
                   items: all.filter { $0.source == "running" && $0.isBusy }),
             Bucket(id: "idle", title: "Idle", note: "Open in another terminal, waiting for a prompt",
@@ -55,7 +65,8 @@ struct ContinueSheet: View {
                 list.frame(width: 390)
                 Divider()
                 if let f = selected {
-                    SessionDetail(session: f).id(f.id)
+                    let at = said[f.session_id]?.at
+                    SessionDetail(session: f, at: at, words: words).id("\(f.id) \(at ?? 0)")
                 } else {
                     Text(visible.isEmpty ? "" : "Select a session to read it")
                         .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -65,22 +76,32 @@ struct ContinueSheet: View {
             footer
         }
         .sheetSize(width: 1040, height: 660, minWidth: 640, minHeight: 400)
-        .onAppear { if selection == nil { selection = visible.first?.id } }
+        .onAppear {
+            if selection == nil { selection = visible.first?.id }
+            typing = true
+        }
         // What's typed is looked for in every conversation, however old, once typing pauses.
         .task(id: query) {
             try? await Task.sleep(for: .milliseconds(250))
             if !Task.isCancelled { model.searchHistory(query.trimmingCharacters(in: .whitespaces)) }
         }
-        .onChange(of: visible.map(\.id)) { _, ids in
-            if selection.map({ !ids.contains($0) }) ?? true { selection = ids.first }
+        // A search starts at its first match, and stays there as more come in, until the user
+        // picks another.
+        .onChange(of: query) { _, _ in selection = visible.first?.id }
+        .onChange(of: visible.map(\.id)) { old, ids in
+            if selection.map({ !ids.contains($0) }) ?? true || (!words.isEmpty && selection == old.first) { selection = ids.first }
         }
     }
 
     private var header: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search sessions by title, folder or id", text: $query)
+            TextField("Search sessions: a name, a folder, or what was said in one", text: $query)
                 .textFieldStyle(.plain).font(.title3)
+                .focused($typing)
+                // The list's keys, while typing.
+                .onKeyPress(.downArrow) { move(1); return .handled }
+                .onKeyPress(.upArrow) { move(-1); return .handled }
             Picker("Agent", selection: $agent) {
                 Text("All").tag("all")
                 Text("Claude").tag("claude")
@@ -102,7 +123,23 @@ struct ContinueSheet: View {
         .padding(.horizontal, 14).padding(.vertical, 11)
     }
 
+    /// Select the session `by` rows down the list.
+    private func move(_ by: Int) {
+        let ids = visible.map(\.id)
+        guard !ids.isEmpty else { return }
+        let i = selection.flatMap(ids.firstIndex) ?? -1
+        selection = ids[min(max(i + by, 0), ids.count - 1)]
+    }
+
     private var list: some View {
+        ScrollViewReader { proxy in
+            sessionList.onChange(of: selection) { _, id in
+                if let id { proxy.scrollTo(id) }
+            }
+        }
+    }
+
+    private var sessionList: some View {
         List(selection: $selection) {
             ForEach(groups) { g in
                 let items = g.id == "done" ? Array(g.items.prefix(doneShown)) : g.items
@@ -110,7 +147,7 @@ struct ContinueSheet: View {
                 if !items.isEmpty || (g.id == "cloud" && model.loadingCloud) || (g.id == "done" && !model.loadedHistory) || olderToo {
                     Section {
                         ForEach(items) { f in
-                            FoundRow(session: f).tag(f.id).contextMenu { menu(f) }
+                            FoundRow(session: f, said: said[f.session_id], words: words).tag(f.id).id(f.id).contextMenu { menu(f) }
                         }
                         if g.id == "done" && !model.loadedHistory {
                             HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Reading conversations…").foregroundStyle(.secondary) }
@@ -149,7 +186,9 @@ struct ContinueSheet: View {
 
     @ViewBuilder
     private func menu(_ f: FoundSession) -> some View {
-        if f.unsure == nil {
+        if f.ours != nil {
+            Button(f.source == "archived" ? "Unarchive" : "Go to Session") { model.open(f) }
+        } else if f.unsure == nil {
             Button(f.source == "running" ? "Continue in dino…" : "Continue in dino") { continueIn(f) }
         }
         if let url = f.url.flatMap(URL.init(string:)) {
@@ -164,7 +203,7 @@ struct ContinueSheet: View {
         if let cwd = f.cwd {
             Button("Only This Folder") { folder = cwd }
         }
-        if !f.session_id.isEmpty || f.source == "running", f.source != "cloud" {
+        if !f.session_id.isEmpty || f.source == "running", f.source != "cloud", f.ours == nil {
             Divider()
             Button(showHidden ? "Unhide" : "Hide") { model.hide(f, !showHidden) }
         }
@@ -181,7 +220,7 @@ struct ContinueSheet: View {
 
     private var footer: some View {
         HStack {
-            Text(showHidden ? "Hidden sessions · Unhide one from its menu" : "↑↓ to browse · ↩ to continue in dino · Esc to close")
+            Text(showHidden ? "Hidden sessions · Unhide one from its menu" : "↑↓ to browse · ↩ to go to it, or continue it in dino · Esc to close")
                 .font(.caption).foregroundStyle(.secondary)
             Spacer()
             if showHidden || model.hiddenCount > 0 {
@@ -204,8 +243,82 @@ struct ContinueSheet: View {
     }
 }
 
+extension ContinueSheet {
+    /// A search's words: each is looked for, in any case and any order.
+    static func words(_ query: String) -> [String] {
+        query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
+    /// Every one of `words` is in one of `texts`.
+    static func has(_ words: [String], in texts: [String]) -> Bool {
+        words.allSatisfy { w in texts.contains { $0.localizedCaseInsensitiveContains(w) } }
+    }
+
+    /// dino's own sessions, then its archived ones, that a search for `words` lists: those with
+    /// the words in what a session is searched by (`searched`: its name, folder, branch…), or
+    /// said in their conversation (`said`, by conversation id). None without words: they're in
+    /// the sidebar.
+    static func ours(words: [String], sessions: [SessionInfo], archived: [ArchivedInfo], said: [String: Said], searched: (SessionInfo) -> [String]) -> [FoundSession] {
+        guard !words.isEmpty else { return [] }
+        let now = UInt64(Date().timeIntervalSince1970)
+        func row(_ source: String, _ id: String, agent: String, conversation: String?, title: String, cwd: String?, at: UInt64) -> FoundSession {
+            FoundSession(source: source, agent: agent, session_id: conversation ?? "", title: title, cwd: cwd, updated_at: at, args: [], ours: id)
+        }
+        let live = sessions.filter { s in has(words, in: searched(s)) || s.conversation.map { said[$0] != nil } ?? false }.map { s in
+            row("dino", s.id, agent: s.inside?.agent ?? s.agent_id, conversation: s.conversation, title: s.display, cwd: s.here, at: s.output_ms_ago.map { now - min(now, $0 / 1000) } ?? 0)
+        }
+        let kept = archived.filter { a in has(words, in: [a.display, a.name, a.cwd, a.branch ?? "", a.launcher]) || a.agent_session.map { said[$0] != nil } ?? false }.map { a in
+            row("archived", a.id, agent: a.agent ?? a.launcher, conversation: a.agent_session, title: a.display, cwd: a.cwd, at: a.archived_at)
+        }
+        return live + kept
+    }
+
+    /// `text` with each of `words` in it (in any case) set off, for a line that says where a
+    /// search's words are.
+    static func marked(_ text: String, words: [String]) -> AttributedString {
+        var out = AttributedString()
+        var rest = text[...]
+        while let r = words.compactMap({ rest.range(of: $0, options: .caseInsensitive) }).filter({ !$0.isEmpty }).min(by: { $0.lowerBound < $1.lowerBound }) {
+            out += AttributedString(rest[..<r.lowerBound])
+            var hit = AttributedString(rest[r])
+            hit.foregroundColor = .primary
+            hit.inlinePresentationIntent = .stronglyEmphasized
+            out += hit
+            rest = rest[r.upperBound...]
+        }
+        return out + AttributedString(rest)
+    }
+}
+
+extension DinoModel {
+    /// Go to one of dino's own that the session browser listed: the session, or the archived one
+    /// brought back.
+    func open(_ f: FoundSession) {
+        guard let id = f.ours else { return }
+        showContinue = false
+        if f.source == "archived" {
+            if let a = archived.first(where: { $0.id == id }) { unarchive(a) }
+        } else {
+            select(id)
+        }
+    }
+}
+
 struct FoundRow: View {
     let session: FoundSession
+    /// Where the search's `words` were said in it, if they were.
+    var said: Said?
+    var words: [String] = []
+
+    /// Who said it, as the row tells it.
+    private var who: String {
+        switch said?.role {
+        case "user": "You"
+        case "task": "Task"
+        case "tool": "\(session.agentName) ran"
+        default: session.agentName
+        }
+    }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -213,6 +326,10 @@ struct FoundRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.title).lineLimit(1)
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                if let said {
+                    Text(AttributedString(who + ": ") + ContinueSheet.marked(said.text, words: words))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
             }
             Spacer(minLength: 4)
             if session.isBusy {
@@ -229,6 +346,7 @@ struct FoundRow: View {
         if let t = session.terminal { parts.append(session.source == "cloud" ? t : "in \(t)") }
         if session.source == "cloud", let s = session.status { parts.append(s) }
         if session.unsure != nil { parts.append("can't tell which conversation") }
+        if session.source == "archived" { parts.append("archived") }
         return parts.joined(separator: " · ")
     }
 }
@@ -237,10 +355,15 @@ struct FoundRow: View {
 private struct SessionDetail: View {
     @EnvironmentObject var model: DinoModel
     let session: FoundSession
+    /// Where a search's `words` were said in its conversation (`Said.at`): shown up to there.
+    var at: UInt64?
+    var words: [String] = []
     @State private var path: String?
 
     private var state: (String, Color) {
         switch session.source {
+        case "dino": ("In dino", .secondary)
+        case "archived": ("Archived in dino", .secondary)
         // Which conversation it's on, and so whether it's working, dino can't tell.
         case "running" where session.unsure != nil: ("Running", .secondary)
         case "running": session.isBusy ? ("Running", SessionStatus.working.color) : ("Idle", .secondary)
@@ -273,8 +396,10 @@ private struct SessionDetail: View {
                 CloudNote(session: session)
             } else if let unsure = session.unsure {
                 UnsureNote(session: session, unsure: unsure)
+            } else if session.session_id.isEmpty, session.ours != nil {
+                Text("It has no conversation to read.").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                SessionPreview(session: session, path: $path)
+                SessionPreview(session: session, path: $path, at: at, words: words)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -293,6 +418,10 @@ private struct SessionDetail: View {
     @ViewBuilder
     private var actions: some View {
         switch session.source {
+        case "dino", "archived":
+            Button(session.source == "archived" ? "Unarchive" : "Go to Session") { model.open(session) }
+                .keyboardShortcut(.defaultAction)
+                .help(session.source == "archived" ? "Brings it back from Archived, with its conversation" : "Shows this session")
         case "running" where session.unsure != nil:
             EmptyView()
         case "running":
@@ -328,18 +457,38 @@ private struct SessionDetail: View {
 private struct SessionPreview: View {
     let session: FoundSession
     @Binding var path: String?
+    /// Where a search's `words` were said (`Said.at`): the conversation is shown up to there,
+    /// until its end is asked for.
+    var at: UInt64?
+    var words: [String] = []
+    @State private var toEnd = false
     @State private var page: ConversationPage?
     @State private var failed: String?
 
+    private var before: UInt64? { toEnd ? nil : at }
+
     var body: some View {
         let (agent, id) = (session.agent, session.session_id)
-        ConversationView(page: page, agent: agent, loading: page == nil && failed == nil, unreadable: failed ?? "This conversation can’t be read.") {
-            try? await ConversationPage.fetch(agent: agent, id: id, before: $0).get()
+        VStack(spacing: 0) {
+            if at != nil {
+                HStack {
+                    Text(toEnd ? "The end of the conversation" : "Up to where it was said").foregroundStyle(.secondary)
+                    Spacer()
+                    Button(toEnd ? "Show Where It Was Said" : "Show the End") { toEnd.toggle() }.buttonStyle(.link)
+                }
+                .font(.caption).padding(.horizontal, 14).padding(.vertical, 6)
+                Divider()
+            }
+            ConversationView(page: page, agent: agent, loading: page == nil && failed == nil, unreadable: failed ?? "This conversation can’t be read.", find: before == nil ? [] : words) {
+                try? await ConversationPage.fetch(agent: agent, id: id, before: $0).get()
+            }
+            .id(toEnd)
         }
-        .task {
+        .task(id: toEnd) {
+            page = nil
             await load()
-            // A live session keeps talking; follow it.
-            while session.source == "running" && !Task.isCancelled {
+            // A live session keeps talking; follow it, when its end is what's shown.
+            while before == nil && ["running", "dino"].contains(session.source) && !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
                 if !Task.isCancelled { await load() }
             }
@@ -347,7 +496,7 @@ private struct SessionPreview: View {
     }
 
     private func load() async {
-        switch await ConversationPage.fetch(agent: session.agent, id: session.session_id) {
+        switch await ConversationPage.fetch(agent: session.agent, id: session.session_id, before: before) {
         case .success(let p):
             if p != page { page = p }
             path = p.path

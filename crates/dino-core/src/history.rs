@@ -384,6 +384,13 @@ pub fn rollout_name_id(name: &str) -> Option<String> {
     (shaped && matches!(rest.as_bytes().get(56), None | Some(b'_'))).then(|| id.to_string())
 }
 
+/// What a conversation's rollouts are ordered by, where it has more than one: when each was
+/// written last, and (in the same second) when it was begun, which its name says. The greatest
+/// is the conversation's.
+pub(crate) fn rollout_age(p: &Path) -> (u64, Option<std::ffi::OsString>) {
+    (modified(p), p.file_name().map(|n| n.to_os_string()))
+}
+
 /// File name `name` is conversation `id`'s rollout.
 pub fn is_rollout_of(name: &str, id: &str) -> bool {
     rollout_name_id(name).is_some_and(|r| r == id)
@@ -488,10 +495,11 @@ pub(crate) fn recent(agent: &str, session_id: String, title: String, cwd: Option
 }
 
 /// The conversations on disk that aren't running (those are in `running`), newest first: the
-/// newest `limit` or so (all of them when `None`), or, given a `query`, every one whose title,
-/// folder or id has it (in any case), however old. Also whether older ones were left out. Only
-/// those that may be listed are read: a heavy history costs a look at its files' times.
-pub fn finished(running: &[FoundSession], limit: Option<usize>, query: &str) -> (Vec<FoundSession>, bool) {
+/// newest `limit` or so (all of them when `None`), or, given a `query`, every one with each of
+/// its words in its title, folder or id (in any case) or that is among `said` (where it was
+/// said: `said::said`), however old. Also whether older ones were left out. Only those that may be listed are read: a
+/// heavy history costs a look at its files' times.
+pub fn finished(running: &[FoundSession], limit: Option<usize>, query: &str, said: &HashMap<String, crate::said::Said>) -> (Vec<FoundSession>, bool) {
     // One a running agent may be on, though dino can't tell which, isn't finished either.
     let is_running = |id: &str| running.iter().any(|r| r.session_id == id || r.unsure.as_ref().is_some_and(|u| u.maybe.iter().any(|m| m == id)));
     let agents = crate::agent::all();
@@ -528,10 +536,16 @@ pub fn finished(running: &[FoundSession], limit: Option<usize>, query: &str) -> 
     };
     let mut out: Vec<FoundSession> = agents.iter().flat_map(|a| a.recent(&leave_out)).collect();
     if !query.is_empty() {
-        out.retain(|f| [Some(&f.title), f.cwd.as_ref(), Some(&f.session_id)].into_iter().flatten().any(|s| s.to_lowercase().contains(&query)));
+        out.retain(|f| said.contains_key(&f.session_id) || named(f, &query));
     }
     out.sort_by_key(|f| std::cmp::Reverse(f.updated_at));
     (out, older.get())
+}
+
+/// Every word of `query` (in lowercase) is in `f`'s title, folder or id, in any case.
+fn named(f: &FoundSession, query: &str) -> bool {
+    let texts: Vec<String> = [Some(&f.title), f.cwd.as_ref(), Some(&f.session_id)].into_iter().flatten().map(|s| s.to_lowercase()).collect();
+    query.split_whitespace().all(|w| texts.iter().any(|t| t.contains(w)))
 }
 
 // ---- Reading ----
@@ -655,8 +669,20 @@ pub(crate) fn claude_turns(jsonl: &str, subagent: Option<bool>) -> Vec<Turn> {
 pub(crate) fn codex_turns(jsonl: &str) -> Vec<Turn> {
     let values: Vec<Value> = jsonl.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     let events = values.iter().any(|v| v["type"] == "event_msg" && v["payload"]["type"] == "user_message");
+    codex_turns_of(&values, Some(events))
+}
+
+/// One line of a rollout as turns, read by itself: a message counts written either way (which of
+/// the two a page shows depends on the lines around it).
+pub(crate) fn codex_line_turns(line: &str) -> Vec<Turn> {
+    serde_json::from_str::<Value>(line).map_or(vec![], |v| codex_turns_of(&[v], None))
+}
+
+/// `events`: messages are read from the events, or (`false`) from the model's items; `None`: from both.
+fn codex_turns_of(values: &[Value], events: Option<bool>) -> Vec<Turn> {
+    let (events, items) = (events != Some(false), events != Some(true));
     let mut out = vec![];
-    for v in &values {
+    for v in values {
         let p = &v["payload"];
         match (v["type"].as_str(), p["type"].as_str()) {
             (Some("event_msg"), Some("user_message")) if events => {
@@ -669,7 +695,7 @@ pub(crate) fn codex_turns(jsonl: &str) -> Vec<Turn> {
                     out.push(turn("assistant", t));
                 }
             }
-            (Some("response_item"), Some("message")) if !events => {
+            (Some("response_item"), Some("message")) if items => {
                 let role = match p["role"].as_str() {
                     Some("user") => "user",
                     Some("assistant") => "assistant",

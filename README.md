@@ -89,6 +89,7 @@ starts when a dino command needs it.
    its own.
 4. Agents already running in other terminals are listed under *On this Mac*. <kbd>⌘K</kbd> browses
    them and your recent conversations; *Continue in dino* brings one over, conversation included.
+   Type there to search every session, dino's own too, by name, folder or what was said in it.
 5. From any terminal, `dino . claude` starts Claude Code in that folder, in dino.
 6. Quit. Your agents keep going, and `dino ls` lists them from any terminal.
 

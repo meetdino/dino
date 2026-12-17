@@ -24,6 +24,7 @@ pub mod preview;
 pub mod procinfo;
 pub mod providers;
 pub mod review;
+pub mod said;
 pub mod schedule;
 pub mod settings;
 pub mod ssh;

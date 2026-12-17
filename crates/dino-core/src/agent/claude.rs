@@ -588,6 +588,14 @@ impl Agent for Claude {
         history::claude_turns(text, history::is_subagent(path).then_some(start == 0))
     }
 
+    /// As `recent` lists them, each in the file a page of it is read from (`transcript`: the
+    /// first of that name among the project folders, which are listed here in the same order).
+    fn transcripts(&self) -> Vec<(String, PathBuf)> {
+        let mut seen = std::collections::HashSet::new();
+        let named = history::claude_transcripts().into_iter().filter_map(|p| Some((p.file_stem()?.to_str()?.to_string(), p)));
+        named.filter(|(id, _)| seen.insert(id.clone())).filter(|(_, p)| !history::claude_meta(p).hidden).collect()
+    }
+
     fn tail(&self, session_id: &str, budget: usize) -> Option<String> {
         crate::transcript::claude_tail(session_id, budget)
     }

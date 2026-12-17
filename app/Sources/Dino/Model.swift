@@ -108,11 +108,16 @@ final class DinoModel: ObservableObject {
     /// time it asks for older ones. A search (`historyQuery`) looks through every one, however old.
     private var historyLimit = DinoModel.historyPage
     private var historyQuery = ""
+    private var historyAsked = 0
     static let historyPage = 300
     /// Older finished conversations were left out: the browser offers them.
     @Published var historyMore = false
     /// A search or "Show older" is being answered.
     @Published var loadingHistory = false
+    /// Where `saidQuery` was said, by conversation id: the session browser's search, which looks
+    /// in what was said in conversations too (dino's own sessions' among them).
+    @Published var said: [String: Said] = [:]
+    @Published var saidQuery = ""
     /// What the user hid (see `hide`), loaded when the browser shows them, and how many there are.
     @Published var hiddenFound: [FoundSession] = []
     @Published var hiddenCount = 0
@@ -1044,8 +1049,9 @@ final class DinoModel: ObservableObject {
         reloadHistory()
     }
 
-    /// Finished conversations matching `query` (title, folder or id), however old; "" goes back to
-    /// what the browser showed before.
+    /// Finished conversations matching `query` (title, folder, id or what was said in them),
+    /// however old, and where it was said in any conversation (`said`); "" goes back to what the
+    /// browser showed before.
     func searchHistory(_ query: String) {
         guard query != historyQuery else { return }
         historyQuery = query
@@ -1055,15 +1061,19 @@ final class DinoModel: ObservableObject {
 
     private func reloadHistory() {
         loadingHistory = true
+        historyAsked += 1
+        let asked = historyAsked
         Task {
             await loadFound(cloud: false)
-            loadingHistory = false
+            // (One a newer search replaced comes back at once: the newer one is still looking.)
+            if asked == historyAsked { loadingHistory = false }
         }
     }
 
     private func loadFound(cloud: Bool) async {
         let (limit, query) = (historyLimit, historyQuery)
-        guard let (list, more, hidden) = await Task.detached(operation: {
+        // (No answer: dinod was asked for a newer search meanwhile, whose answer is the one shown.)
+        guard let (list, more, hidden, said) = await Task.detached(operation: {
             try? DinoConnection(path: DinoEnvironment.socketPath).found(cloud: cloud, limit: limit, query: query)
         }).value else { return }
         if hidden != hiddenCount { hiddenCount = hidden }
@@ -1073,13 +1083,15 @@ final class DinoModel: ObservableObject {
         let merged = cloud ? list : list + found.filter { $0.source == "cloud" }
         if merged != found { found = merged }
         if more != historyMore { historyMore = more }
+        if said != self.said { self.said = said }
+        if query != saidQuery { saidQuery = query }
         loadedHistory = true
     }
 
     /// The sessions the user hid, for the browser to show.
     func loadHidden() {
         Task {
-            guard let (list, _, count) = await Task.detached(operation: {
+            guard let (list, _, count, _) = await Task.detached(operation: {
                 try? DinoConnection(path: DinoEnvironment.socketPath).found(cloud: false, limit: 0, query: "", hidden: true)
             }).value else { return }
             hiddenFound = list
