@@ -384,6 +384,13 @@ pub fn rollout_name_id(name: &str) -> Option<String> {
     (shaped && matches!(rest.as_bytes().get(56), None | Some(b'_'))).then(|| id.to_string())
 }
 
+/// What a conversation's rollouts are ordered by, where it has more than one: when each was
+/// written last, and (in the same second) when it was begun, which its name says. The greatest
+/// is the conversation's.
+pub(crate) fn rollout_age(p: &Path) -> (u64, Option<std::ffi::OsString>) {
+    (modified(p), p.file_name().map(|n| n.to_os_string()))
+}
+
 /// File name `name` is conversation `id`'s rollout.
 pub fn is_rollout_of(name: &str, id: &str) -> bool {
     rollout_name_id(name).is_some_and(|r| r == id)

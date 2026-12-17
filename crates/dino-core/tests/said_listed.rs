@@ -33,7 +33,16 @@ fn a_search_lists_the_conversations_it_was_said_in() {
     let codex = lab.uuid(1);
     let meta = serde_json::json!({"type": "session_meta", "payload": {"id": codex, "cwd": "/work/app", "source": "cli"}});
     let message = |text: &str| serde_json::json!({"type": "event_msg", "payload": {"type": "user_message", "message": text}});
-    lab.write(&lab.codex_rollout(&codex), &format!("{meta}\n{}\n{}\n", message("List the files"), message("Where does the pelican config live?")));
+    let rollout = lab.codex_rollout(&codex);
+    lab.write(&rollout, &format!("{meta}\n{}\n{}\n", message("List the files"), message("Where does the pelican config live?")));
+
+    // A conversation Codex went on with in a new file: the one written last is looked in, the
+    // one a page of it is read from.
+    let earlier = lab.home.join(format!(".codex/sessions/2026/10/01/rollout-2026-10-01T10-00-00-{codex}.jsonl"));
+    lab.write(&earlier, &format!("{meta}\n{}\n", message("Where does the osprey nest?")));
+    std::fs::File::options().write(true).open(&earlier).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+    assert_eq!(dino_core::transcript::codex_path(&codex), Some(rollout));
+    assert!(said::said("osprey").unwrap().is_empty());
 
     let hits = said::said("PELICAN").unwrap();
     let mut ids: Vec<&str> = hits.keys().map(String::as_str).collect();

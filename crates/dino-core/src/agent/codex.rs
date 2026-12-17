@@ -769,10 +769,17 @@ impl Agent for Codex {
         history::codex_line_turns(line)
     }
 
-    /// As `recent` lists them, each in the file a page of it is read from (`transcript`).
+    /// As `recent` lists them, each in the file a page of it is read from (`transcript`: of a
+    /// conversation's rollouts, the one `history::rollout_age` says). One walk for all of them.
     fn transcripts(&self) -> Vec<(String, PathBuf)> {
-        let listed = self.recent(&|_, _| false);
-        listed.into_iter().filter_map(|f| Some((f.session_id.clone(), self.transcript(&f.session_id)?))).collect()
+        let mut newest: std::collections::HashMap<String, PathBuf> = Default::default();
+        for p in history::codex_rollouts() {
+            let Some(id) = history::rollout_id(&p) else { continue };
+            if newest.get(&id).is_none_or(|kept| history::rollout_age(kept) < history::rollout_age(&p)) {
+                newest.insert(id, p);
+            }
+        }
+        newest.into_iter().filter(|(_, p)| !history::codex_meta(p).hidden).collect()
     }
 
     fn usage(&self, seen: &mut crate::usage::Seen) -> Vec<crate::usage::Used> {

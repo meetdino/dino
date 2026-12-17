@@ -62,8 +62,7 @@ pub fn codex_path_in(sessions: &Path, id: &str) -> Option<PathBuf> {
             }
         }
     }
-    // (Written in the same second: the one begun last, which its name says.)
-    found.into_iter().max_by_key(|p| (crate::history::modified(p), p.file_name().map(|n| n.to_os_string())))
+    found.into_iter().max_by_key(|p| crate::history::rollout_age(p))
 }
 
 /// How full Codex's context window is, as its rollout last said: (tokens in it, its size).
