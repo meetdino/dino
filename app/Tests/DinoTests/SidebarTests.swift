@@ -253,8 +253,14 @@ final class SessionCopyTests: XCTestCase {
         XCTAssertEqual(value("Copy Agent Name", claude), "acme-api-3f")
         XCTAssertTrue(SessionCopy.of(claude)[1].help.contains("claude --resume"))
 
-        let blank = session("7", "Faster CI", ["conversation": "", "peer_name": " "])
+        let blank = session("7", "Faster CI", ["conversation": "", "peer_name": " ", "network_address": ""])
         XCTAssertEqual(titles(blank), ["Copy Session ID"], "nothing empty is offered")
+
+        // On Reason Network: its address there, last. Not offered where dinod names none (no
+        // Reason Network on this Mac, or the agent isn't on it).
+        let networked = session("7", "Faster CI", ["conversation": "0b5c-uuid", "network_address": "ada/api-fix-the-login@ada-mac"])
+        XCTAssertEqual(titles(networked), ["Copy Session ID", "Copy Conversation ID", "Copy Reason Network Address"])
+        XCTAssertEqual(value("Copy Reason Network Address", networked), "ada/api-fix-the-login@ada-mac")
     }
 
     /// A shell with an agent typed into it: that agent's conversation.
@@ -273,7 +279,7 @@ final class SessionCopyTests: XCTestCase {
         defer { board.releaseGlobally() }
         board.clearContents()
         board.setString("something else", forType: .string)
-        let s = session("42", "Faster CI", ["conversation": "0b5c-uuid", "peer_name": "api-worker"])
+        let s = session("42", "Faster CI", ["conversation": "0b5c-uuid", "peer_name": "api-worker", "network_address": "ada/api-worker@ada-mac"])
         for item in SessionCopy.of(s) {
             item.copy(to: board)
             XCTAssertEqual(board.string(forType: .string), item.value, item.title)

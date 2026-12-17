@@ -1,0 +1,232 @@
+//! Reason Network, where this Mac has it: the address each session's agent is reached at there,
+//! for the app to offer to copy.
+//!
+//! Reason Network names its sessions itself, and the name changes (once the agent has titled its
+//! conversation, or on a rename). Its list doesn't say which conversation a name is; asked as a
+//! session (`REASON_NETWORK_AGENT`, `REASON_NETWORK_SESSION`) it marks that one. So each session
+//! is asked for on its own, once a minute. Nothing is asked where it isn't installed.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::{Daemon, Session};
+
+/// How long an answer stands, an address or none (a session not on the network yet).
+const EVERY: Duration = Duration::from_secs(60);
+/// The longest one question may take (it takes some 50 ms).
+const WAIT: Duration = Duration::from_secs(5);
+
+/// A session's conversation and what Reason Network said of it, and when.
+struct Known {
+    conversation: String,
+    address: Option<String>,
+    at: Instant,
+}
+
+/// Session id → its address on Reason Network.
+#[derive(Default)]
+pub(crate) struct Addresses(Mutex<HashMap<String, Known>>);
+
+impl Addresses {
+    /// Session `id`'s address, as last told for `conversation` (another conversation's isn't its).
+    pub(crate) fn of(&self, id: &str, conversation: &str) -> Option<String> {
+        self.0.lock().unwrap().get(id).filter(|k| k.conversation == conversation).and_then(|k| k.address.clone())
+    }
+
+    /// Ask `bin` for each of `sessions` (id, agent as Reason Network names it, conversation) whose
+    /// answer is older than `EVERY` or another conversation's, and forget the sessions not among
+    /// them.
+    fn refresh(&self, bin: &Path, sessions: &[(String, &'static str, String)]) {
+        self.0.lock().unwrap().retain(|id, _| sessions.iter().any(|(s, ..)| s == id));
+        for (id, agent, conversation) in sessions {
+            let fresh = self.0.lock().unwrap().get(id).is_some_and(|k| &k.conversation == conversation && k.at.elapsed() < EVERY);
+            if fresh {
+                continue;
+            }
+            // Not answered (it couldn't be run, or took too long): what was known stands.
+            let Some(address) = ask(bin, agent, conversation) else { continue };
+            self.0.lock().unwrap().insert(id.clone(), Known { conversation: conversation.clone(), address, at: Instant::now() });
+        }
+    }
+}
+
+/// Reason Network's program, where its installer puts it.
+fn binary() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".reason/bin/reason-network")
+}
+
+/// The agent as Reason Network names it, for the ones it can be asked as.
+fn agent_name(agent: &str) -> Option<&'static str> {
+    match agent.trim_end_matches("-free") {
+        "claude" => Some("claude-code"),
+        "codex" => Some("codex"),
+        _ => None,
+    }
+}
+
+/// What `s` is asked as: its agent and conversation, while it runs on this Mac.
+fn asked_as(s: &Session) -> Option<(&'static str, String)> {
+    if s.host.is_some() || s.pane.is_exited() {
+        return None;
+    }
+    let conversation = conversation(s)?;
+    Some((agent_name(&s.agent_now())?, conversation))
+}
+
+/// Its agent's conversation: its own, or that of the agent typed into its shell.
+pub(crate) fn conversation(s: &Session) -> Option<String> {
+    let own = s.agent_session.lock().unwrap().clone();
+    own.or_else(|| s.typed().map(|f| f.session_id)).filter(|c| !c.trim().is_empty())
+}
+
+/// `bin`'s answer for `agent`'s `conversation`: its address (`Some(None)`: it isn't on the
+/// network), or `None` when `bin` gave no answer. Run with nothing of dinod's environment, so it
+/// takes no other session for the one asking.
+fn ask(bin: &Path, agent: &str, conversation: &str) -> Option<Option<String>> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["who", "--json"]).env_clear().env("PATH", "/usr/bin:/bin").env("REASON_NETWORK_AGENT", agent).env("REASON_NETWORK_SESSION", conversation);
+    if let Some(home) = std::env::var_os("HOME") {
+        cmd.env("HOME", home);
+    }
+    let (ok, out) = crate::tmux::timed(&mut cmd, WAIT)?;
+    ok.then(|| address(&out)).flatten()
+}
+
+/// The address in a `who --json` answer: the one session it marks as the asker's, as
+/// `person/name@machine`, which reaches it from any machine on the network. `None` for an answer
+/// that isn't one; `Some(None)` for one that marks no session, or more than one.
+fn address(answer: &str) -> Option<Option<String>> {
+    let v: serde_json::Value = serde_json::from_str(answer).ok()?;
+    let mine: Vec<&serde_json::Value> = v["sessions"].as_array()?.iter().filter(|s| s["is_me"] == true).collect();
+    let [s] = mine[..] else { return Some(None) };
+    let (address, machine) = (s["address"].as_str().unwrap_or_default().trim(), s["machine"].as_str().unwrap_or_default().trim());
+    Some(match (address, machine) {
+        ("", _) => None,
+        (a, m) if m.is_empty() || a.contains('@') => Some(a.to_string()),
+        (a, m) => Some(format!("{a}@{m}")),
+    })
+}
+
+/// Every few seconds: ask for the sessions due (see `Addresses::refresh`), so a new session's
+/// address is there soon after it joins.
+pub(crate) fn watch(d: &Daemon) {
+    let bin = binary();
+    loop {
+        std::thread::sleep(Duration::from_secs(10));
+        if !bin.is_file() {
+            d.network.0.lock().unwrap().clear();
+            continue;
+        }
+        let live = d.sessions.lock().unwrap().clone();
+        let sessions: Vec<_> = live.iter().filter_map(|s| asked_as(s).map(|(agent, conversation)| (s.id.clone(), agent, conversation))).collect();
+        d.network.refresh(&bin, &sessions);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const ANSWER: &str = r#"{"team":"t","person":"ada","machine":"ada-mac","machines":[],"sessions":[
+        {"address":"ada/api-claude","name":"api-claude","person":"ada","machine":"ada-mac","agent":"claude-code","cwd":"/w/api","status":"busy","is_me":false},
+        {"address":"ada/api-fix-the-login","name":"api-fix-the-login","person":"ada","machine":"ada-mac","agent":"claude-code","cwd":"/w/api","status":"idle","is_me":true},
+        {"address":"bo/web-codex","name":"web-codex","person":"bo","machine":"bo-linux","agent":"codex","cwd":"/w/web","status":"idle","is_me":false}]}"#;
+
+    #[test]
+    fn the_address_is_the_marked_sessions_with_its_machine() {
+        assert_eq!(address(ANSWER), Some(Some("ada/api-fix-the-login@ada-mac".into())));
+        // No session marked (it isn't on the network), or two (never one to guess from): none.
+        assert_eq!(address(&ANSWER.replace("\"is_me\":true", "\"is_me\":false")), Some(None));
+        assert_eq!(address(&ANSWER.replace("\"is_me\":false", "\"is_me\":true")), Some(None));
+        // Not an answer (an error's text, an older build's): nothing learned.
+        assert_eq!(address("reason-network: no network joined"), None);
+        assert_eq!(address("{}"), None);
+        // One that already names its machine is left as it is.
+        assert_eq!(address(&ANSWER.replace("ada/api-fix-the-login\"", "ada/api-fix-the-login@ada-mac\"")), Some(Some("ada/api-fix-the-login@ada-mac".into())));
+    }
+
+    #[test]
+    fn only_agents_reason_network_can_be_asked_as() {
+        assert_eq!(agent_name("claude"), Some("claude-code"));
+        assert_eq!(agent_name("claude-free"), Some("claude-code"));
+        assert_eq!(agent_name("codex"), Some("codex"));
+        assert_eq!(agent_name("shell"), None);
+        assert_eq!(agent_name("pi"), None);
+    }
+
+    /// A stand-in for Reason Network's program: it answers as the real one does for the session it
+    /// is asked as, marks none for a conversation it doesn't know, fails for `down`, and writes
+    /// each question (and whether anything of the caller's environment came along) to `asked`.
+    fn stand_in(dir: &Path) -> PathBuf {
+        let bin = dir.join("reason-network");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$1 $2 $REASON_NETWORK_AGENT $REASON_NETWORK_SESSION ${{CARGO_MANIFEST_DIR:-clean}}" >> "{asked}"
+[ "$REASON_NETWORK_SESSION" = down ] && {{ echo "reason-network: can't reach the daemon" >&2; exit 1; }}
+me=false; [ "$REASON_NETWORK_AGENT:$REASON_NETWORK_SESSION" = "claude-code:conv-1" ] && me=true
+other=false; [ "$REASON_NETWORK_AGENT:$REASON_NETWORK_SESSION" = "codex:thread-2" ] && other=true
+name=api-claude; [ -f "{renamed}" ] && name=api-fix-the-login
+echo "{{\"person\":\"ada\",\"machine\":\"ada-mac\",\"sessions\":["
+echo " {{\"address\":\"ada/$name\",\"machine\":\"ada-mac\",\"agent\":\"claude-code\",\"is_me\":$me}},"
+echo " {{\"address\":\"ada/api-codex\",\"machine\":\"ada-mac\",\"agent\":\"codex\",\"is_me\":$other}}]}}"
+"#,
+            asked = dir.join("asked").display(),
+            renamed = dir.join("renamed").display(),
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[test]
+    fn each_session_is_asked_as_itself_and_again_only_when_due() {
+        let dir = std::env::temp_dir().join(format!("dino-network-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = stand_in(&dir);
+        let asked = || std::fs::read_to_string(dir.join("asked")).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
+        // "clean": nothing of dinod's own environment went along (cargo's is in this test's). An
+        // agent's variables there would make Reason Network take that agent's session for the
+        // one asking.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+
+        let known = Addresses::default();
+        let sessions = vec![
+            ("1".to_string(), "claude-code", "conv-1".to_string()),
+            ("2".to_string(), "codex", "thread-2".to_string()),
+            ("3".to_string(), "claude-code", "conv-unknown".to_string()),
+            ("4".to_string(), "claude-code", "down".to_string()),
+        ];
+        known.refresh(&bin, &sessions);
+        assert_eq!(known.of("1", "conv-1").as_deref(), Some("ada/api-claude@ada-mac"));
+        assert_eq!(known.of("2", "thread-2").as_deref(), Some("ada/api-codex@ada-mac"));
+        assert_eq!(known.of("3", "conv-unknown"), None, "not on the network");
+        assert_eq!(known.of("4", "down"), None);
+        assert_eq!(asked(), ["who --json claude-code conv-1 clean", "who --json codex thread-2 clean", "who --json claude-code conv-unknown clean", "who --json claude-code down clean"]);
+        // Another conversation in the same session (after /clear) isn't given the old one's.
+        assert_eq!(known.of("1", "conv-9"), None);
+
+        // Again at once: only the one that got no answer is asked again.
+        known.refresh(&bin, &sessions);
+        assert_eq!(asked().len(), 5);
+        assert_eq!(asked()[4], "who --json claude-code down clean");
+
+        // Due again (a minute on), and renamed meanwhile: the new address. A session gone is forgotten.
+        std::fs::write(dir.join("renamed"), "").unwrap();
+        known.0.lock().unwrap().values_mut().for_each(|k| k.at -= EVERY);
+        known.refresh(&bin, &sessions[..1]);
+        assert_eq!(known.of("1", "conv-1").as_deref(), Some("ada/api-fix-the-login@ada-mac"));
+        assert_eq!(known.of("2", "thread-2"), None);
+
+        // Reason Network failing later: the address known stands.
+        known.0.lock().unwrap().values_mut().for_each(|k| k.at -= EVERY);
+        std::fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
+        known.refresh(&bin, &sessions[..1]);
+        assert_eq!(known.of("1", "conv-1").as_deref(), Some("ada/api-fix-the-login@ada-mac"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

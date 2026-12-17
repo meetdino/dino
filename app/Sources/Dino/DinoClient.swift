@@ -71,6 +71,9 @@ struct SessionInfo: Codable, Identifiable, Equatable {
     /// The name its agent answers to when another session of that agent messages it (Claude
     /// Code's `SendMessage`), while it runs on this Mac; nil for agents that have none.
     var peer_name: String?
+    /// Where its agent is reached on Reason Network (`person/name@machine`), while this Mac has
+    /// Reason Network and the agent is on it.
+    var network_address: String?
     /// A shell's, from its shell integration: where it is now (`cwd` is where it started), and
     /// how its last command ended.
     var shell_cwd: String?

@@ -50,6 +50,7 @@ mod hidden;
 mod lid;
 mod lifecycle;
 mod mode;
+mod network;
 mod peers;
 mod preview;
 mod procs;
@@ -289,6 +290,8 @@ struct Daemon {
     /// Agent id → the models its own files list (see `watch_catalogs`).
     catalogs: RwLock<HashMap<String, Catalog>>,
     sessions: Mutex<Vec<Arc<Session>>>,
+    /// Each session's address on Reason Network, as last told (see `network`).
+    network: network::Addresses,
     worktrees: Mutex<Vec<SessionWorktree>>,
     /// Session id → the PR from its branch, as of the last poll.
     prs: Mutex<HashMap<String, ipc::PrInfo>>,
@@ -508,6 +511,10 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
                 servers::watch(&d);
             }
         });
+    }
+    {
+        let d = daemon.clone();
+        std::thread::spawn(move || network::watch(&d));
     }
     {
         let d = daemon.clone();
@@ -829,6 +836,7 @@ fn new_daemon(home: PathBuf, proxy: Proxy, launchers: Vec<LauncherInfo>) -> Arc<
         launchers: RwLock::new(launchers),
         catalogs: RwLock::default(),
         sessions: Mutex::default(),
+        network: Default::default(),
         prs: Mutex::default(),
         pr_poll: Mutex::default(),
         closing: Mutex::default(),
@@ -3134,6 +3142,7 @@ fn state(d: &Daemon) -> Response {
             let messaged_by = s.messaged_by.lock().unwrap().clone();
             let conversation = s.agent_session.lock().unwrap().clone();
             let peer_name = peer_name_of(s);
+            let network_address = network::conversation(s).and_then(|c| d.network.of(&s.id, &c));
             let shell_cwd = s.pane.shared.cwd.lock().unwrap().clone();
             let last_exit = *s.pane.shared.last_exit.lock().unwrap();
             let title = label.clone().or_else(|| agent_title(s, inside.is_some()));
@@ -3182,6 +3191,7 @@ fn state(d: &Daemon) -> Response {
                 inside,
                 conversation,
                 peer_name,
+                network_address,
                 running,
                 foreground,
                 password: s.host.is_none() && !s.pane.is_exited() && *s.pane.shared.password.lock().unwrap(),
