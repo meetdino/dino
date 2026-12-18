@@ -49,7 +49,8 @@ struct ContinueSheet: View {
         groups.flatMap { $0.id == "done" ? Array($0.items.prefix(doneShown)) : $0.items }
     }
 
-    private var selected: FoundSession? { sessions.first { $0.id == selection } }
+    /// The row selected, among those listed: dinod's, and dino's own that a search lists with them.
+    private var selected: FoundSession? { visible.first { $0.id == selection } }
 
     /// Folders with sessions, most recently used first.
     private var folders: [String] {
@@ -102,8 +103,8 @@ struct ContinueSheet: View {
                 // The list's keys, while typing.
                 .onKeyPress(.downArrow) { move(1); return .handled }
                 .onKeyPress(.upArrow) { move(-1); return .handled }
-                // Return, while typing: what the detail's button does for the one selected.
-                .onSubmit { if let f = selected, f.unsure == nil { model.openFound(f) } }
+                // Return, while typing: what the detail's first button does for the one selected.
+                .onSubmit(submit)
             Picker("Agent", selection: $agent) {
                 Text("All").tag("all")
                 Text("Claude").tag("claude")
@@ -123,6 +124,16 @@ struct ContinueSheet: View {
             .help(folder.map(shortPath) ?? "Only sessions in one folder")
         }
         .padding(.horizontal, 14).padding(.vertical, 11)
+    }
+
+    private func submit() {
+        guard let f = selected, f.unsure == nil else { return }
+        if f.source == "cloud" {
+            // Its page; bringing a web session over is the button beside it.
+            if let url = f.url.flatMap(URL.init(string:)) { NSWorkspace.shared.open(url) }
+        } else {
+            model.openFound(f)
+        }
     }
 
     /// Select the session `by` rows down the list.

@@ -77,6 +77,73 @@ private final class KeyWindow: NSWindow {
     override var canBecomeKey: Bool { true }
 }
 
+/// Keys sent to a view in a window that's never shown.
+@MainActor
+private enum Keys {
+    static func host(_ view: some View, width: CGFloat, height: CGFloat) -> NSWindow {
+        let w = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.titled], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.contentView = NSHostingView(rootView: view)
+        w.contentView?.layoutSubtreeIfNeeded()
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: w)
+        spin()
+        // (In the app the field takes the keyboard as the sheet appears; a window that was never
+        // shown doesn't get there by itself.)
+        if !(w.firstResponder is NSTextView), let field = field(in: w.contentView) { w.makeFirstResponder(field) }
+        spin(0.1)
+        return w
+    }
+
+    static func field(in view: NSView?) -> NSTextField? {
+        guard let view else { return nil }
+        if let f = view as? NSTextField, f.isEditable { return f }
+        return view.subviews.lazy.compactMap { field(in: $0) }.first
+    }
+
+    static func spin(_ seconds: TimeInterval = 0.3) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    static func press(_ w: NSWindow, _ code: UInt16, _ chars: String) {
+        let flags: NSEvent.ModifierFlags = code == 36 ? [] : [.numericPad, .function]
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!
+            w.sendEvent(e)
+        }
+        spin(0.1)
+    }
+
+    static func type(_ w: NSWindow, _ text: String) {
+        (w.firstResponder as? NSTextView)?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        spin()
+    }
+}
+
+/// ⇧⌘K's sheet: Return in its search field opens the row selected, one of dino's own too (it's
+/// listed there by a search, and isn't among what dinod found).
+@MainActor
+final class SessionBrowserKeyTests: XCTestCase {
+    /// The sheet asks dinod as it's typed in: no dino of this Mac's is asked from a test, where
+    /// that's still to be decided (`DinoEnvironment.home` is read once).
+    override class func setUp() {
+        setenv("DINO_HOME", NSTemporaryDirectory() + "dino-tests-no-dinod", 0)
+    }
+
+    func testReturnGoesToTheSessionOfDinosThatASearchSelected() throws {
+        let model = DinoModel()
+        model.sessions = sessions
+        model.selected = "s2"
+        model.showContinue = true
+        model.found = [outside("recent", "x1", "Fleet budget")]
+        let w = Keys.host(ContinueSheet().environmentObject(model), width: 1040, height: 660)
+        XCTAssertTrue(w.firstResponder is NSTextView, "the keyboard is in the search field: \(String(describing: w.firstResponder))")
+        Keys.type(w, "watcher")
+        Keys.press(w, 36, "\r")
+        XCTAssertEqual(model.selected, "s3")
+        XCTAssertFalse(model.showContinue)
+    }
+}
+
 /// The keys, in a window that's never shown: type, ↓, Return opens the row picked.
 @MainActor
 final class SessionSwitcherKeyTests: XCTestCase {
@@ -92,42 +159,12 @@ final class SessionSwitcherKeyTests: XCTestCase {
             },
             open: { [weak self] f in self?.opened.append(f) }, browse: {}, close: {}
         )
-        let w = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 440), styleMask: [.titled], backing: .buffered, defer: false)
-        w.isReleasedWhenClosed = false
-        w.contentView = NSHostingView(rootView: list)
-        w.contentView?.layoutSubtreeIfNeeded()
-        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: w)
-        spin()
-        // (In the app the field takes the keyboard as the sheet appears, as the command palette's
-        // does; a window that was never shown doesn't get there by itself.)
-        if !(w.firstResponder is NSTextView), let field = Self.field(in: w.contentView) { w.makeFirstResponder(field) }
-        spin(0.1)
-        return w
+        return Keys.host(list, width: 620, height: 440)
     }
 
-    private static func field(in view: NSView?) -> NSTextField? {
-        guard let view else { return nil }
-        if let f = view as? NSTextField, f.isEditable { return f }
-        return view.subviews.lazy.compactMap { field(in: $0) }.first
-    }
-
-    private func spin(_ seconds: TimeInterval = 0.3) {
-        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
-    }
-
-    private func key(_ w: NSWindow, _ code: UInt16, _ chars: String) {
-        let flags: NSEvent.ModifierFlags = code == 36 ? [] : [.numericPad, .function]
-        for type in [NSEvent.EventType.keyDown, .keyUp] {
-            let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!
-            w.sendEvent(e)
-        }
-        spin(0.1)
-    }
-
-    private func type(_ w: NSWindow, _ text: String) {
-        (w.firstResponder as? NSTextView)?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
-        spin()
-    }
+    private func spin(_ seconds: TimeInterval = 0.3) { Keys.spin(seconds) }
+    private func key(_ w: NSWindow, _ code: UInt16, _ chars: String) { Keys.press(w, code, chars) }
+    private func type(_ w: NSWindow, _ text: String) { Keys.type(w, text) }
 
     func testReturnOpensTheFirstSessionWithNothingTyped() throws {
         let w = window()
