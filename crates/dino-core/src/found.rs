@@ -225,10 +225,15 @@ pub fn inside(fg: u32) -> Option<FoundSession> {
             return Some(s);
         }
     }
-    // Its flags too: they say what it was started with (its mode, its model) before anything else does.
+    // Its flags too: they say what it was started with (its mode, its model) before anything else
+    // does, and the conversation it was told to open. One showing conversations that run elsewhere
+    // (see `Agent::view`) never has one of its own: the command it was typed with is what it is,
+    // kept whole.
     procs.iter().find_map(|(pid, comm, args)| {
         let a = crate::agent::all().into_iter().find(|a| a.may_be(comm))?;
-        Some(FoundSession { status: Some("starting".into()), args: a.portable_flags(args), ..by_hand(a.id(), *pid) })
+        let session_id = a.conversation_in(args).unwrap_or_default();
+        let args = a.view(args).unwrap_or_else(|| a.portable_flags(args));
+        Some(FoundSession { status: Some("starting".into()), session_id, args, ..by_hand(a.id(), *pid) })
     })
 }
 
@@ -490,6 +495,65 @@ mod tests {
         assert_eq!(f.agent, "amp");
         assert_ne!(f.pid, Some(fg), "the shell's child, not the shell");
         assert_eq!(f.args, ["-c", "read line"], "its arguments, read of the kernel");
+    }
+
+    /// Claude Code showing a background session (`claude attach <id>`) has no conversation of its
+    /// own, and the command it was typed with says which it shows: kept whole, with the id, where
+    /// its flags alone would be a new conversation when typed again. A stand-in named `claude`
+    /// (a shell, running a file named `attach` that waits), started by a shell that waits for it.
+    #[test]
+    fn inside_keeps_the_command_of_a_claude_showing_a_background_session() {
+        let dir = std::env::temp_dir().join(format!("dino-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let claude = stand_in(&dir, "claude");
+        std::fs::write(dir.join("attach"), "read line\n").unwrap();
+        let line = format!("{} attach 79c1e57a --settings /x; true", claude.display());
+        let mut sh = Command::new("/bin/sh").current_dir(&dir).arg("-c").arg(line).stdin(Stdio::piped()).spawn().unwrap();
+        let fg = sh.id();
+        let since = Instant::now();
+        let mut found = None;
+        while found.is_none() && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+            found = inside(fg);
+        }
+        for kid in crate::procinfo::children_of(fg) {
+            unsafe { libc::kill(kid as i32, libc::SIGKILL) };
+        }
+        let _ = sh.kill();
+        let _ = sh.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = found.expect("the stand-in is found");
+        assert_eq!((f.agent.as_str(), f.session_id.as_str()), ("claude", ""));
+        assert_eq!(f.args, ["attach", "79c1e57a"]);
+    }
+
+    /// Claude Code told to resume a session that runs in the background shows it as `attach` does,
+    /// with no session file of its own: the id it was typed with is its conversation. A stand-in
+    /// named `claude`, whose arguments a shell takes for its own (`-c 'read line'` first).
+    #[test]
+    fn inside_reads_the_conversation_a_claude_was_told_to_resume() {
+        let dir = std::env::temp_dir().join(format!("dino-resumed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let claude = stand_in(&dir, "claude");
+        let id = "0dd58dcd-740f-45b1-bd35-75ae38dd174f";
+        let line = format!("{} -c 'read line' claude --resume {id} --model opus; true", claude.display());
+        let mut sh = Command::new("/bin/sh").arg("-c").arg(line).stdin(Stdio::piped()).spawn().unwrap();
+        let fg = sh.id();
+        let since = Instant::now();
+        let mut found = None;
+        while found.is_none() && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+            found = inside(fg);
+        }
+        for kid in crate::procinfo::children_of(fg) {
+            unsafe { libc::kill(kid as i32, libc::SIGKILL) };
+        }
+        let _ = sh.kill();
+        let _ = sh.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = found.expect("the stand-in is found");
+        assert_eq!((f.agent.as_str(), f.session_id.as_str(), f.status.as_deref()), ("claude", id, Some("starting")));
+        assert!(f.args.ends_with(&["--model".to_string(), "opus".to_string()]) && !f.args.iter().any(|a| a == id), "{:?}", f.args);
     }
 
     /// A plain `python3` in a dino shell is no agent: Hermes runs under Python too, and is told by

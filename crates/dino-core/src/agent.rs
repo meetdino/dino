@@ -446,6 +446,24 @@ pub trait Agent: Sync {
     fn headless(&self, _args: &[String]) -> bool {
         false
     }
+    /// What's typed after its command to open again what arguments `args` opened, when that's
+    /// conversations running somewhere else shown in this terminal (Claude Code's background
+    /// sessions) and none of this process's own: the command as it was typed, with the flags that
+    /// carry over. Such a run has no conversation to resume: starting it again is typing it again.
+    fn view(&self, _args: &[String]) -> Option<Vec<String>> {
+        None
+    }
+    /// The conversation arguments `args` open (`--resume <id>`), for a process of it that has no
+    /// record of its own to say which it's on.
+    fn conversation_in(&self, _args: &[String]) -> Option<String> {
+        None
+    }
+    /// Whether a process of it names its conversation from its start (Claude Code's session file).
+    /// One typed into a shell that dino finds none for isn't on a new one, then: it's on one dino
+    /// can't tell, and starting it again without one would put an empty conversation in its place.
+    fn names_its_conversation(&self) -> bool {
+        false
+    }
     /// Its conversations on disk, but those `leave_out` says to leave out, by id and when each
     /// last changed (seconds since the epoch): running ones, and older ones than were asked for.
     /// Asked before what's costly to read, where the time is known without it.
@@ -575,10 +593,9 @@ pub(crate) struct Cli {
     pub commands: &'static [&'static str],
 }
 
-/// The prompt in `args` for an agent that takes it as its one positional argument, read as its
-/// own parser would; `None` when there's none, more than one, a subcommand, or a word after an
-/// option `cli` doesn't know (it may be that option's value).
-pub(crate) fn positional_prompt(args: &[String], cli: &Cli) -> Option<(Vec<String>, String)> {
+/// Where the words in `args` that aren't options or their values are, read as `cli`'s parser
+/// would; `None` with a word after an option `cli` doesn't know (it may be that option's value).
+fn positionals(args: &[String], cli: &Cli) -> Option<Vec<usize>> {
     let mut positional = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -608,7 +625,21 @@ pub(crate) fn positional_prompt(args: &[String], cli: &Cli) -> Option<(Vec<Strin
         }
         i += 1;
     }
-    let [at] = positional[..] else { return None };
+    Some(positional)
+}
+
+/// The subcommand `args` run, with what follows it, and the options before it; `None` when their
+/// first word isn't one of `cli`'s commands.
+pub(crate) fn command<'a>(args: &'a [String], cli: &Cli) -> Option<(&'a [String], &'a [String])> {
+    let at = *positionals(args, cli)?.first()?;
+    cli.commands.contains(&args[at].as_str()).then(|| args.split_at(at))
+}
+
+/// The prompt in `args` for an agent that takes it as its one positional argument, read as its
+/// own parser would; `None` when there's none, more than one, a subcommand, or a word after an
+/// option `cli` doesn't know (it may be that option's value).
+pub(crate) fn positional_prompt(args: &[String], cli: &Cli) -> Option<(Vec<String>, String)> {
+    let [at] = positionals(args, cli)?[..] else { return None };
     if cli.commands.contains(&args[at].as_str()) || args[at].trim().is_empty() {
         return None;
     }
@@ -732,6 +763,33 @@ mod tests {
         assert_eq!(split(agent("opencode").unwrap(), &["--prompt", "fix it", "--model", "x"]), Some((w(&["--model", "x"]), "fix it".into())));
         assert_eq!(split(agent("copilot").unwrap(), &["--model", "gpt-5.5"]), None);
         assert_eq!(split(agent("pi").unwrap(), &["fix it"]), None, "a command line dino doesn't know");
+    }
+
+    /// Claude Code showing its background sessions (`claude agents`, `claude attach <id>`) is told by
+    /// that command, wherever its options are (a dino shell's `claude` puts its hooks first), and
+    /// is typed again as it was, with the flags that carry over: its flags alone would start a new
+    /// conversation. Its other runs aren't views.
+    #[test]
+    fn claude_showing_its_background_sessions_is_a_view() {
+        let a = |v: &[&str]| strings(v);
+        let claude = agent("claude").unwrap();
+        let agents = a(&["agents", "--permission-mode", "bypassPermissions"]);
+        assert_eq!(claude.view(&a(&["--settings", "/run/53/claude-hooks.json", "agents", "--permission-mode", "bypassPermissions"])), Some(agents.clone()));
+        assert_eq!(claude.view(&agents), Some(agents), "what's kept reads as the same view");
+        assert_eq!(claude.view(&a(&["--model", "opus", "attach", "79c1e57a", "--settings=/x"])), Some(a(&["--model", "opus", "attach", "79c1e57a"])));
+        for not in [&["--permission-mode", "bypassPermissions"][..], &["fix it"], &["agents", "--json"], &["attach"], &["mcp", "list"], &["--resume", "x"], &["--unknown", "agents"], &[]] {
+            assert_eq!(claude.view(&a(not)), None, "{not:?}");
+        }
+        assert!(claude.headless(&a(&["attach", "79c1e57a"])), "nothing to take over in another terminal either");
+        // `--resume <id>` of a session running in the background shows it too, and names it.
+        let id = "0dd58dcd-740f-45b1-bd35-75ae38dd174f";
+        assert_eq!(claude.conversation_in(&a(&["--settings", "/x", "--resume", id, "--model", "opus"])).as_deref(), Some(id));
+        assert_eq!(claude.conversation_in(&a(&[&format!("--resume={id}")])).as_deref(), Some(id));
+        assert_eq!(claude.conversation_in(&a(&["--session-id", id])).as_deref(), Some(id));
+        for not in [&["--resume"][..], &["--resume", "the login bug"], &["--resume", id, "--fork-session"], &["--model", id], &[]] {
+            assert_eq!(claude.conversation_in(&a(not)), None, "{not:?}");
+        }
+        assert!(claude.names_its_conversation() && !agent("codex").unwrap().names_its_conversation());
     }
 
     #[test]
