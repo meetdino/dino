@@ -3,7 +3,7 @@
 //! to the PTY.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -65,6 +65,12 @@ fn session_members(session: u32) -> Vec<libc::pid_t> {
     dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<libc::pid_t>().ok())
         .filter(|&p| p > 0 && unsafe { libc::getsid(p) } == session as libc::pid_t && !zombie(p))
         .collect()
+}
+
+/// Stop the program `pid` runs as a terminal session's leader, and what it started there (see
+/// `stop_session`): one this process has no pane for.
+pub fn stop(pid: u32) {
+    stop_session(pid)
 }
 
 /// Hangup, then SIGTERM, then SIGKILL, each to every process left in the session, waiting up to
@@ -289,6 +295,105 @@ impl Dimensions for TermSize {
     }
 }
 
+/// Held for writing while this process hands its terminals to the dino replacing it: no pane
+/// reads its program's output meanwhile, so none of it is lost between the screen kept for the
+/// next dinod and the next dinod's first read (it waits in the kernel's buffer).
+pub static HANDOVER: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// The program of an adopted pane (see [`Pane::adopt`]): stopped by its pid.
+#[derive(Debug)]
+struct Adopted(u32);
+
+impl ChildKiller for Adopted {
+    fn kill(&mut self) -> io::Result<()> {
+        // SAFETY: a signal to a process this one started.
+        unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGHUP) };
+        Ok(())
+    }
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(Adopted(self.0))
+    }
+}
+
+/// The master of a PTY this process was handed (see [`Pane::adopt`]).
+struct AdoptedMaster(Arc<std::os::fd::OwnedFd>);
+
+/// Reads and writes of a PTY master's descriptor, shared with its `AdoptedMaster`.
+struct MasterIo(Arc<std::os::fd::OwnedFd>);
+
+impl Read for MasterIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: `buf` is ours, the descriptor open while `self` is.
+            let n = unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+}
+
+impl Write for MasterIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: as in `read`.
+            let n = unsafe { libc::write(self.0.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl MasterPty for AdoptedMaster {
+    fn resize(&self, size: PtySize) -> Result<(), anyhow::Error> {
+        use std::os::fd::AsRawFd;
+        let w = libc::winsize { ws_row: size.rows, ws_col: size.cols, ws_xpixel: size.pixel_width, ws_ypixel: size.pixel_height };
+        // SAFETY: a winsize of ours.
+        anyhow::ensure!(unsafe { libc::ioctl(self.0.as_raw_fd(), libc::TIOCSWINSZ, &w) } == 0, "{}", io::Error::last_os_error());
+        Ok(())
+    }
+    fn get_size(&self) -> Result<PtySize, anyhow::Error> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: written by the ioctl.
+        let mut w: libc::winsize = unsafe { std::mem::zeroed() };
+        anyhow::ensure!(unsafe { libc::ioctl(self.0.as_raw_fd(), libc::TIOCGWINSZ, &mut w) } == 0, "{}", io::Error::last_os_error());
+        Ok(PtySize { rows: w.ws_row, cols: w.ws_col, pixel_width: w.ws_xpixel, pixel_height: w.ws_ypixel })
+    }
+    fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, anyhow::Error> {
+        Ok(Box::new(MasterIo(self.0.clone())))
+    }
+    fn take_writer(&self) -> Result<Box<dyn Write + Send>, anyhow::Error> {
+        Ok(Box::new(MasterIo(self.0.clone())))
+    }
+    fn process_group_leader(&self) -> Option<libc::pid_t> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: asks the kernel about a descriptor of ours.
+        let p = unsafe { libc::tcgetpgrp(self.0.as_raw_fd()) };
+        (p > 0).then_some(p)
+    }
+    fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        Some(self.0.as_raw_fd())
+    }
+    fn tty_name(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
 struct PtyTransport {
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -400,7 +505,7 @@ impl Pane {
 
     /// Run a program on a local PTY. `tap` sees every chunk of raw output (dinod forwards it to
     /// attached clients), under the same lock as [`Pane::replay_then`], and an empty chunk at EOF.
-    pub fn spawn(spec: SpawnSpec, cols: u16, rows: u16, mut tap: impl FnMut(&[u8]) + Send + 'static) -> anyhow::Result<Arc<Self>> {
+    pub fn spawn(spec: SpawnSpec, cols: u16, rows: u16, tap: impl FnMut(&[u8]) + Send + 'static) -> anyhow::Result<Arc<Self>> {
         let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
         let mut cmd = CommandBuilder::new(&spec.program);
         cmd.args(&spec.args);
@@ -423,10 +528,59 @@ impl Pane {
         if let Some(pid) = child.process_id() {
             let _ = pane.pid.set(pid);
         }
-        let mut reader = pair.master.try_clone_reader()?;
+        let reader = pair.master.try_clone_reader()?;
         let fd = pair.master.as_raw_fd();
         let transport = PtyTransport { writer: Mutex::new(pair.master.take_writer()?), master: Mutex::new(pair.master), fd };
         let _ = pane.shared.transport.set(transport);
+        pane.run(reader, fd, move || child.wait().map_or(1, |s| s.exit_code()), tap)?;
+        Ok(pane)
+    }
+
+    /// Take over a program already running on a PTY this process holds the master of (`master`),
+    /// as its child `pid`: one a dinod before this one started, in the same process (it replaced
+    /// itself with this dino, see dinod's `handover`). `screen` is what its terminal showed (a
+    /// [`Pane::replay`]), fed before any of its new output is read.
+    pub fn adopt(master: std::os::fd::OwnedFd, pid: u32, cols: u16, rows: u16, screen: &[u8], tap: impl FnMut(&[u8]) + Send + 'static) -> anyhow::Result<Arc<Self>> {
+        use std::os::fd::AsRawFd;
+        let pane = Arc::new(Self::emulator(cols, rows, false));
+        pane.feed(screen);
+        pane.shared.answer_queries.store(true, Ordering::Relaxed);
+        *pane.killer.lock().unwrap() = Some(Box::new(Adopted(pid)));
+        let _ = pane.pid.set(pid);
+        let master = AdoptedMaster(Arc::new(master));
+        let reader = master.try_clone_reader()?;
+        let fd = Some(master.0.as_raw_fd());
+        let transport = PtyTransport { writer: Mutex::new(master.take_writer()?), master: Mutex::new(Box::new(master)), fd };
+        let _ = pane.shared.transport.set(transport);
+        let wait = move || {
+            let mut status = 0;
+            // SAFETY: `status` is ours; `pid` is this process's child (it kept its pid).
+            loop {
+                let got = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+                if got == pid as libc::pid_t || (got < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted) {
+                    break;
+                }
+            }
+            if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) as u32 } else { 1 }
+        };
+        pane.run(reader, fd, wait, tap)?;
+        Ok(pane)
+    }
+
+    /// The master of its PTY, for handing the terminal to the dino that replaces this process.
+    pub fn master_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.shared.transport.get()?.fd
+    }
+
+    /// The threads of a pane on a PTY: its answers, its output, its program's end.
+    fn run(
+        self: &Arc<Self>,
+        mut reader: Box<dyn Read + Send>,
+        fd: Option<std::os::fd::RawFd>,
+        wait: impl FnOnce() -> u32 + Send + 'static,
+        mut tap: impl FnMut(&[u8]) + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let pane = self;
         // Its own thread writes the answers to the program's queries, in order, waiting on room in
         // its input as long as it takes; it ends with the pane.
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -439,10 +593,23 @@ impl Pane {
             }
         })?;
 
-        let weak: Weak<Self> = Arc::downgrade(&pane);
+        let weak: Weak<Self> = Arc::downgrade(pane);
         std::thread::Builder::new().name("pty-read".into()).spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];
-            while let Ok(n) = reader.read(&mut buf) {
+            loop {
+                // Nothing is read while the terminals are handed over (see `HANDOVER`): what a
+                // read took and the emulator hasn't seen would be lost with this process's
+                // threads. So a read begins only when there's something to read, under the gate,
+                // and what it took is in the emulator before the gate is let go.
+                let gate = HANDOVER.read().unwrap();
+                if let Some(fd) = fd {
+                    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                    // SAFETY: one pollfd of ours.
+                    if unsafe { libc::poll(&mut p, 1, 100) } == 0 {
+                        continue;
+                    }
+                }
+                let Ok(n) = reader.read(&mut buf) else { break };
                 if n == 0 {
                     break;
                 }
@@ -454,6 +621,7 @@ impl Pane {
                 pane.advance(&mut term, &buf[..n]);
                 tap(&buf[..n]);
                 drop(term);
+                drop(gate);
                 // A prompt is a short write, after the program turned echo off (or on again).
                 if n < PROMPT_MAX && pane.shared.watch_password.load(Ordering::Relaxed) {
                     pane.look_for_password();
@@ -469,7 +637,7 @@ impl Pane {
         })?;
         let shared = pane.shared.clone();
         std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
-            let code = child.wait().map_or(1, |s| s.exit_code());
+            let code = wait();
             // The last screen is final once the output is read, unless something the program left
             // behind keeps the terminal open.
             let since = Instant::now();
@@ -479,7 +647,7 @@ impl Pane {
             *shared.exit_code.lock().unwrap() = Some(code);
             shared.exited.store(true, Ordering::Relaxed);
         })?;
-        Ok(pane)
+        Ok(())
     }
 
     /// A program that has already exited, its last screen restored from `replay` bytes (see
