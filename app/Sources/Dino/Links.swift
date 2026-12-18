@@ -184,7 +184,7 @@ final class LinkTerminalView: TerminalView {
     // MARK: Clear and reset (Edit menu, context menu)
 
     /// Ghostty's `clear_screen`, its ⌘K: the screen and scrollback cleared, the prompt kept.
-    /// dino's ⌘K is Continue a Session, so it's ⌥⌘K here (Edit › Clear Screen).
+    /// dino's ⌘K is Search Sessions, so it's ⌥⌘K here (Edit › Clear Screen).
     @objc func clearScreen(_: Any?) {
         terminalState?.performBindingAction("clear_screen")
     }

@@ -87,9 +87,10 @@ starts when a dino command needs it.
    with its status, and the toolbar shows its mode, model and effort.
 3. <kbd>⌘N</kbd> starts an agent in the current project, <kbd>⌥⌘N</kbd> in a new git worktree of
    its own.
-4. Agents already running in other terminals are listed under *On this Mac*. <kbd>⌘K</kbd> browses
-   them and your recent conversations; *Continue in dino* brings one over, conversation included.
-   Type there to search every session, dino's own too, by name, folder or what was said in it.
+4. <kbd>⌘K</kbd> goes to a session: type a few letters of its name, its folder or what was said
+   in it, and Return opens it. Agents already running in other terminals are listed under *On this
+   Mac*; <kbd>⇧⌘K</kbd> browses them and your past conversations, and *Continue in dino* brings
+   one over, conversation included.
 5. From any terminal, `dino . claude` starts Claude Code in that folder, in dino.
 6. Quit. Your agents keep going, and `dino ls` lists them from any terminal.
 

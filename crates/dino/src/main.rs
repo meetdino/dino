@@ -1641,7 +1641,7 @@ fn cmd_found(args: &[String]) -> anyhow::Result<()> {
         for f in cloud {
             // Not a session yet: the app's session browser lists the web's to pick from.
             let what = if f.session_id.is_empty() {
-                "To continue a web session, open the dino app and choose Session → Continue a Session… (⌘K)".into()
+                "To continue a web session, open the dino app and choose File → Continue a Session… (⇧⌘K)".into()
             } else {
                 format!("{}  {}", printable(&shown(f)), printable(&f.title))
             };

@@ -190,6 +190,8 @@ final class DinoModel: ObservableObject {
     @Published var showPR = false
     /// The command palette (⇧⌘P): every action, by name.
     @Published var showPalette = false
+    /// ⌘K: go to a session by a few letters of it (`SessionSearch`).
+    @Published var showSessionSearch = false
     /// The session the side chat is asking about.
     @Published var askingAbout: SessionInfo?
     /// The session Fork with Options… is forking.
@@ -762,7 +764,7 @@ final class DinoModel: ObservableObject {
     static let menuKeys = ((["d", "shift+d", "alt+c", "w", "k", "alt+k", "j", "o", "n", "t", "shift+n", "alt+n", "ctrl+n", "alt+shift+n",
                              "comma", ",", "shift+backspace", "s", "shift+o", "alt+p", "alt+t", "shift+p", "shift+bracket_left", "shift+[",
                              "shift+bracket_right", "shift+]", "shift+semicolon", "shift+;", "backslash", "\\", "shift+m", "shift+i",
-                             "shift+e", "alt+b", "ctrl+alt+b"]
+                             "shift+e", "alt+b", "ctrl+alt+b", "shift+k"]
         + (1 ... 9).flatMap { ["\($0)", "digit_\($0)"] })
         .map { "super+\($0)" }
         // Ctrl+Tab cycles sessions, ⌃` swaps split panes, ⌘/ lists shortcuts, ⇧⌘A archives, ⇧⌘F

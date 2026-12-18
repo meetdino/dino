@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// ⌘K. Every agent session on this Mac and in the cloud: running elsewhere, idle, done. Pick one to
+/// ⇧⌘K. Every agent session on this Mac and in the cloud: running elsewhere, idle, done. Pick one to
 /// read its conversation, then resume or move it into dino. A search looks in what was said in
 /// conversations too, and lists dino's own sessions with the rest: Return goes to one.
 struct ContinueSheet: View {
@@ -102,6 +102,8 @@ struct ContinueSheet: View {
                 // The list's keys, while typing.
                 .onKeyPress(.downArrow) { move(1); return .handled }
                 .onKeyPress(.upArrow) { move(-1); return .handled }
+                // Return, while typing: what the detail's button does for the one selected.
+                .onSubmit { if let f = selected, f.unsure == nil { model.openFound(f) } }
             Picker("Agent", selection: $agent) {
                 Text("All").tag("all")
                 Text("Claude").tag("claude")
@@ -256,18 +258,18 @@ extension ContinueSheet {
 
     /// dino's own sessions, then its archived ones, that a search for `words` lists: those with
     /// the words in what a session is searched by (`searched`: its name, folder, branch…), or
-    /// said in their conversation (`said`, by conversation id). None without words: they're in
-    /// the sidebar.
-    static func ours(words: [String], sessions: [SessionInfo], archived: [ArchivedInfo], said: [String: Said], searched: (SessionInfo) -> [String]) -> [FoundSession] {
-        guard !words.isEmpty else { return [] }
+    /// said in their conversation (`said`, by conversation id). None without words (they're in
+    /// the sidebar), or with `all`, every session.
+    static func ours(words: [String], sessions: [SessionInfo], archived: [ArchivedInfo], said: [String: Said], searched: (SessionInfo) -> [String], all: Bool = false) -> [FoundSession] {
+        guard !words.isEmpty || all else { return [] }
         let now = UInt64(Date().timeIntervalSince1970)
         func row(_ source: String, _ id: String, agent: String, conversation: String?, title: String, cwd: String?, at: UInt64) -> FoundSession {
             FoundSession(source: source, agent: agent, session_id: conversation ?? "", title: title, cwd: cwd, updated_at: at, args: [], ours: id)
         }
-        let live = sessions.filter { s in has(words, in: searched(s)) || s.conversation.map { said[$0] != nil } ?? false }.map { s in
+        let live = sessions.filter { s in (all && words.isEmpty) || has(words, in: searched(s)) || s.conversation.map { said[$0] != nil } ?? false }.map { s in
             row("dino", s.id, agent: s.inside?.agent ?? s.agent_id, conversation: s.conversation, title: s.display, cwd: s.here, at: s.output_ms_ago.map { now - min(now, $0 / 1000) } ?? 0)
         }
-        let kept = archived.filter { a in has(words, in: [a.display, a.name, a.cwd, a.branch ?? "", a.launcher]) || a.agent_session.map { said[$0] != nil } ?? false }.map { a in
+        let kept = archived.filter { a in (all && words.isEmpty) || has(words, in: [a.display, a.name, a.cwd, a.branch ?? "", a.launcher]) || a.agent_session.map { said[$0] != nil } ?? false }.map { a in
             row("archived", a.id, agent: a.agent ?? a.launcher, conversation: a.agent_session, title: a.display, cwd: a.cwd, at: a.archived_at)
         }
         return live + kept
@@ -309,6 +311,8 @@ struct FoundRow: View {
     /// Where the search's `words` were said in it, if they were.
     var said: Said?
     var words: [String] = []
+    /// Where it is, said after its folder ("not open").
+    var place: String?
 
     /// Who said it, as the row tells it.
     private var who: String {
@@ -347,6 +351,7 @@ struct FoundRow: View {
         if session.source == "cloud", let s = session.status { parts.append(s) }
         if session.unsure != nil { parts.append("can't tell which conversation") }
         if session.source == "archived" { parts.append("archived") }
+        if let place { parts.append(place) }
         return parts.joined(separator: " · ")
     }
 }
