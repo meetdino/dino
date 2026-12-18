@@ -7310,6 +7310,91 @@ while (sysread(STDIN, my $c, 1)) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Claude Code showing a background session in a dino shell (`claude attach <id>`, `claude
+    /// agents`) has no conversation of its own: the session runs in Claude Code's own service and
+    /// goes on when dinod stops. It's kept as the command it was typed with, and dinod restarting
+    /// types that again; its flags alone, as dino kept it before, would be a new, empty
+    /// conversation in its place. A Claude dino finds no conversation for, and that isn't such a
+    /// view, isn't started again at all: its shell comes back a shell, and says so.
+    #[test]
+    fn a_claude_showing_a_background_session_is_typed_again_as_it_was_and_never_as_an_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("typed-claude-view");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("cmd")).unwrap();
+        // Goes by `claude` with the arguments it was typed with (but a dino shell's hooks), until
+        // ⌃C: a shell running the file its command names, which waits.
+        let script = format!("#!/bin/bash\n[ \"$1\" = --settings ] && shift 2\necho \"$*\" >> '{}'\ncd '{}' && exec -a claude /bin/sh \"$@\"\n", dir.join("runs").display(), dir.join("cmd").display());
+        std::fs::write(dir.join("bin/claude"), script).unwrap();
+        std::fs::set_permissions(dir.join("bin/claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("cmd/attach"), "read line\n").unwrap();
+        let path = format!("PATH='{}':\"$PATH\"; export PATH\r", dir.join("bin").display());
+        let runs = || std::fs::read_to_string(dir.join("runs")).unwrap_or_default();
+        let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let d = shell_daemon();
+        let id = own_shell(&d, "9611", &dir);
+        let s = session(&d, &id);
+        s.pane.write(path.clone().into_bytes());
+        s.pane.write(b"claude attach 79c1e57a\r".to_vec());
+        wait_for("it as the shell's agent", || {
+            watch_shells(&d);
+            s.typed().is_some_and(|f| f.agent == "claude" && f.pid.is_some())
+        });
+        let first = s.typed().and_then(|f| f.pid).unwrap();
+        let first_started = dino_core::procinfo::process(first).unwrap().started_us;
+        assert_eq!(s.typed().unwrap().args, ["attach", "79c1e57a"], "what it shows, not its flags alone");
+
+        // Saved with no conversation, and typed again as it was.
+        let saved = snapshot(&d, &s);
+        let t = saved.typed.clone().unwrap();
+        assert_eq!((t.agent.as_str(), t.conversation.as_deref()), ("claude", None));
+        assert_eq!(typed::command_line(&d, &t).as_deref(), Some("claude attach 79c1e57a"));
+        let agents = typed::Typed { args: words(&["agents", "--permission-mode", "bypassPermissions"]), ..t.clone() };
+        assert_eq!(typed::command_line(&d, &agents).as_deref(), Some("claude agents --permission-mode bypassPermissions"));
+        // As dino kept such a view before (its flags, no conversation), and any Claude it finds no
+        // conversation for: no line to type, where `claude --permission-mode bypassPermissions`
+        // started an empty one.
+        let lost = typed::Typed { args: words(&["--permission-mode", "bypassPermissions"]), ..t.clone() };
+        assert_eq!(typed::command_line(&d, &lost), None);
+
+        // Another model chosen in dino: nothing of it is typed again, where its flags would be.
+        let other = Controls { model: Some("opus".into()), ..mode::current(&d, &s) };
+        assert!(typed::restart(&d, &s, other).unwrap_err().to_string().contains("runs in the background"));
+        assert_eq!((runs().lines().count(), s.typed().and_then(|f| f.pid)), (1, Some(first)));
+
+        // dinod restarts: the view is typed again in its shell.
+        save_live_screens(&d, true);
+        kill(&d, &id);
+        wait_for("it gone with its shell", || !dino_core::procinfo::alive(first, first_started));
+        let d2 = restarted(&d);
+        spawn(&d2, Launch { restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) }).unwrap();
+        let back = session(&d2, &id);
+        back.pane.write(path.into_bytes());
+        wait_for("it typed again after the restart", || {
+            watch_shells(&d2);
+            runs().lines().count() == 2 && back.typed().is_some_and(|f| f.pid.is_some())
+        });
+        assert_eq!(runs().lines().nth(1), Some("attach 79c1e57a"));
+        assert_eq!(back.typed().unwrap().args, ["attach", "79c1e57a"]);
+        assert_eq!(*back.agent_session.lock().unwrap(), None, "no conversation of its own");
+        let second = back.typed().and_then(|f| f.pid).unwrap();
+        let second_started = dino_core::procinfo::process(second).unwrap().started_us;
+
+        // One dino couldn't tell the conversation of: nothing is typed, and its terminal says so.
+        kill(&d2, &id);
+        wait_for("it gone with its shell", || !dino_core::procinfo::alive(second, second_started));
+        let d3 = restarted(&d2);
+        let saved = SavedSession { typed: Some(lost), ..saved };
+        spawn(&d3, Launch { restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) }).unwrap();
+        let back = session(&d3, &id);
+        assert!(back.typed().is_none(), "a plain shell: no agent on its way");
+        assert!(back.pane.text(0).contains("claude was running here; dino didn't start it again: it found no conversation of its to resume"), "{}", back.pane.text(0));
+        assert_eq!(runs().lines().count(), 2);
+        kill(&d3, &id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Claude typed through the shell's `claude` (its hooks to this session among its flags) reports
     /// its turns from its start, as one dino started does; typed past it (`command claude`), it
     /// doesn't, and a call that fails shows as it would for any agent without hooks.

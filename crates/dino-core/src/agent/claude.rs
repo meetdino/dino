@@ -430,6 +430,44 @@ impl Agent for Claude {
         Some(session_file(pid)?["status"].as_str()? == "busy")
     }
 
+    // `agents` (the list of its background sessions, one of them opened from it) and `attach <id>`:
+    // the conversation runs in Claude Code's own background service and goes on when this process
+    // ends, which writes no session file (2.1.352). `agents --json` prints and exits.
+    fn view(&self, args: &[String]) -> Option<Vec<String>> {
+        let (before, command) = super::command(args, &CLI)?;
+        let named = match command[0].as_str() {
+            "agents" if !command.iter().any(|a| a == "--json") => 1,
+            "attach" if command.get(1).is_some_and(|id| !id.starts_with('-')) => 2,
+            _ => return None,
+        };
+        Some([self.portable_flags(before), command[..named].to_vec(), self.portable_flags(&command[named..])].concat())
+    }
+
+    // `--resume <id>` (and `--session-id <id>`) by its id; a name or a search isn't one, and
+    // `--fork-session` makes a copy under another. `--resume` of a session running in the
+    // background can show that one as `attach` does, with no session file of this process's
+    // (2.1.352; with it open elsewhere it says to `attach`, and exits).
+    fn conversation_in(&self, args: &[String]) -> Option<String> {
+        if args.iter().any(|a| a == "--fork-session") {
+            return None;
+        }
+        let id = |a: &str| a.len() == 36 && a.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() });
+        let flags = ["--resume", "-r", "--session-id"];
+        args.iter().enumerate().find_map(|(i, a)| {
+            match a.split_once('=') {
+                Some((flag, value)) if flags.contains(&flag) => Some(value.to_string()),
+                None if flags.contains(&a.as_str()) => args.get(i + 1).cloned(),
+                _ => None,
+            }
+            .filter(|v| id(v))
+        })
+    }
+
+    // `~/.claude/sessions/<pid>.json` has it a moment after it starts, before anything is said.
+    fn names_its_conversation(&self) -> bool {
+        true
+    }
+
     fn portable_flags(&self, args: &[String]) -> Vec<String> {
         found::drop_flags(
             args,
@@ -484,6 +522,7 @@ impl Agent for Claude {
             &["-p", "--print", "--output-format", "--input-format", "--sdk-url"],
             &[
                 "agents",
+                "attach",
                 "auth",
                 "auto-mode",
                 "doctor",

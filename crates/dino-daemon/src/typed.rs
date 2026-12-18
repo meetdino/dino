@@ -129,18 +129,32 @@ pub(crate) fn saved(d: &Daemon, s: &Session) -> Option<Typed> {
     Some(Typed { conversation, controls: mode::current(d, s), cwd: f.cwd.clone(), title: f.title.clone(), args: f.args, agent: f.agent })
 }
 
+/// `t` was on a conversation dino couldn't tell: its agent names its own from its start, and none
+/// was found for it (a run of it that isn't a conversation, a record dino can't read). Typed
+/// again without one it would be a new, empty conversation where the one it was on had been.
+fn lost(t: &Typed) -> bool {
+    t.conversation.is_none() && agent(&t.agent).is_some_and(|a| a.names_its_conversation() && a.view(&t.args).is_none())
+}
+
 /// What starts `t` at a shell's prompt, as a person would type it: its command, the flags it was
 /// typed with (a prompt among them was its first message, given once) and its controls, on its
-/// conversation.
+/// conversation. One showing conversations that run elsewhere (see `Agent::view`) is typed as it
+/// was: nothing of it is this shell's to resume or to set. None for one that's `lost`.
 pub(crate) fn command_line(d: &Daemon, t: &Typed) -> Option<String> {
     let a = agent(&t.agent)?;
     let bin = dino_core::KNOWN_AGENTS.iter().find(|k| k.id == t.agent)?.bin;
+    let line = |words: Vec<String>| std::iter::once(bin.to_string()).chain(words).map(|w| dino_core::ssh::quote(&w)).collect::<Vec<_>>().join(" ");
+    if let Some(view) = a.view(&t.args) {
+        return Some(line(view));
+    }
+    if lost(t) {
+        return None;
+    }
     let args = a.launch_prompt(&t.args).map_or_else(|| t.args.clone(), |(rest, _)| rest);
     let args = controls::without(&t.agent, &args, &t.controls);
     let (before, after) = t.conversation.as_deref().map(|c| a.resume_args(c)).unwrap_or_default();
     let set = controls::args(&t.agent, &t.controls, &d.knobs(&t.agent, true));
-    let words: Vec<String> = std::iter::once(bin.to_string()).chain(before).chain(args).chain(set).chain(after).collect();
-    Some(words.iter().map(|w| dino_core::ssh::quote(w)).collect::<Vec<_>>().join(" "))
+    Some(line(before.into_iter().chain(args).chain(set).chain(after).collect()))
 }
 
 /// `s`'s agent until `t` is back in its shell, `quitting` (the process it was) gone: shown as
@@ -174,6 +188,8 @@ pub(crate) fn restart(d: &Daemon, s: &Arc<Session>, controls: Controls) -> anyho
     let f = s.typed().ok_or_else(|| anyhow::anyhow!("no agent is running in {}", s.name))?;
     let pid = f.pid.ok_or_else(|| anyhow::anyhow!("{} is starting again already", s.name))?;
     let mut t = saved(d, s).ok_or_else(|| anyhow::anyhow!("no agent is running in {}", s.name))?;
+    // Typed again it would be as it is: what it shows runs elsewhere, with what it was started with.
+    anyhow::ensure!(agent(&t.agent).is_none_or(|a| a.view(&t.args).is_none()), "{} shows a session that runs in the background: change it there", s.name);
     if t.controls.model != controls.model {
         d.proxy.stats.reset_context(&s.id);
     }
@@ -197,6 +213,12 @@ pub(crate) fn restart(d: &Daemon, s: &Arc<Session>, controls: Controls) -> anyho
 /// Start `t` again in shell `s`, just started on dinod's restart or an unarchive: its line typed at
 /// the shell's first prompt (the screen from before shows ones of the shell before it).
 pub(crate) fn resume(d: &Daemon, s: &Arc<Session>, t: Typed) {
+    if lost(&t) {
+        // Said in its terminal, under what it showed; its shell stays a shell.
+        s.pane.feed(format!("\x1b[2m-- {} was running here; dino didn't start it again: it found no conversation of its to resume --\x1b[0m\r\n", t.agent).as_bytes());
+        eprintln!("{} dinod: session {}: {} isn't started again in its shell: dino found no conversation of its to resume", super::stamp(), s.id, t.agent);
+        return;
+    }
     let Some(line) = command_line(d, &t) else { return };
     *s.agent_session.lock().unwrap() = t.conversation.clone();
     if followed(&Settings::load(), &s.id) {
