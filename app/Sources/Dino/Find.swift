@@ -263,7 +263,7 @@ private struct FindButtonStyle: ButtonStyle {
 }
 
 /// Edit's items for the pane with the keyboard, or the selected session's: Clear, Reset Terminal
-/// and Ghostty's Find menu. Ghostty's ⌘K clears; dino's ⌘K is Continue a Session, so Clear is ⌥⌘K
+/// and Ghostty's Find menu. Ghostty's ⌘K clears; dino's ⌘K is Search Sessions, so Clear is ⌥⌘K
 /// (Terminal's key for clearing the scrollback). ⌘J and ⇧⌘F are dino's too (Jump to Session
 /// Needing You, Find Sessions), so Hide Find Bar and Jump to Selection have no key: Esc hides.
 struct TerminalEditItems: View {

@@ -27,7 +27,7 @@ struct WelcomeCard: View {
     @State private var away = false
     /// Taken down for a quit (DinoApplication), not closed: unseen, it's there at the next launch.
     @State private var quitting = false
-    /// ⌘K's sheet, once this one is down: two sheets can't show at once.
+    /// ⇧⌘K's sheet, once this one is down: two sheets can't show at once.
     @State private var continueAfter = false
 
     /// The ones dino works with best, in this order.
@@ -322,11 +322,11 @@ struct WelcomeCard: View {
         }
     }
 
-    /// ⌘K: every agent already running in another terminal and every past conversation, to
+    /// ⇧⌘K: every agent already running in another terminal and every past conversation, to
     /// continue in dino.
     private var continueRow: some View {
         HStack(alignment: .firstTextBaseline) {
-            row("arrow.uturn.forward", "Press ⌘K to continue any conversation in dino: agents running in your other terminals and every past one.")
+            row("arrow.uturn.forward", "Press ⌘K to go to any session by a few letters of it. ⇧⌘K continues any conversation in dino: agents running in your other terminals and every past one.")
             Spacer(minLength: 8)
             Button("Continue a Session…") {
                 continueAfter = true

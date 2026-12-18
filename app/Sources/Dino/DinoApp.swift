@@ -104,11 +104,13 @@ struct DinoApp: App {
                     .keyboardShortcut("o")
                 Button("Open File…") { model.chooseFile() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
+                Button(SessionSearch.title) { model.showSessionSearch = true }
+                    .keyboardShortcut("k")
                 Button("Continue a Session…") {
                     model.loadFound()
                     model.showContinue = true
                 }
-                .keyboardShortcut("k")
+                .keyboardShortcut("k", modifiers: [.command, .shift])
             }
             // ⌘W closes the innermost thing (a pane, then a side pane, then the tab). ⌘\ (Claude
             // desktop's Close Pane) is a key of its own: `AppDelegate.desktopKey`.
@@ -299,10 +301,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if e.window is QuickPanel { return QuickTerminal.shared.key(e) ? nil : e }
             // Esc closes the toolbar's pickers wherever the keyboard is: their rows are buttons,
             // which don't take Esc themselves.
-            if e.keyCode == 53, let model = self?.model, model.controlPicker != nil || model.showPR || model.showPalette {
+            if e.keyCode == 53, let model = self?.model, model.controlPicker != nil || model.showPR || model.showPalette || model.showSessionSearch {
                 model.controlPicker = nil
                 model.showPR = false
                 model.showPalette = false
+                model.showSessionSearch = false
                 return nil
             }
             guard let model = self?.model, let w = e.window, !(w is NSPanel), w.attachedSheet == nil,
@@ -536,6 +539,7 @@ struct ContentView: View {
         .sheet(isPresented: $model.showNewProject) { NewProjectSheet() }
         .sheet(isPresented: $model.showShortcuts) { ShortcutSheet() }
         .sheet(isPresented: $model.showPalette) { CommandPalette() }
+        .sheet(isPresented: $model.showSessionSearch) { SessionSearch() }
         .sheet(item: $model.askingAbout) { AskSheet(session: $0) }
         .sheet(item: $model.forking) { ForkSheet(session: $0) }
         .sheet(item: $model.editingTask) { ScheduleSheet(task: $0) }
