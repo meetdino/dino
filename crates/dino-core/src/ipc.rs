@@ -223,6 +223,13 @@ pub enum Request {
         prompt: Option<String>,
     },
     Shutdown,
+    /// Replace dinod with the dino at `exe` (its own path when none: a newer dino put there), in
+    /// place: its sessions' programs go on running, their terminals and the proxy's port handed
+    /// to it. Answers `Ok` before it does.
+    Handover {
+        #[serde(default)]
+        exe: Option<String>,
+    },
     /// Which dino this dinod is, and any newer one it installed that it starts once sessions are idle.
     Version,
     /// Agent sessions outside dino that it can continue. `cloud` also asks providers (slower);

@@ -210,6 +210,11 @@ fn dino() -> anyhow::Result<()> {
     }
     match cli.first().map(String::as_str) {
         Some("daemon") => return dino_daemon::run(BUILD),
+        // The form of the record a dinod hands the dino replacing it in place (asked by that dinod).
+        Some("handover-format") => {
+            println!("{}", dino_daemon::HANDOVER_FORMAT);
+            return Ok(());
+        }
         Some("lid-watchdog") => {
             dino_daemon::lid_watchdog(cli.get(1).and_then(|p| p.parse().ok()).unwrap_or(0));
             return Ok(());

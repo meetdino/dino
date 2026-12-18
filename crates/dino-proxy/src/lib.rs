@@ -708,6 +708,18 @@ pub struct Proxy {
     remote: Arc<RwLock<HashMap<String, String>>>,
     state: AppState,
     runtime: tokio::runtime::Handle,
+    /// Its two listening sockets again (the API's, the remote hooks'), to hand to the dino that
+    /// replaces this process (see `Carried`).
+    listeners: (std::net::TcpListener, std::net::TcpListener),
+}
+
+/// What a proxy takes over from the one before it in this process (dinod replaced itself with a
+/// newer dino): its listening sockets and its secret, so the agents still running, whose
+/// environments name that port and secret, go on reaching it.
+pub struct Carried {
+    pub listener: std::net::TcpListener,
+    pub remote: std::net::TcpListener,
+    pub secret: String,
 }
 
 /// The hook-only listener's state: which tokens stand for which sessions.
@@ -721,13 +733,20 @@ impl Proxy {
     /// Start on a random localhost port, on its own runtime thread.
     /// `keys` are provider credentials dino itself uses (e.g. `NVIDIA_API_KEY` for the free tier).
     pub fn start(keys: HashMap<String, String>) -> anyhow::Result<Self> {
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        Self::start_on(keys, None)
+    }
+
+    /// `start`, on the sockets and with the secret of the proxy before it (see `Carried`).
+    pub fn start_on(keys: HashMap<String, String>, carried: Option<Carried>) -> anyhow::Result<Self> {
+        let (std_listener, remote_listener, secret) = match carried {
+            Some(c) => (c.listener, c.remote, c.secret),
+            None => (std::net::TcpListener::bind("127.0.0.1:0")?, std::net::TcpListener::bind("127.0.0.1:0")?, random_secret()?),
+        };
         std_listener.set_nonblocking(true)?;
         let port = std_listener.local_addr()?.port();
-        let secret = random_secret()?;
         let root = format!("http://127.0.0.1:{port}/k/{secret}");
-        let remote_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         remote_listener.set_nonblocking(true)?;
+        let listeners = (std_listener.try_clone()?, remote_listener.try_clone()?);
         let remote_port = remote_listener.local_addr()?.port();
         let remote: Arc<RwLock<HashMap<String, String>>> = Arc::default();
         let stats = Arc::new(Stats::default());
@@ -781,7 +800,12 @@ impl Proxy {
             });
         })?;
         let runtime = handle_rx.recv()?;
-        Ok(Self { port, root, secret, stats, keys, budget, remote_port, remote, state: kept, runtime })
+        Ok(Self { port, root, secret, stats, keys, budget, remote_port, remote, state: kept, runtime, listeners })
+    }
+
+    /// Its listening sockets (the API's, the remote hooks'), for `Carried`.
+    pub fn listeners(&self) -> (&std::net::TcpListener, &std::net::TcpListener) {
+        (&self.listeners.0, &self.listeners.1)
     }
 
     /// Find the free tier's models and keep them current, remembering what was learned in `cache`.
