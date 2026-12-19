@@ -45,6 +45,8 @@ mod fork;
 #[cfg_attr(target_os = "linux", path = "inotify.rs")]
 mod fsevents;
 mod github;
+mod handover;
+pub use handover::FORMAT as HANDOVER_FORMAT;
 mod gitstate;
 mod hidden;
 #[cfg_attr(target_os = "linux", path = "lid_linux.rs")]
@@ -406,12 +408,25 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
         }
     }
     let path = ipc::socket_path();
+    // Started over the dinod before it, in its process: its socket, its lock and its proxy's
+    // sockets are this one's already (see `handover`).
+    let mut carried = handover::begin();
     // Held while dinod runs: no second one takes the socket over.
-    let _lock = claim_socket(&path)?;
+    let (_lock, listener) = match carried.as_mut() {
+        Some(c) => (c.lock.try_clone()?, c.socket.try_clone()?),
+        None => {
+            let lock = claim_socket(&path)?;
+            let listener = UnixListener::bind(&path)?;
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            (lock, listener)
+        }
+    };
+    {
+        use std::os::fd::AsRawFd;
+        *handover::OWN.lock().unwrap() = Some((listener.as_raw_fd(), _lock.as_raw_fd()));
+    }
     // Running: a stop from now on is either asked for (marked again then) or a crash.
     let _ = std::fs::remove_file(stopped_mark());
-    let listener = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     let home = dino_core::config_dir();
     let saved = load_saved(&home);
 
@@ -422,15 +437,20 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
     let keys = load_keys();
     let free_tier = free_tier(&keys);
     let plans = providers::plan_routes(&keys);
-    let proxy = start_proxy(keys)?;
+    let proxy = start_proxy(keys, carried.as_mut().and_then(|c| c.proxy.take()))?;
+    drop(carried);
     proxy.set_plans(plans);
     proxy.set_budget(Settings::load().policies.session_token_budget);
     proxy.set_free_models(Settings::load().experimental.free_models);
     proxy.keep_free_models(dino_core::config_dir().join("free-models.json"));
     let daemon = new_daemon(home, proxy, launchers(free_tier));
-    // Before sessions restart, so they get the efforts their models take.
+    // Before sessions restart, so they get the efforts their models take. Taken over from the
+    // dinod before, theirs are running: read once dinod answers (asking Claude takes a second or two).
     let mut stamps = CatalogStamps::new();
-    read_catalogs(&daemon, &mut stamps, true);
+    let taken_over = handover::carried();
+    if !taken_over {
+        read_catalogs(&daemon, &mut stamps, true);
+    }
     // What the sessions before left running, looked at before they come back.
     let leftovers = {
         let ids: Vec<String> = saved.iter().map(|s| s.id.clone()).collect();
@@ -439,10 +459,23 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
             known.extend([w.path.clone(), w.repo.clone()]);
         }
         known.retain(|k| k.is_absolute() && k.parent().is_some());
-        procs::settle(&daemon.home, &ids, &known)
+        // Taken over from the dinod before: what its sessions run is still theirs, in their
+        // terminals, and nothing is left over.
+        if handover::carried() { vec![] } else { procs::settle(&daemon.home, &ids, &known) }
     };
     *daemon.leftovers.lock().unwrap() = leftovers;
     restore(&daemon, saved);
+    // Closed in the dinod before with time left to undo it: closed here for as long, where it was.
+    for c in handover::closed() {
+        let id = c.session.id.clone();
+        if spawn(&daemon, Launch { restore: Some(c.session.clone()), ..Launch::new(&c.session.launcher, c.session.args.clone(), Some(c.session.cwd.clone())) }).is_ok()
+            && close(&daemon, &id, c.left_ms.max(1))
+            && let Some(closed) = daemon.closed.lock().unwrap().iter_mut().find(|k| k.session.id == id)
+        {
+            closed.at = c.at;
+        }
+    }
+    handover::settle(&daemon.home);
     lid::start(daemon.clone());
     subtoken::start();
     claude_accounts::start(&daemon);
@@ -483,7 +516,12 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
     }
     {
         let d = daemon.clone();
-        std::thread::spawn(move || watch_catalogs(&d, stamps));
+        std::thread::spawn(move || {
+            if taken_over {
+                read_catalogs(&d, &mut stamps, true);
+            }
+            watch_catalogs(&d, stamps)
+        });
     }
     {
         let d = daemon.clone();
@@ -591,6 +629,7 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
     let by = LAUNCHD_LABEL.get().map(|l| format!(", {manager}'s {l}")).unwrap_or_default();
     let build = BUILD.get().cloned().flatten().map(|b| format!(" ({b})")).unwrap_or_default();
     eprintln!("{} dinod {}{build} listening on {} (pid {}{by})", stamp(), env!("CARGO_PKG_VERSION"), path.display(), std::process::id());
+    handover::serving();
     for stream in listener.incoming().flatten() {
         // Another user's process is hung up on, whatever the socket's permissions let through.
         if !same_user(&stream) {
@@ -893,8 +932,8 @@ fn save_chatgpt(d: &Daemon, t: &chatgpt::Tokens) -> anyhow::Result<()> {
 
 /// dinod's proxy, with `keys` and your other Claude accounts' tokens (from the Keychain, in memory
 /// only), their names, and the one chosen for Claude Code's calls to go to first.
-fn start_proxy(keys: HashMap<String, String>) -> anyhow::Result<Proxy> {
-    let proxy = Proxy::start(dino_core::account_store::with_accounts(keys))?;
+fn start_proxy(keys: HashMap<String, String>, carried: Option<dino_proxy::Carried>) -> anyhow::Result<Proxy> {
+    let proxy = Proxy::start_on(dino_core::account_store::with_accounts(keys), carried)?;
     proxy.set_account_names(claude_accounts::proxy_names());
     proxy.set_chosen_account(claude_accounts::chosen_token().as_deref());
     Ok(proxy)
@@ -1838,8 +1877,20 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             | Request::Storage
             | Request::RemoveStored { .. }
             | Request::FreeUpSpace) => lifecycle::serve(d, req),
+            // Answered only when it couldn't: its end of the connection closes as it becomes that dino.
+            Request::Handover { exe } => {
+                let exe = exe.map(PathBuf::from).or_else(|| std::env::current_exe().ok()).unwrap_or_default();
+                eprintln!("{} dinod asked by {} to become {}", stamp(), peer(&stream), exe.display());
+                let ending = handover::ENDING.lock().unwrap();
+                let e = handover::go(d, &exe);
+                drop(ending);
+                eprintln!("{} dinod goes on as it was: {e:#}", stamp());
+                Response::Error { message: format!("{e:#}") }
+            }
             Request::Shutdown => {
                 eprintln!("{} dinod stopping: asked to by {}", stamp(), peer(&stream));
+                handover::STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ending = handover::ENDING.lock().unwrap();
                 ipc::write_json(&mut stream, &Response::Ok)?;
                 stop_all(d);
                 std::process::exit(0);
@@ -1990,22 +2041,26 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     {
         anyhow::bail!("its conversation is running in {} already", other.name);
     }
-    // An ended one isn't started again yet, but its conversation is still read: where its Claude keeps it.
-    if let Some(r) = ended.filter(|_| host.is_none()) {
+    // Its program still running, handed over by the dinod before this one (see `handover`): its
+    // terminal is taken over as it is, and nothing is started.
+    let handed = restore.as_ref().filter(|r| !r.ended).and_then(|r| handover::take(&r.id));
+    // Not started here, but its conversation is still read: where its Claude keeps it.
+    if let Some(r) = restore.as_ref().filter(|r| host.is_none() && (r.ended || handed.is_some())) {
         session_claude_config(&repo_env(&settings, Path::new(&r.cwd)), &r.account);
     }
     // An agent that takes no first message on its command line (Kimi Code, Amp) gets it typed in,
     // once it's ready for one.
     let typed_prompt = prompt.clone().filter(|p| ended.is_none() && prompt_args(&l.agent_id, p.clone()).is_empty());
-    let (spec, cwd, server, reach) = match &host {
+    let (spec, cwd, server, reach) = match (&handed, &host) {
+        (Some((t, ..)), _) => (None, t.cwd.clone(), t.server.clone(), t.reach.clone()),
         _ if ended.is_some() => (None, PathBuf::from(ended.map(|r| r.cwd.clone()).unwrap_or_default()), None, vec![]),
-        Some(host) => {
+        (_, Some(host)) => {
             let folder = cwd.filter(|c| !c.is_empty()).or_else(|| settings.ssh.get(host).map(|h| h.folder.clone())).filter(|f| !f.is_empty());
             let folder = folder.unwrap_or_else(|| "~".into());
             let restoring = restore.is_some();
             (Some(remote_spec(d, &settings, &l, host, &folder, &id, &mut agent_session, restoring, &controls, &args, prompt)?), PathBuf::from(folder), None, vec![])
         }
-        None => {
+        (_, None) => {
             let (spec, cwd, server, reach) = local_spec(d, &settings, &l, cwd, &id, &mut agent_session, restore.as_ref(), &controls, &args, prompt, route.as_ref());
             (Some(spec), cwd, server, reach)
         }
@@ -2052,16 +2107,22 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         // An empty chunk means EOF; it's forwarded so clients learn the session ended.
         subs.lock().unwrap().retain(|(_, tx)| tx.send(bytes.to_vec()).is_ok());
     };
-    let pane = match spec {
-        Some(spec) => {
+    let adopted = handed.is_some();
+    let pane = match (handed, spec) {
+        (Some((t, master, pane)), _) => {
+            pane.adopt(master, t.pid, tap)?;
+            pane
+        }
+        (None, Some(spec)) => {
             #[cfg(test)]
             tests::away_from_your_home(&spec.env);
             Pane::spawn(spec, cols.max(20), rows.max(5), tap)?
         }
-        None => Pane::ended(&load_screen(&d.home, &id), cols.max(20), rows.max(5), ended.and_then(|r| r.exit_code)),
+        (None, None) => Pane::ended(&load_screen(&d.home, &id), cols.max(20), rows.max(5), ended.and_then(|r| r.exit_code)),
     };
     // Resumed after dinod stopped or crashed: what its pane showed then, above the agent's resume.
     if restore.is_some()
+        && !adopted
         && !pane.is_exited()
         && let Some(before) = std::fs::read(live_screens_dir(&d.home).join(&id)).ok().filter(|b| !b.is_empty())
     {
@@ -2148,8 +2209,9 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     drop(starting);
     if let Some(s) = session {
         // A shell's agent typed there, running as it was saved: started there again.
-        let typed = restore.as_ref().and_then(|r| r.typed.clone()).filter(|_| s.agent_id == "shell" && s.host.is_none() && !s.pane.is_exited());
-        if restore.is_some() {
+        // (One handed over is still running there: found again as one typed there is.)
+        let typed = restore.as_ref().and_then(|r| r.typed.clone()).filter(|_| !adopted && s.agent_id == "shell" && s.host.is_none() && !s.pane.is_exited());
+        if restore.is_some() && !adopted {
             let conversation = typed.as_ref().and_then(|t| t.conversation.clone()).or_else(|| s.agent_session.lock().unwrap().clone());
             stats::seed(d, &s.id, None, s.started_at, conversation.as_deref());
         }
@@ -3273,19 +3335,6 @@ fn stop_all(d: &Daemon) {
     let _ = std::fs::remove_file(ipc::socket_path());
 }
 
-/// Restart into `exe` (a newer dino put in its place): stop as `dino stop` does, and have a
-/// detached `dino ping` start the new dinod once this one is gone and its lock is free.
-fn restart_into(d: &Daemon, exe: &Path) -> ! {
-    eprintln!("{} dinod restarting into the new dino", stamp());
-    stop_all(d);
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.arg("-c").arg("sleep 1; exec \"$0\" ping").arg(exe);
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let _ = cmd.spawn();
-    std::process::exit(0);
-}
-
 /// How often a `StateChange` looks at the state, and how long it waits with nothing new.
 const STATE_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 const STATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -3686,7 +3735,9 @@ fn restore(d: &Daemon, saved: Vec<SavedSession>) {
     let saved = one_per_conversation(saved);
     // Their usage so far, for their meters (see `spawn`), read for all of them at once: the
     // conversation a shell's typed agent is on, else its own.
-    stats::read_ahead(&saved.iter().map(|s| (s.id.clone(), s.started_at, s.typed.as_ref().and_then(|t| t.conversation.clone()).or_else(|| s.agent_session.clone()))).collect::<Vec<_>>());
+    // (Not of those handed over by the dinod before: the proxy's count of them came along.)
+    let resumed = saved.iter().filter(|s| !handover::has(&s.id));
+    stats::read_ahead(&resumed.map(|s| (s.id.clone(), s.started_at, s.typed.as_ref().and_then(|t| t.conversation.clone()).or_else(|| s.agent_session.clone()))).collect::<Vec<_>>());
     for s in saved {
         if let Err(e) = spawn(d, Launch { restore: Some(s.clone()), ..Launch::new(&s.launcher, s.args.clone(), Some(s.cwd.clone())) }) {
             eprintln!("restore {} ({}): {e}", s.id, s.name);
@@ -4351,6 +4402,8 @@ struct Closed {
     at: usize,
     /// Which close this is: a timer left from one undone doesn't end the next.
     close: u64,
+    /// When it ends for good.
+    until: Instant,
 }
 
 /// Close session `id` for everyone, as `kill` does, but keep its program and screen unseen for
@@ -4370,7 +4423,7 @@ fn close(d: &Arc<Daemon>, id: &str, undo_ms: u64) -> bool {
     }
     static CLOSES: AtomicU64 = AtomicU64::new(0);
     let close = CLOSES.fetch_add(1, Ordering::Relaxed);
-    d.closed.lock().unwrap().push(Closed { session, at, close });
+    d.closed.lock().unwrap().push(Closed { session, at, close, until: Instant::now() + std::time::Duration::from_millis(undo_ms) });
     let d2 = d.clone();
     let spawned = std::thread::Builder::new().name("close-undo".into()).spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(undo_ms));
@@ -5594,7 +5647,7 @@ mod tests {
         assert_eq!(kept(), Some(3));
 
         // dinod started again: the same choice, from settings.toml.
-        let d = new_daemon(d.home.clone(), start_proxy(load_keys()).unwrap(), vec![shell()]);
+        let d = new_daemon(d.home.clone(), start_proxy(load_keys(), None).unwrap(), vec![shell()]);
         assert_eq!(d.proxy.chosen_account(), Some(3));
         assert_eq!(listed(&d), chosen);
         assert_eq!(in_state(&d), chosen);

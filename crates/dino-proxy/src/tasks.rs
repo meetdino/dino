@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Most background commands and subagents kept per session; the oldest finished ones go first.
 const KEEP: usize = 100;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Todo {
     pub id: String,
     pub subject: String,
@@ -22,7 +23,8 @@ pub struct Todo {
 }
 
 /// A shell command or monitor the agent left running while it carries on.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Background {
     pub id: String,
     /// "shell" or "monitor".
@@ -36,7 +38,8 @@ pub struct Background {
 
 /// A prompt the agent scheduled for itself (Claude's CronCreate): it lives in the agent, which runs
 /// it while it's open and drops it when it's deleted, has run (once), expires or the agent exits.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Cron {
     /// The agent's id for it (Claude: 8 hex digits, which CronDelete takes).
     pub id: String,
