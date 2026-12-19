@@ -2047,16 +2047,16 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     // An agent that takes no first message on its command line (Kimi Code, Amp) gets it typed in,
     // once it's ready for one.
     let typed_prompt = prompt.clone().filter(|p| ended.is_none() && prompt_args(&l.agent_id, p.clone()).is_empty());
-    let (spec, cwd, server, reach) = match &host {
-        _ if let Some((t, ..)) = &handed => (None, t.cwd.clone(), t.server.clone(), t.reach.clone()),
+    let (spec, cwd, server, reach) = match (&handed, &host) {
+        (Some((t, ..)), _) => (None, t.cwd.clone(), t.server.clone(), t.reach.clone()),
         _ if ended.is_some() => (None, PathBuf::from(ended.map(|r| r.cwd.clone()).unwrap_or_default()), None, vec![]),
-        Some(host) => {
+        (_, Some(host)) => {
             let folder = cwd.filter(|c| !c.is_empty()).or_else(|| settings.ssh.get(host).map(|h| h.folder.clone())).filter(|f| !f.is_empty());
             let folder = folder.unwrap_or_else(|| "~".into());
             let restoring = restore.is_some();
             (Some(remote_spec(d, &settings, &l, host, &folder, &id, &mut agent_session, restoring, &controls, &args, prompt)?), PathBuf::from(folder), None, vec![])
         }
-        None => {
+        (_, None) => {
             let (spec, cwd, server, reach) = local_spec(d, &settings, &l, cwd, &id, &mut agent_session, restore.as_ref(), &controls, &args, prompt, route.as_ref());
             (Some(spec), cwd, server, reach)
         }
