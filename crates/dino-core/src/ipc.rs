@@ -1757,6 +1757,10 @@ pub struct AccountInfo {
     /// answered 400, say): passed over until `retry_at`, so a switch that didn't happen is said here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trouble: Option<String>,
+    /// The one model it's at its limit for ("claude-fable-5-2"), while its other models still
+    /// answer: calls for that model go to the accounts after it until `retry_at`. It isn't `spent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_limit: Option<String>,
 }
 
 impl AccountInfo {
