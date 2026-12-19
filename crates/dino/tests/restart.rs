@@ -189,3 +189,28 @@ fn a_dinod_that_cannot_hand_over_is_stopped_and_started() {
     assert!(said.contains("your sessions resume") && said.contains("unknown variant"), "{said}");
     assert!(matches!(dir.ask(&Request::Version), Response::Version { .. }), "dinod started");
 }
+
+/// `dino stop` while dinod is becoming another dino: it stops, rather than answer that it did and
+/// go on as the new dino.
+#[test]
+fn a_stop_asked_while_dinod_becomes_another_dino_stops_it() {
+    let dir = std::sync::Arc::new(Dir::new("stop", Some("slow")));
+    let id = dir.shell();
+    let (_, dinod) = dir.pids(&id, "before");
+
+    let restarting = std::thread::spawn({
+        let dir = dir.clone();
+        move || dir.restart()
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(dir.dino(&["stop"]).status.success());
+    // It answers, then closes its sessions and ends.
+    let until = Instant::now() + Duration::from_secs(10);
+    while Command::new("/bin/kill").args(["-0", &dinod.to_string()]).stderr(Stdio::null()).status().unwrap().success() {
+        assert!(Instant::now() < until, "dinod {dinod} went on after dino stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // What asked it to restart starts it again, as after any hand-over that didn't come through.
+    let said = restarting.join().unwrap();
+    assert!(said.contains("resume") && said.contains("asked to stop"), "{said}");
+}
