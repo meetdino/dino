@@ -89,6 +89,20 @@ impl Dir {
     }
 }
 
+/// How many descriptors process `pid` has open, of any kind.
+fn open_files(pid: u32) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        let mut fds = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; 4096];
+        let bytes = (fds.len() * size_of::<libc::proc_fdinfo>()) as libc::c_int;
+        // SAFETY: the list goes into `fds`, `bytes` long.
+        let got = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), bytes) };
+        got.max(0) as usize / size_of::<libc::proc_fdinfo>()
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, Iterator::count)
+}
+
 impl Drop for Dir {
     fn drop(&mut self) {
         let sock = self.socket();
@@ -188,6 +202,26 @@ fn a_dinod_that_cannot_hand_over_is_stopped_and_started() {
     assert_eq!(older.join().unwrap(), ["handover", "shutdown"]);
     assert!(said.contains("your sessions resume") && said.contains("unknown variant"), "{said}");
     assert!(matches!(dir.ask(&Request::Version), Response::Version { .. }), "dinod started");
+}
+
+/// Only what dinod hands over stays open in the dino it becomes: what a library had opened
+/// besides without close-on-exec (macOS's network sockets; here dinod opens one itself each time)
+/// was one more open file in every dinod after.
+#[test]
+fn no_more_files_are_open_after_each_time_dinod_becomes_another_dino() {
+    let dir = Dir::new("files", Some("open"));
+    let id = dir.shell();
+    let (shell, dinod) = dir.pids(&id, "before");
+    // Its count once it has settled after becoming this dino, the lowest of a few looks (a
+    // connection, a look at a repository come and go).
+    let settled = |n: &str| {
+        assert!(dir.restart().contains("kept running"));
+        assert_eq!(dir.pids(&id, n), (shell, dinod));
+        (0..20).map(|_| (std::thread::sleep(Duration::from_millis(100)), open_files(dinod)).1).min().unwrap()
+    };
+    let first = settled("first");
+    let later = [settled("second"), settled("third"), settled("fourth")];
+    assert!(first > 0 && later.iter().all(|n| *n <= first), "open files after the first time: {first}; after the next three: {later:?}");
 }
 
 /// `dino stop` while dinod is becoming another dino: it stops, rather than answer that it did and

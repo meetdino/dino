@@ -13,6 +13,7 @@
 //! or the one taking over can't read the record or doesn't get to serving in `TAKES` (it ends).
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,6 +124,83 @@ fn close_on_exec(fd: RawFd, on: bool) {
     }
 }
 
+/// Become the dino at `exe` (`dino daemon`) in this process, with `env` in its environment and
+/// only `keep`, its standard input and its outputs open in it. Returns only when it couldn't.
+///
+/// Nothing else crosses: what a library opened without close-on-exec stayed open in every dinod
+/// after (macOS's `com.apple.netsrc` socket, one more each time). `posix_spawn` as "a more
+/// featureful execve" (`POSIX_SPAWN_SETEXEC`) keeps open the descriptors it is told to and no
+/// other (`POSIX_SPAWN_CLOEXEC_DEFAULT`).
+///
+/// It closes the ones marked close-on-exec before it looks at that list, though (a listed one
+/// still marked is "Bad file descriptor"), so `keep` are unmarked first, as late as can be: a
+/// program another thread starts between that and the call gets them too, dinod's lock and every
+/// terminal among them, for as long as it runs. Nothing holds those starts off; macOS has no way
+/// to change the marks for this thread alone, as Linux does below.
+#[cfg(target_os = "macos")]
+fn become_dino(exe: &Path, env: &[(&str, &OsStr)], keep: &[RawFd]) -> std::io::Error {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        /// spawn.h, not in libc: `fd` stays open in the new program.
+        fn posix_spawn_file_actions_addinherit_np(actions: *mut libc::posix_spawn_file_actions_t, fd: libc::c_int) -> libc::c_int;
+    }
+    let c = |bytes: Vec<u8>| CString::new(bytes).map_err(|_| std::io::Error::other("a NUL in its path or environment"));
+    let pointers = |of: &[CString]| of.iter().map(|s| s.as_ptr().cast_mut()).chain([std::ptr::null_mut()]).collect::<Vec<_>>();
+    let run = || -> std::io::Result<std::io::Error> {
+        let path = c(exe.as_os_str().as_bytes().to_vec())?;
+        let args = [c(b"dino".to_vec())?, c(b"daemon".to_vec())?];
+        let own = std::env::vars_os().filter(|(k, _)| !env.iter().any(|(e, _)| k == e));
+        let vars = own.chain(env.iter().map(|(k, v)| (k.into(), v.into()))).map(|(k, v)| c([k.as_bytes(), b"=", v.as_bytes()].concat()));
+        let vars = vars.collect::<std::io::Result<Vec<_>>>()?;
+        let (argv, envp) = (pointers(&args), pointers(&vars));
+        // SAFETY: both objects are made and freed here; the strings outlive the call.
+        unsafe {
+            let (mut attr, mut actions) = (std::mem::zeroed(), std::mem::zeroed());
+            libc::posix_spawnattr_init(&mut attr);
+            libc::posix_spawn_file_actions_init(&mut actions);
+            libc::posix_spawnattr_setflags(&mut attr, (libc::POSIX_SPAWN_SETEXEC | libc::POSIX_SPAWN_CLOEXEC_DEFAULT) as libc::c_short);
+            for fd in (0..=2).filter(|fd| libc::fcntl(*fd, libc::F_GETFD) >= 0).chain(keep.iter().copied()) {
+                posix_spawn_file_actions_addinherit_np(&mut actions, fd);
+            }
+            keep.iter().for_each(|fd| close_on_exec(*fd, false));
+            let e = libc::posix_spawn(std::ptr::null_mut(), path.as_ptr(), &actions, &attr, argv.as_ptr(), envp.as_ptr());
+            keep.iter().for_each(|fd| close_on_exec(*fd, true));
+            libc::posix_spawn_file_actions_destroy(&mut actions);
+            libc::posix_spawnattr_destroy(&mut attr);
+            Ok(std::io::Error::from_raw_os_error(e))
+        }
+    };
+    run().unwrap_or_else(|e| e)
+}
+
+/// As on macOS, by other means: Linux has no such call, so every other descriptor is marked
+/// close-on-exec and `keep` unmarked, on a thread with a copy of dinod's descriptors of its own
+/// (`unshare`), which ends with it. Where that isn't allowed (a container's seccomp filter may
+/// refuse `unshare`), it's done among dinod's own, and a program another thread starts in the
+/// moment before `execve` gets them.
+#[cfg(not(target_os = "macos"))]
+fn become_dino(exe: &Path, env: &[(&str, &OsStr)], keep: &[RawFd]) -> std::io::Error {
+    let mut cmd = std::process::Command::new(exe);
+    std::os::unix::process::CommandExt::arg0(&mut cmd, "dino");
+    cmd.arg("daemon").envs(env.iter().copied());
+    let keep = keep.to_vec();
+    let exec = move || {
+        // SAFETY: only this thread's view of the descriptors changes.
+        let own = unsafe { libc::unshare(libc::CLONE_FILES) } == 0;
+        let open: Vec<RawFd> = std::fs::read_dir("/proc/thread-self/fd").into_iter().flatten().flatten().filter_map(|f| f.file_name().to_str()?.parse().ok()).collect();
+        for fd in open.into_iter().filter(|fd| *fd > 2) {
+            close_on_exec(fd, !keep.contains(&fd));
+        }
+        let e = std::os::unix::process::CommandExt::exec(&mut cmd);
+        if !own {
+            keep.iter().for_each(|fd| close_on_exec(*fd, true));
+        }
+        e
+    };
+    std::thread::spawn(exec).join().unwrap_or_else(|_| std::io::Error::other("it panicked"))
+}
+
 /// Become the dino at `exe`, the sessions going on. Returns only when it couldn't, with why:
 /// dinod goes on as it was.
 pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
@@ -189,27 +267,26 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         let _ = std::fs::remove_dir_all(dir(home));
         return anyhow::anyhow!("couldn't write the record: {e}");
     }
-    let kept: Vec<RawFd> = [record.socket, record.lock, record.proxy, record.remote].into_iter().chain(record.terminals.iter().map(|t| t.master)).collect();
-    for fd in &kept {
-        close_on_exec(*fd, false);
+    let keep: Vec<RawFd> = [record.socket, record.lock, record.proxy, record.remote].into_iter().chain(record.terminals.iter().map(|t| t.master)).collect();
+    // In a debug build, for the tests: it waits here for a stop to be asked.
+    if cfg!(debug_assertions) && std::env::var("DINO_HANDOVER_TEST").as_deref() == Ok("stop") {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !STOPPING.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
-    // In a debug build, for the tests: time for a stop to be asked meanwhile.
-    if cfg!(debug_assertions) && std::env::var("DINO_HANDOVER_TEST").as_deref() == Ok("slow") {
-        std::thread::sleep(Duration::from_secs(1));
+    // And one that opens a descriptor as a library does, without close-on-exec.
+    if cfg!(debug_assertions) && std::env::var("DINO_HANDOVER_TEST").as_deref() == Ok("open") {
+        // SAFETY: a copy of this process's standard error.
+        unsafe { libc::dup(2) };
     }
-    let mut cmd = std::process::Command::new(exe);
-    std::os::unix::process::CommandExt::arg0(&mut cmd, "dino");
-    cmd.arg("daemon").env(ENV, &path);
-    // Only returns if it failed: this dinod goes on, its descriptors its own again.
+    // Only returns if it failed: this dinod goes on.
     let e = if STOPPING.load(Ordering::SeqCst) {
         std::io::Error::other("dinod was asked to stop meanwhile")
     } else {
         eprintln!("{} dinod handing {} terminals over to {}", crate::stamp(), record.terminals.len(), exe.display());
-        std::os::unix::process::CommandExt::exec(&mut cmd)
+        become_dino(exe, &[(ENV, path.as_os_str())], &keep)
     };
-    for fd in &kept {
-        close_on_exec(*fd, true);
-    }
     let _ = std::fs::remove_dir_all(dir(home));
     drop(gate);
     anyhow::anyhow!("couldn't start {}: {e}", exe.display())
@@ -232,7 +309,7 @@ pub(crate) fn begin() -> Option<Carried> {
         eprintln!("{} dinod: couldn't read what the dino before it handed over: it ends, and the next dinod resumes its sessions", crate::stamp());
         std::process::exit(1);
     };
-    let takes = if test.is_some() { Duration::from_secs(2) } else { TAKES };
+    let takes = if test.as_deref() == Some("hangs") { Duration::from_secs(2) } else { TAKES };
     std::thread::spawn(move || {
         std::thread::sleep(takes);
         if !SERVING.load(Ordering::SeqCst) {
