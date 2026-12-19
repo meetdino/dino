@@ -35,6 +35,7 @@ const COMMANDS: &[&str] = &[
     "mcp",
     "ping",
     "stop",
+    "restart",
     "daemon",
     "search",
     "version",

@@ -536,15 +536,22 @@ impl Pane {
         Ok(pane)
     }
 
-    /// Take over a program already running on a PTY this process holds the master of (`master`),
-    /// as its child `pid`: one a dinod before this one started, in the same process (it replaced
-    /// itself with this dino, see dinod's `handover`). `screen` is what its terminal showed (a
-    /// [`Pane::replay`]), fed before any of its new output is read.
-    pub fn adopt(master: std::os::fd::OwnedFd, pid: u32, cols: u16, rows: u16, screen: &[u8], tap: impl FnMut(&[u8]) + Send + 'static) -> anyhow::Result<Arc<Self>> {
-        use std::os::fd::AsRawFd;
+    /// A pane showing `screen` (a [`Pane::replay`]), no program in it yet: the terminal of one
+    /// already running, before it's taken over (`adopt`).
+    pub fn showing(cols: u16, rows: u16, screen: &[u8]) -> Arc<Self> {
         let pane = Arc::new(Self::emulator(cols, rows, false));
         pane.feed(screen);
         pane.shared.answer_queries.store(true, Ordering::Relaxed);
+        pane
+    }
+
+    /// Take over a program already running on a PTY this process holds the master of (`master`),
+    /// as its child `pid`: one a dinod before this one started, in the same process (it became
+    /// this dino, see dinod's `handover`). This pane shows what its terminal did (`showing`);
+    /// its new output is read from here on.
+    pub fn adopt(self: &Arc<Self>, master: std::os::fd::OwnedFd, pid: u32, tap: impl FnMut(&[u8]) + Send + 'static) -> anyhow::Result<()> {
+        use std::os::fd::AsRawFd;
+        let pane = self;
         *pane.killer.lock().unwrap() = Some(Box::new(Adopted(pid)));
         let _ = pane.pid.set(pid);
         let master = AdoptedMaster(Arc::new(master));
@@ -563,8 +570,7 @@ impl Pane {
             }
             if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) as u32 } else { 1 }
         };
-        pane.run(reader, fd, wait, tap)?;
-        Ok(pane)
+        pane.run(reader, fd, wait, tap)
     }
 
     /// The master of its PTY, for handing the terminal to the dino that replaces this process.

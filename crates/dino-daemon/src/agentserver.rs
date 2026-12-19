@@ -17,7 +17,7 @@ use dino_proxy::{Activity, ReportedContext, Stats};
 use super::Session;
 
 /// Where a session's agent serves: a port on 127.0.0.1, and the password it takes.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Address {
     pub(crate) port: u16,
     pub(crate) password: String,

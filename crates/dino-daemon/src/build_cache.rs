@@ -248,6 +248,11 @@ pub(crate) fn reconcile() {
         let _ = write_script(&script, &build_cache::script(Some((&dino, &sccache, bc.size()))));
     }
     let running = server_at(&build_cache::socket()).is_some();
+    // One the dinod before left serving (it became this dino in place, its sessions' builds going
+    // on): kept, with the limit it has.
+    if running && SERVER_PID.load(Ordering::SeqCst) == 0 {
+        ensure(&sccache, bc.size());
+    }
     if running && SERVER_GB.load(Ordering::SeqCst) != bc.size() {
         stop();
         ensure(&sccache, bc.size());

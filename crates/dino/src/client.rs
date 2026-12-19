@@ -51,6 +51,59 @@ pub fn connect() -> io::Result<UnixStream> {
     wait_for(&path, Duration::from_secs(5)).map_or_else(|| UnixStream::connect(&path), Ok)
 }
 
+/// How `restart` went.
+pub enum Restarted {
+    /// dinod wasn't running: started.
+    Started,
+    /// dinod is this dino now, its sessions as they were.
+    Kept,
+    /// dinod was stopped and started, its sessions resuming, and why.
+    Resumed(String),
+}
+
+/// Have the running dinod become this dino (the one at this path now: an update put it in the
+/// place of the one dinod runs), its sessions going on in their terminals (`Request::Handover`).
+/// Whenever that doesn't come through, dinod starts as after `dino stop` and the sessions resume:
+/// it answers that it can't (an older dinod doesn't know the request), and is stopped; or the
+/// dino taking over ends (it couldn't read what it was handed, or didn't get to serving).
+pub fn restart() -> io::Result<Restarted> {
+    let path = ipc::socket_path();
+    let Ok(mut asked) = UnixStream::connect(&path) else {
+        connect()?;
+        return Ok(Restarted::Started);
+    };
+    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    ipc::write_json(&mut asked, &Request::Handover { exe: Some(exe) })?;
+    // It only answers when it can't; becoming this dino closes its end.
+    if let Ok((_, answer)) = ipc::read_frame(&mut asked) {
+        let why = match serde_json::from_slice(&answer) {
+            Ok(Response::Error { message }) => message,
+            _ => "it didn't say why".into(),
+        };
+        let _ = Control::open_existing().and_then(|mut c| c.request(&Request::Shutdown));
+        let gone = Instant::now() + Duration::from_secs(15);
+        while UnixStream::connect(&path).is_ok() && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        connect()?;
+        return Ok(Restarted::Resumed(why));
+    }
+    // It answers within moments, or ends within `handover::TAKES`.
+    let until = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < until {
+        let Ok(mut s) = UnixStream::connect(&path) else {
+            connect()?;
+            return Ok(Restarted::Resumed("this dino couldn't take the running sessions over".into()));
+        };
+        s.set_read_timeout(Some(Duration::from_secs(1)))?;
+        if ipc::write_json(&mut s, &Request::Version).is_ok() && ipc::read_frame(&mut s).is_ok() {
+            return Ok(Restarted::Kept);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(io::Error::other("dino's background service stopped answering as it restarted"))
+}
+
 /// A connection to dinod once it's listening at `path`, within `wait`.
 fn wait_for(path: &std::path::Path, wait: Duration) -> Option<UnixStream> {
     let deadline = Instant::now() + wait;
