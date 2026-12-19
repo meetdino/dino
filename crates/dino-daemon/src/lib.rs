@@ -1881,12 +1881,16 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             Request::Handover { exe } => {
                 let exe = exe.map(PathBuf::from).or_else(|| std::env::current_exe().ok()).unwrap_or_default();
                 eprintln!("{} dinod asked by {} to become {}", stamp(), peer(&stream), exe.display());
+                let ending = handover::ENDING.lock().unwrap();
                 let e = handover::go(d, &exe);
+                drop(ending);
                 eprintln!("{} dinod goes on as it was: {e:#}", stamp());
                 Response::Error { message: format!("{e:#}") }
             }
             Request::Shutdown => {
                 eprintln!("{} dinod stopping: asked to by {}", stamp(), peer(&stream));
+                handover::STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ending = handover::ENDING.lock().unwrap();
                 ipc::write_json(&mut stream, &Response::Ok)?;
                 stop_all(d);
                 std::process::exit(0);

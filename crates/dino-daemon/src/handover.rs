@@ -93,6 +93,13 @@ struct Taken {
     closed: Vec<Closed>,
 }
 
+/// dinod ends one way at a time: becoming another dino (held through `go`), or stopping (held
+/// for good). A stop asked while it was becoming another dino was answered, its sessions closed,
+/// and dinod went on as the new dino all the same.
+pub(crate) static ENDING: Mutex<()> = Mutex::new(());
+/// A stop is waiting for `ENDING`: `go` gives way to it.
+pub(crate) static STOPPING: AtomicBool = AtomicBool::new(false);
+
 static TAKEN: Mutex<Option<Taken>> = Mutex::new(None);
 static SERVING: AtomicBool = AtomicBool::new(false);
 /// This dinod's own socket and lock, to hand on in turn.
@@ -186,12 +193,20 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
     for fd in &kept {
         close_on_exec(*fd, false);
     }
-    eprintln!("{} dinod handing {} terminals over to {}", crate::stamp(), record.terminals.len(), exe.display());
+    // In a debug build, for the tests: time for a stop to be asked meanwhile.
+    if cfg!(debug_assertions) && std::env::var("DINO_HANDOVER_TEST").as_deref() == Ok("slow") {
+        std::thread::sleep(Duration::from_secs(1));
+    }
     let mut cmd = std::process::Command::new(exe);
     std::os::unix::process::CommandExt::arg0(&mut cmd, "dino");
     cmd.arg("daemon").env(ENV, &path);
     // Only returns if it failed: this dinod goes on, its descriptors its own again.
-    let e = std::os::unix::process::CommandExt::exec(&mut cmd);
+    let e = if STOPPING.load(Ordering::SeqCst) {
+        std::io::Error::other("dinod was asked to stop meanwhile")
+    } else {
+        eprintln!("{} dinod handing {} terminals over to {}", crate::stamp(), record.terminals.len(), exe.display());
+        std::os::unix::process::CommandExt::exec(&mut cmd)
+    };
     for fd in &kept {
         close_on_exec(*fd, true);
     }
