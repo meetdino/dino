@@ -51,6 +51,64 @@ pub fn connect() -> io::Result<UnixStream> {
     wait_for(&path, Duration::from_secs(5)).map_or_else(|| UnixStream::connect(&path), Ok)
 }
 
+/// How `restart` went.
+pub enum Restarted {
+    /// dinod wasn't running: started.
+    Started,
+    /// dinod is this dino now, its sessions as they were.
+    Kept,
+    /// dinod was stopped and started, its sessions resuming, and why.
+    Resumed(String),
+    /// dinod was asked to stop meanwhile (`dino stop`), and stops: whoever asked wants it stopped,
+    /// and the next one started is this dino anyway.
+    Stopped,
+}
+
+/// Have the running dinod become this dino (the one at this path now: an update put it in the
+/// place of the one dinod runs), its sessions going on in their terminals (`Request::Handover`).
+/// Whenever that doesn't come through, dinod starts as after `dino stop` and the sessions resume:
+/// it answers that it can't (an older dinod doesn't know the request), and is stopped; or the
+/// dino taking over ends (it couldn't read what it was handed, or didn't get to serving). A dinod
+/// asked to stop meanwhile stops, and stays stopped.
+pub fn restart() -> io::Result<Restarted> {
+    let path = ipc::socket_path();
+    let Ok(mut asked) = UnixStream::connect(&path) else {
+        connect()?;
+        return Ok(Restarted::Started);
+    };
+    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    ipc::write_json(&mut asked, &Request::Handover { exe: Some(exe) })?;
+    // It only answers when it can't; becoming this dino closes its end.
+    if let Ok((_, answer)) = ipc::read_frame(&mut asked) {
+        let why = match serde_json::from_slice(&answer) {
+            Ok(Response::Stopping) => return Ok(Restarted::Stopped),
+            Ok(Response::Error { message }) => message,
+            _ => "it didn't say why".into(),
+        };
+        let _ = Control::open_existing().and_then(|mut c| c.request(&Request::Shutdown));
+        let gone = Instant::now() + Duration::from_secs(15);
+        while UnixStream::connect(&path).is_ok() && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        connect()?;
+        return Ok(Restarted::Resumed(why));
+    }
+    // It answers within moments, or ends within `handover::TAKES`.
+    let until = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < until {
+        let Ok(mut s) = UnixStream::connect(&path) else {
+            connect()?;
+            return Ok(Restarted::Resumed("this dino couldn't take the running sessions over".into()));
+        };
+        s.set_read_timeout(Some(Duration::from_secs(1)))?;
+        if ipc::write_json(&mut s, &Request::Version).is_ok() && ipc::read_frame(&mut s).is_ok() {
+            return Ok(Restarted::Kept);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(io::Error::other("dino's background service stopped answering as it restarted"))
+}
+
 /// A connection to dinod once it's listening at `path`, within `wait`.
 fn wait_for(path: &std::path::Path, wait: Duration) -> Option<UnixStream> {
     let deadline = Instant::now() + wait;
@@ -134,7 +192,7 @@ fn attach_retrying(connect: impl Fn() -> io::Result<UnixStream>, id: &str, cols:
 }
 
 /// The connection went before dinod answered: not an answer of its own.
-fn dropped(e: &io::Error) -> bool {
+pub fn dropped(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionRefused)
 }
 
@@ -207,7 +265,7 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
     // terminal, their scrollback stays.
     if fresh {
         let mut out = io::stdout();
-        let _ = out.write_all(b"\x1b[H\x1b[2J\x1b[3J");
+        let _ = out.write_all(dino_daemon::START_OVER);
         let _ = out.flush();
     }
     // This terminal reports its focus (mode 1004) to dinod, not to the program: the session's size
@@ -305,8 +363,9 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
                         if !visible(buf) && since.elapsed() < Duration::from_secs(3) {
                             continue;
                         }
-                        // The reattach replays the session's scrollback, so start from a clean screen.
-                        stdout.write_all(b"\x1b[H\x1b[2J\x1b[3J")?;
+                        // The reattach replays the session's screens and scrollback: this terminal
+                        // starts over, from whichever screen it was on.
+                        stdout.write_all(dino_daemon::START_OVER)?;
                         stdout.write_all(buf)?;
                         held = None;
                     } else {

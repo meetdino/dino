@@ -223,6 +223,14 @@ pub enum Request {
         prompt: Option<String>,
     },
     Shutdown,
+    /// dinod becomes the dino at `exe` (its own path when none: a newer dino put there), in
+    /// place: its sessions' programs go on running, their terminals and the proxy's port handed
+    /// to it. Answered only when it can't, with why (dinod goes on as it was); otherwise the
+    /// connection closes as it does (`dino restart`).
+    Handover {
+        #[serde(default)]
+        exe: Option<String>,
+    },
     /// Which dino this dinod is, and any newer one it installed that it starts once sessions are idle.
     Version,
     /// Agent sessions outside dino that it can continue. `cloud` also asks providers (slower);
@@ -799,7 +807,9 @@ pub enum Response {
     Error {
         message: String,
     },
-    /// `installed`: a newer `dino` this dinod put in place of its own binary; it restarts into it
+    /// To `Handover`: dinod was asked to stop meanwhile (`Shutdown`), and stops.
+    Stopping,
+    /// `installed`: a newer `dino` this dinod put in place of its own binary; it becomes that one
     /// once no agent is working and no shell is running a command. `launchd`: the launch agent
     /// running this dinod (its label), if launchd started it. `build`: which build of `dino` it
     /// is (the commit it was built from, for app/build.sh and release builds), and `exe` the

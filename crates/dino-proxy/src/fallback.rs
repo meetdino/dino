@@ -38,7 +38,7 @@ pub struct Chain {
 }
 
 /// Why a route can't be used for now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     /// A window's allowance (5 hours, a week, a month) or a subscription's limit is spent.
     Quota,
@@ -77,7 +77,7 @@ pub struct Trigger {
 }
 
 /// A route found spent, until when dino leaves it alone.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Limited {
     pub name: String,
     pub kind: Kind,
@@ -102,7 +102,7 @@ impl Limited {
 }
 
 /// A session answered by a fallback route.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OnFallback {
     /// The step answering, its name and model.
     pub route: String,

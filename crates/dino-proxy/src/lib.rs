@@ -33,6 +33,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, heade
 use axum::routing::{any, post};
 use bytes::Bytes;
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const PROVIDERS: &[(&str, &str)] = &[
@@ -61,7 +62,8 @@ fn provider_upstream(provider: &str) -> Option<&'static str> {
     PROVIDERS.iter().find(|(p, _)| *p == provider).map(|&(_, u)| u)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Usage {
     pub input: u64,
     pub output: u64,
@@ -70,7 +72,8 @@ pub struct Usage {
 }
 
 /// What one route answered for a session: the agent's own account, or a route it fell back to.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RouteUsage {
     /// Where the proxy serves it: `anthropic`, `plan/zai`, `local/ollama`.
     pub route: String,
@@ -106,7 +109,7 @@ impl Usage {
 }
 
 /// What the agent itself reported via hooks (Claude Code HTTP hooks POST to `/s/<session>/hook`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Activity {
     Working,
     /// Blocked on the user, e.g. a permission prompt for this tool.
@@ -115,7 +118,8 @@ pub enum Activity {
     Done,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SessionStats {
     pub activity: Option<Activity>,
     /// Counts the questions its hooks asked (a permission prompt), so the same words asked again
@@ -152,6 +156,7 @@ pub struct SessionStats {
     pub tier: Option<String>,
     /// Which classifier made the last routing decision ("jev" or "llm").
     pub classifier: Option<String>,
+    #[serde(skip)]
     pub last_request: Option<Instant>,
     /// Per model, what its last call read (cached tokens included): how full its context is.
     /// Per model because agents make small side calls (titles, summaries) on other models.
@@ -172,6 +177,7 @@ pub struct SessionStats {
     /// `background`): it isn't done while that work is.
     pub(crate) waiting_on: Vec<String>,
     /// Its use of the Mac or a browser, from the tools it calls (see `computer`).
+    #[serde(skip)]
     pub computer: Option<computer::ComputerUse>,
     /// Answered by a route it fell back to, while the one it uses is spent (see `fallback`).
     pub fallback: Option<fallback::OnFallback>,
@@ -261,7 +267,7 @@ impl SessionStats {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReportedContext {
     /// Tokens in the window; `None` until the next answer after starting or `/compact`.
     pub used: Option<u64>,
@@ -285,7 +291,8 @@ impl ReportedContext {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Subagent {
     pub id: String,
     pub agent_type: Option<String>,
@@ -302,7 +309,7 @@ pub struct Subagent {
 }
 
 /// One rolling subscription window, e.g. Claude's 5h or 7d.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Window {
     pub utilization: f32,
     pub resets_at: Option<u64>,
@@ -316,7 +323,7 @@ impl Window {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Quota {
     /// Window name ("5h", "7d") → state, as last reported by the provider.
     pub windows: Vec<(String, Window)>,
@@ -708,6 +715,38 @@ pub struct Proxy {
     remote: Arc<RwLock<HashMap<String, String>>>,
     state: AppState,
     runtime: tokio::runtime::Handle,
+    /// Its two listening sockets again (the API's, the remote hooks'), to hand to the dino that
+    /// replaces this process (see `Carried`).
+    listeners: (std::net::TcpListener, std::net::TcpListener),
+}
+
+/// What a proxy takes over from the one before it in this process (dinod became a newer dino,
+/// its sessions going on): its listening sockets, and what the agents still running count on.
+pub struct Carried {
+    pub listener: std::net::TcpListener,
+    pub remote: std::net::TcpListener,
+    pub kept: Kept,
+}
+
+/// What a proxy knows that agents still running count on: its secret (their environments name its
+/// port and secret), the tokens of the sessions on other machines, and what each session said of
+/// itself (where its turn is, its tasks, its context), which it won't say again while it runs.
+/// And what it learned from their calls that a proxy started for new agents learns from theirs:
+/// which accounts and routes are spent until when (forgotten, each running session asks a spent
+/// one once more) and each account's usage windows (blank until its next call).
+#[derive(Serialize, Deserialize)]
+pub struct Kept {
+    secret: String,
+    #[serde(default)]
+    tokens: HashMap<String, String>,
+    /// Each as a value of its own: one a newer dino can't read starts blank, the others don't.
+    #[serde(default)]
+    sessions: HashMap<String, Value>,
+    /// As values too: what a newer dino can't read starts as nothing known.
+    #[serde(default)]
+    limited: Value,
+    #[serde(default)]
+    quotas: Value,
 }
 
 /// The hook-only listener's state: which tokens stand for which sessions.
@@ -721,16 +760,32 @@ impl Proxy {
     /// Start on a random localhost port, on its own runtime thread.
     /// `keys` are provider credentials dino itself uses (e.g. `NVIDIA_API_KEY` for the free tier).
     pub fn start(keys: HashMap<String, String>) -> anyhow::Result<Self> {
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        Self::start_on(keys, None)
+    }
+
+    /// `start`, on the sockets and with the secret of the proxy before it (see `Carried`).
+    pub fn start_on(keys: HashMap<String, String>, carried: Option<Carried>) -> anyhow::Result<Self> {
+        let (std_listener, remote_listener, kept) = match carried {
+            Some(c) => (c.listener, c.remote, c.kept),
+            None => {
+                let kept = Kept { secret: random_secret()?, tokens: HashMap::new(), sessions: HashMap::new(), limited: Value::Null, quotas: Value::Null };
+                (std::net::TcpListener::bind("127.0.0.1:0")?, std::net::TcpListener::bind("127.0.0.1:0")?, kept)
+            }
+        };
+        let secret = kept.secret;
         std_listener.set_nonblocking(true)?;
         let port = std_listener.local_addr()?.port();
-        let secret = random_secret()?;
         let root = format!("http://127.0.0.1:{port}/k/{secret}");
-        let remote_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         remote_listener.set_nonblocking(true)?;
+        let listeners = (std_listener.try_clone()?, remote_listener.try_clone()?);
         let remote_port = remote_listener.local_addr()?.port();
-        let remote: Arc<RwLock<HashMap<String, String>>> = Arc::default();
+        let remote = Arc::new(RwLock::new(kept.tokens));
         let stats = Arc::new(Stats::default());
+        // The calls under way ended with the proxy before: their agents make them again.
+        let sessions = kept.sessions.into_iter().filter_map(|(id, v)| Some((id, SessionStats { in_flight: 0, ..serde_json::from_value(v).ok()? })));
+        stats.sessions.lock().unwrap().extend(sessions);
+        *stats.limited.lock().unwrap() = serde_json::from_value(kept.limited).unwrap_or_default();
+        *stats.quotas.lock().unwrap() = serde_json::from_value(kept.quotas).unwrap_or_default();
         let keys = Arc::new(RwLock::new(keys));
         let budget = Arc::new(AtomicU64::new(0));
         let state = AppState {
@@ -781,7 +836,20 @@ impl Proxy {
             });
         })?;
         let runtime = handle_rx.recv()?;
-        Ok(Self { port, root, secret, stats, keys, budget, remote_port, remote, state: kept, runtime })
+        Ok(Self { port, root, secret, stats, keys, budget, remote_port, remote, state: kept, runtime, listeners })
+    }
+
+    /// Its listening sockets (the API's, the remote hooks'), for `Carried`.
+    pub fn listeners(&self) -> (&std::net::TcpListener, &std::net::TcpListener) {
+        (&self.listeners.0, &self.listeners.1)
+    }
+
+    /// What the proxy that takes over from this one keeps (see `Kept`).
+    pub fn kept(&self) -> Kept {
+        let sessions = self.stats.sessions.lock().unwrap().iter().filter_map(|(id, s)| Some((id.clone(), serde_json::to_value(s).ok()?))).collect();
+        let limited = serde_json::to_value(&*self.stats.limited.lock().unwrap()).unwrap_or_default();
+        let quotas = serde_json::to_value(&*self.stats.quotas.lock().unwrap()).unwrap_or_default();
+        Kept { secret: self.secret.clone(), tokens: self.remote.read().unwrap().clone(), sessions, limited, quotas }
     }
 
     /// Find the free tier's models and keep them current, remembering what was learned in `cache`.
@@ -2931,6 +2999,44 @@ mod tests {
         assert_eq!(rate, 2);
         // And the new input: 3 fresh tokens a call, the cache reads not counted.
         assert_eq!(proxy.stats.rate.per_second().1, 1, "9 tokens over 10 s");
+    }
+
+    /// A proxy taking over from the one before it in this process (dinod became a newer dino,
+    /// its agents running on): the same port and secret, so what they were started with still
+    /// reaches it, and what each session said of itself, which it won't say again. Calls under way
+    /// ended with the proxy before; a session a newer dino can't read starts blank, alone.
+    #[test]
+    fn a_proxy_takes_over_what_running_agents_count_on() {
+        let before = Proxy::start(HashMap::new()).unwrap();
+        before.stats.report("7", Activity::Working);
+        before.stats.reports_turns("7");
+        before.stats.update("7", |s| {
+            s.in_flight = 2;
+            s.usage.output = 40;
+            s.agent_mode = Some("plan".into());
+            s.todos = vec![tasks::Todo::default()];
+        });
+        let hook = before.remote_hook_url("8", "its-token", 4000);
+        let spent = fallback::Limited { name: "Claude".into(), kind: fallback::Kind::Quota, said: "spent".into(), resets_at: Some(9), retry_at: 9, model: None };
+        before.stats.limited.lock().unwrap().insert("anthropic".into(), spent.clone());
+        let window = Window { utilization: 0.5, resets_at: Some(9), status: None };
+        before.stats.quotas.lock().unwrap().insert("anthropic".into(), Quota { windows: vec![("5h".into(), window)] });
+        let mut kept = serde_json::to_value(before.kept()).unwrap();
+        kept["sessions"]["9"] = json!({"activity": 3});
+        let (listener, remote) = before.listeners();
+        let carried = Carried { listener: listener.try_clone().unwrap(), remote: remote.try_clone().unwrap(), kept: serde_json::from_value(kept).unwrap() };
+        let after = Proxy::start_on(HashMap::new(), Some(carried)).unwrap();
+
+        assert_eq!((after.port, after.remote_port), (before.port, before.remote_port));
+        assert_eq!(after.base_url("7", "hook"), before.base_url("7", "hook"));
+        assert_eq!(after.remote.read().unwrap().get("its-token").map(String::as_str), Some("8"), "{hook}");
+        let s = after.stats.session("7");
+        assert_eq!((s.activity, s.in_flight, s.usage.output), (Some(Activity::Working), 0, 40));
+        assert!(s.hooked && s.tracked);
+        assert_eq!((s.agent_mode.as_deref(), s.todos.len()), (Some("plan"), 1));
+        assert!(after.stats.session("9").activity.is_none());
+        assert_eq!(after.stats.limited.lock().unwrap().get("anthropic"), Some(&spent));
+        assert_eq!(after.stats.quotas.lock().unwrap()["anthropic"].windows[0].1.utilization, 0.5);
     }
 
     /// A session that was on a fallback goes back to its own route at a turn's start. When that

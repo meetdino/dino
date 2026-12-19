@@ -3,7 +3,7 @@
 //! to the PTY.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::grid::{Dimensions, Row};
+use alacritty_terminal::grid::{Dimensions, Grid, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::term::{Config, TermMode};
-use alacritty_terminal::vte::ansi::{Color as AColor, Handler, Hyperlink as VteHyperlink, NamedColor, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color as AColor, Handler, Hyperlink as VteHyperlink, KeyboardModes, KeyboardModesApplyBehavior, NamedColor, Processor, Rgb};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 /// Colors reported to apps that query them (OSC 10/11); agents use this to pick a light/dark theme.
@@ -67,6 +67,12 @@ fn session_members(session: u32) -> Vec<libc::pid_t> {
         .collect()
 }
 
+/// Stop the program `pid` runs as a terminal session's leader, and what it started there (see
+/// `stop_session`): one this process has no pane for.
+pub fn stop(pid: u32) {
+    stop_session(pid)
+}
+
 /// Hangup, then SIGTERM, then SIGKILL, each to every process left in the session, waiting up to
 /// a grace period between them for it to empty.
 fn stop_session(session: u32) {
@@ -93,6 +99,14 @@ const DEFAULT_BG: Rgb = Rgb { r: 0x16, g: 0x16, b: 0x1a };
 /// tmux pane dinod may have been started from: a dino pane isn't in it (a shell would skip the
 /// user's tmux autostart, and a `tmux` typed there would refuse to nest or act on that pane).
 const STRIP_ENV: &[&str] = &["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_OAUTH_TOKEN", "TMUX", "TMUX_PANE"];
+
+/// What a terminal that showed something else is given before a [`Pane::replay`], which is
+/// written for a fresh one: back to its main screen, then that cleared with its scrollback. A
+/// pane's client may be on its alternate screen (it showed a full-screen program when its
+/// connection went, as every such pane's does when dinod becomes another dino): cleared there,
+/// it took the replay's main screen on its alternate one, and its own main screen and scrollback
+/// stayed what they were.
+pub const START_OVER: &[u8] = b"\x1b[?1049l\x1b[H\x1b[2J\x1b[3J";
 
 /// The ways a program switches back from the alternate screen (DECRST 1049, 1047, 47).
 const ALT_OFF: [&[u8]; 3] = [b"\x1b[?1049l", b"\x1b[?1047l", b"\x1b[?47l"];
@@ -289,6 +303,125 @@ impl Dimensions for TermSize {
     }
 }
 
+/// Held for writing while this process hands its terminals to the dino replacing it: no pane
+/// reads its program's output meanwhile, so none of it is lost between the screen kept for the
+/// next dinod and the next dinod's first read (it waits in the kernel's buffer).
+static HANDOVER: std::sync::RwLock<()> = std::sync::RwLock::new(());
+/// A hand-over is waiting for `HANDOVER`, or has it: no pane begins a read. A pane with output
+/// coming takes the lock again as soon as it lets it go, and the hand-over, woken for it each
+/// time, kept finding it taken: for seconds, on a busy Mac.
+static HANDING_OVER: AtomicBool = AtomicBool::new(false);
+
+/// No pane reads its program's output while this is held (see `HANDOVER`).
+pub struct Unread(Option<std::sync::RwLockWriteGuard<'static, ()>>);
+
+/// Wait for the reads under way, and hold every pane's next one back.
+pub fn hold_unread() -> Unread {
+    HANDING_OVER.store(true, Ordering::SeqCst);
+    Unread(Some(HANDOVER.write().unwrap()))
+}
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        HANDING_OVER.store(false, Ordering::SeqCst);
+        self.0.take();
+    }
+}
+
+/// The program of an adopted pane (see [`Pane::adopt`]): stopped by its pid.
+#[derive(Debug)]
+struct Adopted(u32);
+
+impl ChildKiller for Adopted {
+    fn kill(&mut self) -> io::Result<()> {
+        // SAFETY: a signal to a process this one started.
+        unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGHUP) };
+        Ok(())
+    }
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(Adopted(self.0))
+    }
+}
+
+/// The master of a PTY this process was handed (see [`Pane::adopt`]).
+struct AdoptedMaster(Arc<std::os::fd::OwnedFd>);
+
+/// Reads and writes of a PTY master's descriptor, shared with its `AdoptedMaster`.
+struct MasterIo(Arc<std::os::fd::OwnedFd>);
+
+impl Read for MasterIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: `buf` is ours, the descriptor open while `self` is.
+            let n = unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+}
+
+impl Write for MasterIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: as in `read`.
+            let n = unsafe { libc::write(self.0.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl MasterPty for AdoptedMaster {
+    fn resize(&self, size: PtySize) -> Result<(), anyhow::Error> {
+        use std::os::fd::AsRawFd;
+        let w = libc::winsize { ws_row: size.rows, ws_col: size.cols, ws_xpixel: size.pixel_width, ws_ypixel: size.pixel_height };
+        // SAFETY: a winsize of ours.
+        anyhow::ensure!(unsafe { libc::ioctl(self.0.as_raw_fd(), libc::TIOCSWINSZ, &w) } == 0, "{}", io::Error::last_os_error());
+        Ok(())
+    }
+    fn get_size(&self) -> Result<PtySize, anyhow::Error> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: written by the ioctl.
+        let mut w: libc::winsize = unsafe { std::mem::zeroed() };
+        anyhow::ensure!(unsafe { libc::ioctl(self.0.as_raw_fd(), libc::TIOCGWINSZ, &mut w) } == 0, "{}", io::Error::last_os_error());
+        Ok(PtySize { rows: w.ws_row, cols: w.ws_col, pixel_width: w.ws_xpixel, pixel_height: w.ws_ypixel })
+    }
+    fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, anyhow::Error> {
+        Ok(Box::new(MasterIo(self.0.clone())))
+    }
+    fn take_writer(&self) -> Result<Box<dyn Write + Send>, anyhow::Error> {
+        Ok(Box::new(MasterIo(self.0.clone())))
+    }
+    fn process_group_leader(&self) -> Option<libc::pid_t> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: asks the kernel about a descriptor of ours.
+        let p = unsafe { libc::tcgetpgrp(self.0.as_raw_fd()) };
+        (p > 0).then_some(p)
+    }
+    fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        Some(self.0.as_raw_fd())
+    }
+    fn tty_name(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
 struct PtyTransport {
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -400,7 +533,7 @@ impl Pane {
 
     /// Run a program on a local PTY. `tap` sees every chunk of raw output (dinod forwards it to
     /// attached clients), under the same lock as [`Pane::replay_then`], and an empty chunk at EOF.
-    pub fn spawn(spec: SpawnSpec, cols: u16, rows: u16, mut tap: impl FnMut(&[u8]) + Send + 'static) -> anyhow::Result<Arc<Self>> {
+    pub fn spawn(spec: SpawnSpec, cols: u16, rows: u16, tap: impl FnMut(&[u8]) + Send + 'static) -> anyhow::Result<Arc<Self>> {
         let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
         let mut cmd = CommandBuilder::new(&spec.program);
         cmd.args(&spec.args);
@@ -423,10 +556,71 @@ impl Pane {
         if let Some(pid) = child.process_id() {
             let _ = pane.pid.set(pid);
         }
-        let mut reader = pair.master.try_clone_reader()?;
+        let reader = pair.master.try_clone_reader()?;
         let fd = pair.master.as_raw_fd();
         let transport = PtyTransport { writer: Mutex::new(pair.master.take_writer()?), master: Mutex::new(pair.master), fd };
         let _ = pane.shared.transport.set(transport);
+        pane.run(reader, fd, move || child.wait().map_or(1, |s| s.exit_code()), tap)?;
+        Ok(pane)
+    }
+
+    /// A pane showing `screen` (a [`Pane::replay`]), no program in it yet: the terminal of one
+    /// already running, before it's taken over (`adopt`).
+    pub fn showing(cols: u16, rows: u16, screen: &[u8]) -> Arc<Self> {
+        let pane = Arc::new(Self::emulator(cols, rows, false));
+        pane.feed(screen);
+        pane.shared.answer_queries.store(true, Ordering::Relaxed);
+        pane
+    }
+
+    /// Take over a program already running on a PTY this process holds the master of (`master`),
+    /// as its child `pid`: one a dinod before this one started, in the same process (it became
+    /// this dino, see dinod's `handover`). This pane shows what its terminal did (`showing`);
+    /// its new output is read from here on.
+    pub fn adopt(self: &Arc<Self>, master: std::os::fd::OwnedFd, pid: u32, tap: impl FnMut(&[u8]) + Send + 'static) -> anyhow::Result<()> {
+        use std::os::fd::AsRawFd;
+        let pane = self;
+        *pane.killer.lock().unwrap() = Some(Box::new(Adopted(pid)));
+        let _ = pane.pid.set(pid);
+        let master = AdoptedMaster(Arc::new(master));
+        let reader = master.try_clone_reader()?;
+        let fd = Some(master.0.as_raw_fd());
+        let transport = PtyTransport { writer: Mutex::new(master.take_writer()?), master: Mutex::new(Box::new(master)), fd };
+        let _ = pane.shared.transport.set(transport);
+        // A password prompt it is showing is one still (the terminal says, not the screen).
+        pane.look_for_password();
+        let wait = move || {
+            let mut status = 0;
+            // SAFETY: `status` is ours; `pid` is this process's child (it kept its pid).
+            loop {
+                let got = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+                if got == pid as libc::pid_t {
+                    return if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) as u32 } else { 1 };
+                }
+                // Not this process's to wait for: it ended as it was handed over, and the dinod
+                // before took how. Not known isn't a clean exit (0, the user quit it).
+                if got < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return 1;
+                }
+            }
+        };
+        pane.run(reader, fd, wait, tap)
+    }
+
+    /// The master of its PTY, for handing the terminal to the dino that replaces this process.
+    pub fn master_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.shared.transport.get()?.fd
+    }
+
+    /// The threads of a pane on a PTY: its answers, its output, its program's end.
+    fn run(
+        self: &Arc<Self>,
+        mut reader: Box<dyn Read + Send>,
+        fd: Option<std::os::fd::RawFd>,
+        wait: impl FnOnce() -> u32 + Send + 'static,
+        mut tap: impl FnMut(&[u8]) + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let pane = self;
         // Its own thread writes the answers to the program's queries, in order, waiting on room in
         // its input as long as it takes; it ends with the pane.
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -439,10 +633,27 @@ impl Pane {
             }
         })?;
 
-        let weak: Weak<Self> = Arc::downgrade(&pane);
+        let weak: Weak<Self> = Arc::downgrade(pane);
         std::thread::Builder::new().name("pty-read".into()).spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];
-            while let Ok(n) = reader.read(&mut buf) {
+            loop {
+                // Nothing is read while the terminals are handed over (see `HANDOVER`): what a
+                // read took and the emulator hasn't seen would be lost with this process's
+                // threads. So a read begins only when there's something to read (only this
+                // thread reads it, so it's still there), under the gate, and what it took is in
+                // the emulator before the gate is let go.
+                if let Some(fd) = fd {
+                    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                    // SAFETY: one pollfd of ours.
+                    if unsafe { libc::poll(&mut p, 1, 100) } == 0 {
+                        continue;
+                    }
+                }
+                while HANDING_OVER.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let gate = HANDOVER.read().unwrap();
+                let Ok(n) = reader.read(&mut buf) else { break };
                 if n == 0 {
                     break;
                 }
@@ -454,6 +665,7 @@ impl Pane {
                 pane.advance(&mut term, &buf[..n]);
                 tap(&buf[..n]);
                 drop(term);
+                drop(gate);
                 // A prompt is a short write, after the program turned echo off (or on again).
                 if n < PROMPT_MAX && pane.shared.watch_password.load(Ordering::Relaxed) {
                     pane.look_for_password();
@@ -469,7 +681,7 @@ impl Pane {
         })?;
         let shared = pane.shared.clone();
         std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
-            let code = child.wait().map_or(1, |s| s.exit_code());
+            let code = wait();
             // The last screen is final once the output is read, unless something the program left
             // behind keeps the terminal open.
             let since = Instant::now();
@@ -479,7 +691,7 @@ impl Pane {
             *shared.exit_code.lock().unwrap() = Some(code);
             shared.exited.store(true, Ordering::Relaxed);
         })?;
-        Ok(pane)
+        Ok(())
     }
 
     /// A program that has already exited, its last screen restored from `replay` bytes (see
@@ -756,17 +968,19 @@ impl Pane {
     }
 
     /// Bytes that bring a fresh terminal of the same size to this pane's state: up to `history`
-    /// scrollback lines, the screen, cursor, title, and the input modes the app turned on.
+    /// scrollback lines, the screen, cursor, title, and the input modes the app turned on. With a
+    /// full-screen program up, the screen under it first, then the program's on the alternate
+    /// screen. A terminal that isn't fresh starts over first ([`START_OVER`]).
     pub fn replay(&self, history: usize) -> Vec<u8> {
-        let term = self.term.lock();
-        self.replay_of(&term, history)
+        let mut term = self.term.lock();
+        self.replay_of(&mut term, history)
     }
 
     /// Compute the replay and run `f` with it before any further output is processed, so a
     /// subscriber added in `f` sees exactly the bytes after the replay.
     pub fn replay_then<R>(&self, history: usize, f: impl FnOnce(Vec<u8>) -> R) -> R {
-        let term = self.term.lock();
-        let bytes = self.replay_of(&term, history);
+        let mut term = self.term.lock();
+        let bytes = self.replay_of(&mut term, history);
         f(bytes)
     }
 
@@ -808,38 +1022,33 @@ impl Pane {
         lines.join("\n")
     }
 
-    fn replay_of(&self, term: &Term<Listener>, history: usize) -> Vec<u8> {
-        let grid = term.grid();
+    fn replay_of(&self, term: &mut Term<Listener>, history: usize) -> Vec<u8> {
         let mode = *term.mode();
         let mut out = String::new();
         let alt = mode.contains(TermMode::ALT_SCREEN);
-        if alt {
-            out.push_str("\x1b[?1049h");
-        }
-        let hist = if alt { 0 } else { grid.history_size().min(history) as i32 };
-        let rows = grid.screen_lines() as i32;
-        let cols = grid.columns();
         let mut spans = Spans::default();
-        let mut wrapped = false;
-        for (n, line) in (-hist..rows).enumerate() {
-            // A row the text ran on from goes on without a line break, so the terminal wraps it
-            // itself and can rewrap it when its width changes.
-            if n > 0 && !wrapped {
-                out.push_str("\r\n");
-            }
-            let row = &grid[Line(line)];
-            wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-            out.push_str(&spans.row(row, cols, wrapped));
-            out.push_str("\x1b[0m");
-        }
-        let cursor = term.grid().cursor.point;
-        out.push_str(&format!("\x1b[{};{}H", cursor.line.0 + 1, cursor.column.0 + 1));
-        // Whatever the shell is in now (its prompt, the line being typed) goes on from the cursor.
-        if !alt {
-            let live = self.feed.lock().unwrap().mark.as_deref().map(Semantic::of).unwrap_or(Semantic::Output);
-            if live != spans.semantic {
-                out.push_str(&live.mark(false));
-            }
+        if alt {
+            // A full-screen program is up. The screen under it and its scrollback come first: the
+            // terminal keeps them for when the program ends, and so does whatever is made from
+            // this (a client's terminal, the pane of the dinod taking this one over). The
+            // emulator only gives the screen that is up, so the other is brought up for it and
+            // put back; going back clears the program's screen and sets its keyboard mode from
+            // what the program pushed, so both are put back as they were.
+            let over = term.grid().clone();
+            term.swap_alt();
+            screen(term.grid(), history, &mut spans, &mut out);
+            self.mark_live(&mut spans, &mut out);
+            term.swap_alt();
+            *term.grid_mut() = over;
+            let keys = KeyboardModes::from_bits_truncate(kitty(mode));
+            Handler::set_keyboard_mode(term, keys, KeyboardModesApplyBehavior::Replace);
+            // Cleared too: rows are written as a blank screen takes them, and not every terminal
+            // comes to its alternate screen blank.
+            out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
+            screen(term.grid(), 0, &mut spans, &mut out);
+        } else {
+            screen(term.grid(), history, &mut spans, &mut out);
+            self.mark_live(&mut spans, &mut out);
         }
         let set = |on: bool, code: &str, out: &mut String| {
             if on {
@@ -859,17 +1068,7 @@ impl Pane {
         if !mode.contains(TermMode::SHOW_CURSOR) {
             out.push_str("\x1b[?25l");
         }
-        let kitty = [
-            (TermMode::DISAMBIGUATE_ESC_CODES, 1),
-            (TermMode::REPORT_EVENT_TYPES, 2),
-            (TermMode::REPORT_ALTERNATE_KEYS, 4),
-            (TermMode::REPORT_ALL_KEYS_AS_ESC, 8),
-            (TermMode::REPORT_ASSOCIATED_TEXT, 16),
-        ]
-        .iter()
-        .filter(|(m, _)| mode.contains(*m))
-        .map(|(_, bit)| bit)
-        .sum::<u8>();
+        let kitty = kitty(mode);
         if kitty > 0 {
             out.push_str(&format!("\x1b[={kitty};1u"));
         }
@@ -879,6 +1078,16 @@ impl Pane {
         out.into_bytes()
     }
 
+    /// Whatever the shell is in now (its prompt, the line being typed) goes on from the cursor of
+    /// its screen.
+    fn mark_live(&self, spans: &mut Spans, out: &mut String) {
+        let live = self.feed.lock().unwrap().mark.as_deref().map(Semantic::of).unwrap_or(Semantic::Output);
+        if live != spans.semantic {
+            out.push_str(&live.mark(false));
+            spans.semantic = live;
+        }
+    }
+
     /// `text` as typed text, never keys: escapes and other control characters (C0 but tab and line
     /// breaks, DEL, C1) are dropped, so it can't end the bracketed paste early (`ESC[201~`) and go
     /// on to press keys in the program (`ESC[Z`, Shift+Tab).
@@ -886,6 +1095,36 @@ impl Pane {
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
         self.write(pasted(text, bracketed));
     }
+}
+
+/// `grid`'s rows as a fresh terminal of its size takes them, under up to `history` lines of its
+/// scrollback, and its cursor.
+fn screen(grid: &Grid<Cell>, history: usize, spans: &mut Spans, out: &mut String) {
+    let hist = grid.history_size().min(history) as i32;
+    let cols = grid.columns();
+    let mut wrapped = false;
+    for (n, line) in (-hist..grid.screen_lines() as i32).enumerate() {
+        // A row the text ran on from goes on without a line break, so the terminal wraps it
+        // itself and can rewrap it when its width changes.
+        if n > 0 && !wrapped {
+            out.push_str("\r\n");
+        }
+        let row = &grid[Line(line)];
+        wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        out.push_str(&spans.row(row, cols, wrapped));
+        out.push_str("\x1b[0m");
+    }
+    let cursor = grid.cursor.point;
+    out.push_str(&format!("\x1b[{};{}H", cursor.line.0 + 1, cursor.column.0 + 1));
+}
+
+/// The kitty keyboard protocol's flags that are on in `mode`, as the protocol numbers them.
+fn kitty(mode: TermMode) -> u8 {
+    [(TermMode::DISAMBIGUATE_ESC_CODES, 1), (TermMode::REPORT_EVENT_TYPES, 2), (TermMode::REPORT_ALTERNATE_KEYS, 4), (TermMode::REPORT_ALL_KEYS_AS_ESC, 8), (TermMode::REPORT_ASSOCIATED_TEXT, 16)]
+        .iter()
+        .filter(|(m, _)| mode.contains(*m))
+        .map(|(_, bit)| bit)
+        .sum()
 }
 
 /// What a paste of `text` sends: no control characters but tab and line breaks, so it can't end
@@ -1314,6 +1553,89 @@ mod tests {
 
     const FULLSCREEN: &[&[u8]] = &[b"before\r\n", b"\x1b[?1049h\x1b[Hconversation\r\nPELICAN", b"\x1b[?1049l", b"\r\nResume this session with:\r\n"];
 
+    /// With a full-screen program up (vim, less, an agent on the alternate screen), the replay
+    /// still has the screen under it and its scrollback: a pane made from it (a dinod taking the
+    /// terminal over, a client attaching) shows them again once the program ends, where the
+    /// replay had the program's screen alone and they were gone.
+    #[test]
+    fn a_replay_with_a_fullscreen_program_up_keeps_the_screen_under_it() {
+        let p = pane();
+        for i in 1..=20 {
+            p.feed(format!("line-{i}\r\n").as_bytes());
+        }
+        // (Its keyboard mode set, not pushed: the emulator knows that from nowhere else.)
+        p.feed(b"$ vim notes\r\n\x1b[?1049h\x1b[Hnotes\r\n~\x1b[2;3H\x1b[=5u");
+        let under = "line-1\nline-2";
+        let replay = p.replay(100);
+        // Taking the replay leaves the pane as it was: the program's screen, its cursor and its
+        // keyboard mode.
+        assert_eq!(p.text(100), "notes\n~");
+        assert!(p.replay(100) == replay && replay.ends_with(b"\x1b[=5;1u"));
+        let again = Pane::showing(40, 6, &replay);
+        assert_eq!(again.text(100), "notes\n~");
+        for pane in [&p, &*again] {
+            pane.feed(b"X\x1b[?1049lback");
+            let text = pane.text(100);
+            assert!(text.starts_with(under) && text.ends_with("line-20\n$ vim notes\nback"), "{text}");
+        }
+        // Less scrollback asked for than there is: its last lines, and the program's screen still.
+        let p = pane();
+        for i in 1..=20 {
+            p.feed(format!("line-{i}\r\n").as_bytes());
+        }
+        p.feed(b"\x1b[?1049h\x1b[Hnotes");
+        let again = Pane::showing(40, 6, &p.replay(3));
+        assert_eq!(again.text(100), "notes");
+        again.feed(b"\x1b[?1049l");
+        assert_eq!(again.text(100), "line-13\nline-14\nline-15\nline-16\nline-17\nline-18\nline-19\nline-20");
+    }
+
+    /// All the screen that is up holds: its scrollback and rows, its cursor, and which screen it is.
+    fn held(p: &Pane) -> (Vec<String>, (i32, usize), bool) {
+        let term = p.term.lock();
+        let grid = term.grid();
+        let rows = (-(grid.history_size() as i32)..grid.screen_lines() as i32).map(|line| plain_row(&grid[Line(line)], grid.columns())).collect();
+        (rows, (grid.cursor.point.line.0, grid.cursor.point.column.0), term.mode().contains(TermMode::ALT_SCREEN))
+    }
+
+    /// A terminal that showed something else (a client's, when its connection to dinod went and
+    /// came back) is made the pane's again by starting over and the replay, whichever screen it
+    /// was on: it holds what the pane holds, each screen as its own. One on its alternate screen
+    /// (it showed a full-screen program) took the screen under the program there, which showed
+    /// through wherever the program's screen is blank, and stayed there when the pane had no
+    /// such program up any more.
+    #[test]
+    fn a_terminal_made_the_panes_again_holds_each_screen_as_its_own() {
+        let lines = |p: &Pane, of: &str| (1..=30).for_each(|i| p.feed(format!("{of}-line-{i}\r\n").as_bytes()));
+        let on_main = || {
+            let c = pane();
+            lines(&c, "old");
+            c
+        };
+        let on_alternate = || {
+            let c = on_main();
+            c.feed(format!("\x1b[?1049h\x1b[H{}", "#".repeat(40 * 6)).as_bytes());
+            c
+        };
+        for fullscreen in [true, false] {
+            for (was, client) in [("on its alternate screen", on_alternate()), ("on its main screen", on_main())] {
+                let p = pane();
+                lines(&p, "main");
+                if fullscreen {
+                    p.feed(b"\x1b[?1049h\x1b[Hab\r\n\r\ncd");
+                }
+                client.feed(&[START_OVER, &p.replay(100)].concat());
+                assert_eq!(held(&client), held(&p), "a client {was}, a full-screen program up: {fullscreen}");
+                // The program ends: the screen under it, its scrollback, and where it was on it.
+                if fullscreen {
+                    client.feed(b"\x1b[?1049l");
+                    p.feed(b"\x1b[?1049l");
+                    assert_eq!(held(&client), held(&p), "a client {was}, once the program ended");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_fullscreen_program_ends_on_its_last_screen() {
         let p = pane();
@@ -1368,7 +1690,8 @@ mod tests {
         p.feed(b"\x1b[?1049hfullscreen");
         exit(&p);
         assert!(!p.shared.kept_alt.load(Ordering::Relaxed));
-        assert!(p.replay(100).starts_with(b"\x1b[?1049h"));
+        let again = Pane::showing(40, 6, &p.replay(100));
+        assert!(again.text(100) == "fullscreen" && again.term.lock().mode().contains(TermMode::ALT_SCREEN));
         assert_eq!(p.text(100), "fullscreen");
         // Left it long before exiting, like vim in a shell: the shell's screen stays.
         let p = pane();

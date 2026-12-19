@@ -58,7 +58,7 @@ echo 0.0.1 > "$REL/dino-tui/latest"
 cat > "$W/bin/claude" <<EOF
 #!/bin/sh
 case "\$1" in --version) echo "2.1.296 (Claude Code)"; exit 0 ;; auth) echo '{"loggedIn":false}'; exit 0 ;; -p|--print) echo ok; exit 0 ;; esac
-echo "started base=\${ANTHROPIC_BASE_URL:+yes} args=\$*" >> "$W/agent/log"
+echo "started base=\${ANTHROPIC_BASE_URL:+yes} args=\$* pid=\$\$" >> "$W/agent/log"
 echo "stand-in agent ready"
 while read -r line; do echo "got \$line" >> "$W/agent/log"; done
 EOF
@@ -183,20 +183,27 @@ rm -f "$HOME/.config/dino/update-checked"
 DINO_UPDATE_FEED=$BASE/upd/appcast.xml dino ping >/dev/null
 old="$(dinods | head -n 1)"
 log="$HOME/.config/dino/dinod.log"
-# Restarted: the old dinod gone, a new one up in its place.
-restarted() { ! alive "$old" && dinod_running && dino ping; }
+# A session open through the update.
+sid="$(dino new claude stays put 2>&1)"
+until_ok 15 grep -q "args=.*stays put" "$W/agent/log"
+agent="$(sed -n 's/.*args=.*stays put pid=\([0-9]*\)$/\1/p' "$W/agent/log")"
+# Became it in place: the same dinod process, its session's agent the same one, not started again.
+became() {
+    [ "$(dinods)" = "$old" ] && grep -q "dinod took over [1-9]" "$log" && dino ping && dino ls | grep -q "$sid" \
+        && [ -n "$agent" ] && alive "$agent" && [ "$(grep -c "stays put" "$W/agent/log")" = 1 ]
+}
 if until_ok 60 grep -q "installed dino 99.0.0 in $HOME/.local/bin/dino" "$log"; then
-    # The same binary, put in place again (its time says so); dinod restarts into it once idle.
+    # The same binary, put in place again (its time says so); dinod becomes it once idle.
     if [ "$(sha256sum "$HOME/.local/bin/dino" | cut -d' ' -f1)" = "$before" ] && [ "$(stat -c %Y "$HOME/.local/bin/dino")" -gt 1000000000 ] \
-        && until_ok 30 grep -q "dinod restarting into the new dino" "$log" && until_ok 30 restarted; then
-        result "dinod takes the Linux build from the feed, checks its SHA-256 and signature, installs it, restarts into it" pass
+        && until_ok 30 grep -q "dinod restarting into the new dino" "$log" && until_ok 30 became; then
+        result "dinod takes the Linux build from the feed, checks its SHA-256 and signature, installs it, becomes it with its session running on" pass
     else
-        tail -20 "$log"
-        result "dinod takes the Linux build from the feed, checks its SHA-256 and signature, installs it, restarts into it" "fail (after installing)"
+        tail -20 "$log"; cat "$W/agent/log"; dino ls; echo "dinod was $old, is $(dinods); the session's agent was $agent"
+        result "dinod takes the Linux build from the feed, checks its SHA-256 and signature, installs it, becomes it with its session running on" "fail (after installing)"
     fi
 else
     tail -20 "$log"
-    result "dinod takes the Linux build from the feed, checks its SHA-256 and signature, installs it, restarts into it" fail
+    result "dinod takes the Linux build from the feed, checks its SHA-256 and signature, installs it, becomes it with its session running on" fail
 fi
 
 section "6. dino stop"

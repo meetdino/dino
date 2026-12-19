@@ -91,7 +91,7 @@ Setup
   dino ai suggest|agent -- <request> | search [--json|--pick]
                                     the shell's AI line and history search
   dino mcp [--read-only]            serve dino's sessions to agents over MCP (stdio)
-  dino ping | stop | daemon | --version
+  dino ping | stop | restart | daemon | --version
 
 Every command accepts `-h` or `--help` for its usage.";
 
@@ -137,6 +137,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ("mcp", "dino mcp [--read-only]"),
     ("ping", "dino ping"),
     ("stop", "dino stop"),
+    ("restart", "dino restart"),
     ("daemon", "dino daemon"),
     ("version", "dino version"),
 ];
@@ -210,6 +211,11 @@ fn dino() -> anyhow::Result<()> {
     }
     match cli.first().map(String::as_str) {
         Some("daemon") => return dino_daemon::run(BUILD),
+        // The form of the record a dinod hands the dino replacing it in place (asked by that dinod).
+        Some("handover-format") => {
+            println!("{}", dino_daemon::HANDOVER_FORMAT);
+            return Ok(());
+        }
         Some("lid-watchdog") => {
             dino_daemon::lid_watchdog(cli.get(1).and_then(|p| p.parse().ok()).unwrap_or(0));
             return Ok(());
@@ -336,8 +342,33 @@ fn dino() -> anyhow::Result<()> {
                 println!("dino's background service isn't running.");
                 return Ok(());
             }
-            done(client::request(&Request::Shutdown)?)?;
+            // A dinod that became another dino just then (an update) let the connection go: the
+            // dino it is now is asked.
+            let mut stopped = client::request(&Request::Shutdown);
+            for _ in 0..20 {
+                if !stopped.as_ref().is_err_and(client::dropped) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                match client::Control::open_existing() {
+                    Ok(mut dinod) => stopped = dinod.request(&Request::Shutdown),
+                    Err(_) => stopped = Ok(Response::Ok),
+                }
+            }
+            done(stopped?)?;
             say("Stopped dino's background service. Your sessions resume the next time you open dino or run a dino command.");
+            return Ok(());
+        }
+        // What an update runs once the new dino is in place (the app, `dino`'s own update).
+        Some("restart") => {
+            // Said piped too: how it went is what the command is asked for.
+            let said = match client::restart()? {
+                client::Restarted::Started => "Started dino's background service.".to_string(),
+                client::Restarted::Kept => "dino's background service is this dino now. Your sessions kept running.".to_string(),
+                client::Restarted::Resumed(why) => format!("Restarted dino's background service: your sessions resume. They couldn't be kept running: {}.", printable(&why)),
+                client::Restarted::Stopped => "dino's background service was asked to stop meanwhile, and stops. It starts as this dino the next time you open dino or run a dino command.".to_string(),
+            };
+            println!("{said}");
             return Ok(());
         }
         Some(arg) if is_folder(arg) => return cmd_open(arg, &cli[1..]),
@@ -495,7 +526,7 @@ fn done(resp: Response) -> anyhow::Result<()> {
 
 /// A reply this dino doesn't know: dinod is a different version.
 fn unexpected() -> anyhow::Error {
-    anyhow::anyhow!("dino's background service is running a different version of dino.\nRun `dino stop`, then run this command again. Your sessions resume.")
+    anyhow::anyhow!("dino's background service is running a different version of dino.\nRun `dino restart`, then run this command again. Your sessions keep running.")
 }
 
 /// dinod's error, with what to do about it when the command line knows better.
