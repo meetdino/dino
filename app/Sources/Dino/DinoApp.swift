@@ -1553,7 +1553,9 @@ struct ClaudeAccountsUsage: View {
                         Text("didn't answer").foregroundStyle(.secondary)
                     } else if let m = a.modelLimit {
                         // Its other models still answer: said as which one doesn't, and until when.
-                        Text(m.back.map { "\(m.model) back at \(Clock.short($0))" } ?? "at \(m.model)'s limit").foregroundStyle(.secondary)
+                        // ("until": for a refusal that named no window it's when dino asks again.)
+                        Text(m.back.map { "no \(m.model) until \(Clock.short($0))" } ?? "at \(m.model)'s limit").foregroundStyle(.secondary)
+                            .lineLimit(1).layoutPriority(1)
                     } else if a.turned_off == true {
                         Text("turned off").foregroundStyle(.secondary)
                     } else if a.spent {
