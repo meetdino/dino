@@ -192,7 +192,7 @@ fn attach_retrying(connect: impl Fn() -> io::Result<UnixStream>, id: &str, cols:
 }
 
 /// The connection went before dinod answered: not an answer of its own.
-fn dropped(e: &io::Error) -> bool {
+pub fn dropped(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionRefused)
 }
 

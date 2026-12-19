@@ -346,7 +346,7 @@ fn dino() -> anyhow::Result<()> {
             // dino it is now is asked.
             let mut stopped = client::request(&Request::Shutdown);
             for _ in 0..20 {
-                if !stopped.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof) {
+                if !stopped.as_ref().is_err_and(client::dropped) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
