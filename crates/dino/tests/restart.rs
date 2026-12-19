@@ -30,7 +30,11 @@ impl Dir {
     }
 
     fn dino(&self, args: &[&str]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dino"));
+        self.command(env!("CARGO_BIN_EXE_dino"), args).output().unwrap()
+    }
+
+    fn command(&self, program: &str, args: &[&str]) -> Command {
+        let mut cmd = Command::new(program);
         cmd.args(args)
             .env_clear()
             .env("HOME", self.0.join("home"))
@@ -45,7 +49,7 @@ impl Dir {
         if let Some(test) = self.1 {
             cmd.env("DINO_HANDOVER_TEST", test);
         }
-        cmd.output().unwrap()
+        cmd
     }
 
     fn ask(&self, r: &Request) -> Response {
@@ -213,4 +217,37 @@ fn a_stop_asked_while_dinod_becomes_another_dino_stops_it() {
     // What asked it to restart starts it again, as after any hand-over that didn't come through.
     let said = restarting.join().unwrap();
     assert!(said.contains("resume") && said.contains("asked to stop"), "{said}");
+}
+
+/// Under launchd dinod is kept by the app's executable, which an update replaces too: it says it
+/// can become the new one, and dinod tells it to once dinod itself has.
+#[test]
+fn what_keeps_dinod_is_told_to_become_the_new_app_once_dinod_is_the_new_dino() {
+    let dir = Dir::new("host", None);
+    let told = dir.0.join("told");
+    let keeps = r#"trap 'echo told > "$TOLD"' USR2; "$DINO" daemon > /dev/null 2>&1 & while kill -0 $! 2> /dev/null; do wait; done"#;
+    let mut host = dir.command("/bin/sh", &["-c", keeps]).env("DINO", env!("CARGO_BIN_EXE_dino")).env("TOLD", &told).env("DINO_HOST_BECOMES", "1").spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while UnixStream::connect(dir.socket()).is_err() {
+        assert!(Instant::now() < until, "dinod didn't start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let Response::Version { keeps_sessions, took_over, .. } = dir.ask(&Request::Version) else { panic!("no version") };
+    assert!(keeps_sessions && !took_over);
+    let id = dir.shell();
+    let (shell, _) = dir.pids(&id, "before");
+
+    assert!(dir.restart().contains("kept running"));
+    let until = Instant::now() + Duration::from_secs(10);
+    while !told.exists() {
+        assert!(Instant::now() < until, "what keeps dinod wasn't told");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let Response::Version { keeps_sessions, took_over, .. } = dir.ask(&Request::Version) else { panic!("no version") };
+    assert!(keeps_sessions && took_over);
+    // The shell it types into doesn't know of any of it.
+    assert!(std::fs::read_to_string(&told).is_ok() && dir.pids(&id, "after").0 == shell);
+
+    drop(dir);
+    host.wait().unwrap();
 }
