@@ -823,6 +823,10 @@ struct Response: Decodable {
     /// Which build of dino it is (the commit), and the binary it runs from; nil from an older dinod.
     var build: String?
     var exe: String?
+    /// It can become the dino of a new build of this app in place, its sessions running on, and
+    /// whether it did (launchd hasn't started the build it is now); nil from an older dinod.
+    var keeps_sessions: Bool?
+    var took_over: Bool?
 }
 
 /// Keeping agents running with the lid closed, as dinod sees it.
@@ -1245,11 +1249,13 @@ enum DinoEnvironment {
     }()
     static let socketPath = "\(home)/dinod.sock"
 
-    /// `dino ping` starts dinod (with the login PATH) if it isn't running.
-    static func ensureDaemon() throws {
+    /// `dino ping` starts dinod (with the login PATH) if it isn't running. `restart`: `dino restart`,
+    /// which also has a running one become this app's dino in place, its sessions running on.
+    static func ensureDaemon(restart: Bool = false) throws {
+        let command = restart ? "restart" : "ping"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: dinoBinary)
-        p.arguments = ["ping"]
+        p.arguments = [command]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = loginPath
         p.environment = env
@@ -1266,7 +1272,7 @@ enum DinoEnvironment {
         guard p.terminationStatus == 0 else {
             // What it said, not a guess: on a new Mac, say, the folder it couldn't make.
             let why = String(decoding: said, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw DinoError.daemon("dino's background service didn't start: \(why.isEmpty ? "`dino ping` exited with \(p.terminationStatus)" : why)")
+            throw DinoError.daemon("dino's background service didn't start: \(why.isEmpty ? "`dino \(command)` exited with \(p.terminationStatus)" : why)")
         }
     }
 }

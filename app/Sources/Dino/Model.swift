@@ -328,6 +328,10 @@ final class DinoModel: ObservableObject {
     /// the agent. Offered a restart like an outdated one (LaunchAgent.swift).
     @Published var daemonUnmanaged = false
     @Published var restartingDaemon = false
+    /// dinod can become this app's dino in place, its sessions running on: restarting it (an
+    /// update, a dinod from another build) cuts nothing off. Not one outside this app's launch
+    /// agent, which has to stop to start under it.
+    @Published var daemonKeepsSessions = false
 
     /// dinod's tag for the state last applied: it answers once there's something else to show.
     private var stateSeen: UInt64?
