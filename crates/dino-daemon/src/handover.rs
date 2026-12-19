@@ -201,9 +201,8 @@ fn become_dino(exe: &Path, env: &[(&str, &OsStr)], keep: &[RawFd]) -> std::io::E
         // SAFETY: only this thread's view of the descriptors changes.
         let own = unsafe { libc::unshare(libc::CLONE_FILES) } == 0;
         let open: Vec<RawFd> = std::fs::read_dir("/proc/thread-self/fd").into_iter().flatten().flatten().filter_map(|f| f.file_name().to_str()?.parse().ok()).collect();
-        for fd in open.into_iter().filter(|fd| *fd > 2) {
-            close_on_exec(fd, !keep.contains(&fd));
-        }
+        open.into_iter().filter(|fd| *fd > 2).for_each(|fd| close_on_exec(fd, true));
+        keep.iter().for_each(|fd| close_on_exec(*fd, false));
         let e = std::os::unix::process::CommandExt::exec(&mut cmd);
         if !own {
             keep.iter().for_each(|fd| close_on_exec(*fd, true));
