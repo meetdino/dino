@@ -161,6 +161,39 @@ fn sessions_go_on_in_their_terminals_when_dinod_becomes_another_dino() {
     assert_eq!(dir.pids(&closed, "closed-3"), closed_before);
 }
 
+/// An agent typed into a shell is mid-turn: it still is to the dino that takes over, which hasn't
+/// seen its terminal written to yet and has none of its calls out (they ended with the dinod
+/// before, and the agent makes them again). That alone read as a turn interrupted.
+#[test]
+fn a_turn_under_way_is_still_one_after_dinod_becomes_another_dino() {
+    use std::io::{Read, Write};
+    let dir = Dir::new("turn", None);
+    let id = dir.shell();
+    let activity = || {
+        let Response::State { sessions, .. } = dir.ask(&Request::State) else { panic!("no state") };
+        sessions.into_iter().find(|s| s.id == id).and_then(|s| s.activity)
+    };
+    // What it draws while it works, a line every two seconds; and its hook says a turn began.
+    let draws = "while :; do printf .; sleep 2; done";
+    assert!(matches!(dir.ask(&Request::SendInput { id: id.clone(), text: draws.into(), submit: true }), Response::Ok));
+    let hooks = std::fs::read_to_string(dir.0.join(format!("dino/run/{id}/claude-hooks.json"))).unwrap();
+    let url = hooks.split('"').find(|part| part.starts_with("http://127.0.0.1:")).expect("its hook's address");
+    let (at, path) = url.trim_start_matches("http://").split_once('/').unwrap();
+    let body = r#"{"hook_event_name":"UserPromptSubmit","prompt":"count"}"#;
+    let mut hook = std::net::TcpStream::connect(at).unwrap();
+    write!(hook, "POST /{path} HTTP/1.1\r\nHost: {at}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut answer = String::new();
+    let _ = hook.read_to_string(&mut answer);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{}", answer.lines().next().unwrap_or_default());
+    assert_eq!(activity().as_deref(), Some("working"));
+
+    assert!(dir.restart().contains("kept running"));
+    for _ in 0..30 {
+        assert_eq!(activity().as_deref(), Some("working"));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The dino that takes over ends rather than hold the sessions where nothing reaches them: dinod
 /// is started afresh, and they resume.
 fn resumes_when_the_dino_taking_over(fails: &'static str) {

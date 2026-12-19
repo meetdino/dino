@@ -2073,7 +2073,9 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     let subscribers: Subscribers = Arc::default();
     let last_output: Arc<Mutex<Option<Instant>>> = Arc::default();
     let poked: Arc<Mutex<Option<Instant>>> = Arc::default();
-    let last_write: Arc<Mutex<Option<Instant>>> = Arc::default();
+    // A terminal handed over was written to until just now, for all this dinod knows: an agent
+    // mid-turn in it hasn't gone quiet (see `stats`) for not having been seen yet.
+    let last_write: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(handed.as_ref().map(|_| Instant::now())));
     let local_url: Arc<Mutex<Option<String>>> = Arc::default();
     let (subs, last, poke, write, url) = (subscribers.clone(), last_output.clone(), poked.clone(), last_write.clone(), local_url.clone());
     let mut tail = String::new();
