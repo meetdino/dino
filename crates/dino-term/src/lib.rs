@@ -298,7 +298,27 @@ impl Dimensions for TermSize {
 /// Held for writing while this process hands its terminals to the dino replacing it: no pane
 /// reads its program's output meanwhile, so none of it is lost between the screen kept for the
 /// next dinod and the next dinod's first read (it waits in the kernel's buffer).
-pub static HANDOVER: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static HANDOVER: std::sync::RwLock<()> = std::sync::RwLock::new(());
+/// A hand-over is waiting for `HANDOVER`, or has it: no pane begins a read. A pane with output
+/// coming takes the lock again as soon as it lets it go, and the hand-over, woken for it each
+/// time, kept finding it taken: for seconds, on a busy Mac.
+static HANDING_OVER: AtomicBool = AtomicBool::new(false);
+
+/// No pane reads its program's output while this is held (see `HANDOVER`).
+pub struct Unread(Option<std::sync::RwLockWriteGuard<'static, ()>>);
+
+/// Wait for the reads under way, and hold every pane's next one back.
+pub fn hold_unread() -> Unread {
+    HANDING_OVER.store(true, Ordering::SeqCst);
+    Unread(Some(HANDOVER.write().unwrap()))
+}
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        HANDING_OVER.store(false, Ordering::SeqCst);
+        self.0.take();
+    }
+}
 
 /// The program of an adopted pane (see [`Pane::adopt`]): stopped by its pid.
 #[derive(Debug)]
@@ -605,9 +625,9 @@ impl Pane {
             loop {
                 // Nothing is read while the terminals are handed over (see `HANDOVER`): what a
                 // read took and the emulator hasn't seen would be lost with this process's
-                // threads. So a read begins only when there's something to read, under the gate,
-                // and what it took is in the emulator before the gate is let go.
-                let gate = HANDOVER.read().unwrap();
+                // threads. So a read begins only when there's something to read (only this
+                // thread reads it, so it's still there), under the gate, and what it took is in
+                // the emulator before the gate is let go.
                 if let Some(fd) = fd {
                     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
                     // SAFETY: one pollfd of ours.
@@ -615,6 +635,10 @@ impl Pane {
                         continue;
                     }
                 }
+                while HANDING_OVER.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let gate = HANDOVER.read().unwrap();
                 let Ok(n) = reader.read(&mut buf) else { break };
                 if n == 0 {
                     break;

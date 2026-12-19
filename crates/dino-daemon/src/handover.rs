@@ -6,7 +6,7 @@
 //! the next dinod reads as it starts: which descriptor is what, each terminal's program and size,
 //! what the proxy knows that running agents count on (`dino_proxy::Kept`), and the sessions closed
 //! with time left to undo it. Each terminal's screen is kept beside it, whole, and nothing of a
-//! terminal is read between that and the next dinod's first read (`dino_term::HANDOVER`).
+//! terminal is read between that and the next dinod's first read (`dino_term::hold_unread`).
 //!
 //! `dino restart` asks for it (crates/dino/src/client.rs), and starts dinod as after `dino stop`
 //! whenever this doesn't come through: the dino asked can't take over (it says why, and goes on),
@@ -138,8 +138,8 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
     let closed: Vec<_> = d.closed.lock().unwrap().iter().filter(|c| !c.session.pane.is_exited()).map(|c| (c.session.clone(), c.at, c.until.saturating_duration_since(now))).collect();
     let record_closed = closed.iter().map(|(s, at, left)| Closed { session: crate::snapshot(d, s), at: *at, left_ms: left.as_millis() as u64 }).collect();
     let sessions = d.sessions.lock().unwrap().clone();
-    // No terminal is read from here on (see `dino_term::HANDOVER`).
-    let gate = dino_term::HANDOVER.write().unwrap();
+    // No terminal is read from here on.
+    let gate = dino_term::hold_unread();
     let home = &d.home;
     let _ = std::fs::remove_dir_all(dir(home));
     if let Err(e) = std::fs::create_dir_all(dir(home)) {
