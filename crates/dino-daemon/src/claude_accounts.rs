@@ -250,8 +250,6 @@ fn rows(accounts: impl Iterator<Item = (u32, Option<Limited>, Option<Quota>, Opt
     let accounts = accounts
         .map(|(number, spent, quota, name)| {
             let me = me.as_ref().filter(|_| number == 1);
-            // At the limit of one model alone: said as what it didn't answer, and it isn't spent.
-            let trouble = spent.as_ref().and_then(|l| l.model.as_ref()).map(|m| format!("{m} calls, at that model's limit; its other models still answer"));
             Row {
                 number,
                 spent,
@@ -260,7 +258,7 @@ fn rows(accounts: impl Iterator<Item = (u32, Option<Limited>, Option<Quota>, Opt
                 email: me.and_then(|m| m.email.clone()),
                 plan: me.and_then(|m| m.plan.clone()),
                 signed_out: false,
-                trouble,
+                trouble: None,
             }
         })
         .collect();
@@ -506,7 +504,9 @@ mod tests {
         let list = rows(vec![(1, Some(mark(None)), None, None), (2, Some(mark(Some("claude-fable-5-2"))), None, Some("two".to_string()))].into_iter(), None);
         assert_eq!((list[0].answering, list[0].spent, list[0].trouble.as_deref()), (false, true, None));
         assert_eq!((list[1].answering, list[1].spent, list[1].retry_at), (true, false, Some(at + 900)));
-        assert_eq!(list[1].trouble.as_deref(), Some("claude-fable-5-2 calls, at that model's limit; its other models still answer"));
+        // At one model's limit: said as that, not as a failure to answer.
+        assert_eq!((list[1].model_limit.as_deref(), list[1].trouble.as_deref()), (Some("claude-fable-5-2"), None));
+        assert_eq!(list[0].model_limit, None);
     }
 
     /// Signing in to an account that's here already leaves no trace, not even for a moment: while

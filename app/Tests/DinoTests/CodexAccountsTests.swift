@@ -33,6 +33,13 @@ final class CodexAccountsTests: XCTestCase {
         // It answered with an error: said so, with what.
         let odd = account(#"{"number":2,"answering":false,"spent":false,"trouble":"ChatGPT answered 400: bad header"}"#)
         XCTAssertEqual(AccountsSection.status(odd), "Didn't answer (ChatGPT answered 400: bad header)")
+        // At one model's limit alone: which model and until when, not "didn't answer".
+        let fable = account(#"{"number":2,"answering":false,"spent":false,"retry_at":1790000000,"resets_at":1790500000,"model_limit":"claude-fable-5-2"}"#)
+        XCTAssertEqual(fable.modelLimit?.model, "fable-5-2")
+        XCTAssertEqual(fable.modelLimit?.back, 1_790_000_000, "when dino asks it for that model again")
+        XCTAssertEqual(AccountsSection.status(fable), "Ready, but at fable-5-2's limit until \(Clock.short(1_790_000_000))")
+        let on = account(#"{"number":2,"answering":true,"spent":false,"model_limit":"claude-fable-5-2"}"#)
+        XCTAssertEqual(AccountsSection.status(on), "Answering now, but at fable-5-2's limit")
         XCTAssertEqual(AccountsKind.codex.title, "ChatGPT Accounts for Codex")
         XCTAssertEqual(AccountsKind.claude.title, "Claude Accounts")
     }

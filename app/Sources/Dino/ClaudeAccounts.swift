@@ -32,12 +32,15 @@ struct ClaudeAccountInfo: Codable, Equatable, Identifiable {
     /// What it answered instead of an answer, other than a limit or a refused sign-in ("ChatGPT
     /// answered 400: …"): passed over until `retry_at`. Nil from an older dinod.
     var trouble: String?
+    /// The one model it's at its limit for ("claude-fable-5-2"), while its other models still
+    /// answer; it isn't `spent`. Nil from an older dinod (which says it as `trouble`).
+    var model_limit: String?
 
     /// Whose accounts these are, as the proxy names a session on one: "Claude", or "ChatGPT" for
     /// Codex's. Not in dinod's answer: set as the list comes in.
     var agent = "Claude"
 
-    enum CodingKeys: String, CodingKey { case number, answering, chosen, spent, turned_off, resets_at, retry_at, windows, name, email, plan, signed_out, trouble }
+    enum CodingKeys: String, CodingKey { case number, answering, chosen, spent, turned_off, resets_at, retry_at, windows, name, email, plan, signed_out, trouble, model_limit }
 
     var isSignedOut: Bool { signed_out == true }
 
@@ -49,6 +52,9 @@ struct ClaudeAccountInfo: Codable, Equatable, Identifiable {
     var short: String { name ?? "\(agent) account \(number)" }
     /// When it can answer again: its reset, or else when dino tries it again.
     var backAt: UInt64? { resets_at ?? retry_at }
+    /// The model it's at its limit for, as dino names models ("fable-5-2"), and when dino asks it
+    /// for that model again.
+    var modelLimit: (model: String, back: UInt64?)? { model_limit.map { (shortModel($0), retry_at ?? resets_at) } }
     var isOwn: Bool { number == 1 }
     var isChosen: Bool { chosen == true }
     /// Chosen with Use This Account: another account than the one Claude Code signed in with.
@@ -325,12 +331,15 @@ struct AccountsSection: View {
 
     /// "Answering now", "Ready", "At its limit until 14:00".
     private func status(_ a: ClaudeAccountInfo) -> (text: String, color: Color) {
-        (Self.status(a), a.answering ? .green : a.spent || a.isSignedOut || a.trouble != nil ? .orange : .secondary)
+        (Self.status(a), a.answering ? .green : a.spent || a.isSignedOut || a.trouble != nil || a.model_limit != nil ? .orange : .secondary)
     }
 
     static func status(_ a: ClaudeAccountInfo) -> String {
         if a.isSignedOut { return "Signed out: sign in to it again" }
         if let t = a.trouble { return a.retry_at.map { "Didn't answer (\(t)), trying again at \(Clock.short($0))" } ?? "Didn't answer (\(t))" }
+        if let m = a.modelLimit {
+            return (a.answering ? "Answering now" : "Ready") + ", but at \(m.model)'s limit" + (m.back.map { " until \(Clock.short($0))" } ?? "")
+        }
         if a.answering { return "Answering now" }
         guard a.spent else { return "Ready" }
         if let t = a.resets_at { return "At its limit until \(Clock.short(t))" }

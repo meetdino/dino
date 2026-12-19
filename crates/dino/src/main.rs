@@ -1134,10 +1134,16 @@ fn account_row_name(a: &dino_core::ipc::AccountInfo, own: &str) -> String {
 }
 
 /// What a Claude account is doing now: "answering now", "ready", "at its limit until today 14:00";
-/// "chosen, …" for the one the user chose to answer first.
+/// "chosen, …" for the one the user chose to answer first. One at the limit of one model alone
+/// says which and until when, after what it does for the others.
 fn account_state(a: &dino_core::ipc::ClaudeAccountInfo) -> String {
     let state = match (a.answering, a.spent, a.resets_at, a.retry_at) {
         _ if a.signed_out => "signed out: sign in to it again (`dino codex-accounts add`)".into(),
+        _ if a.model_limit.is_some() => {
+            let model = printable(a.model_limit.as_deref().unwrap_or_default());
+            let until = a.retry_at.or(a.resets_at).map(|t| format!(" until {}", automations::when(t))).unwrap_or_default();
+            format!("{}, but at {model}'s limit{until}", if a.answering { "answering now" } else { "ready" })
+        }
         (_, _, _, Some(t)) if a.trouble.is_some() => format!("didn't answer ({}), tried again {}", printable(a.trouble.as_deref().unwrap_or_default()), automations::when(t)),
         (true, ..) => "answering now".into(),
         (_, true, Some(t), _) => format!("at its limit until {}", automations::when(t)),
