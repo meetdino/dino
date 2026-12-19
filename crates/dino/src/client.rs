@@ -59,13 +59,17 @@ pub enum Restarted {
     Kept,
     /// dinod was stopped and started, its sessions resuming, and why.
     Resumed(String),
+    /// dinod was asked to stop meanwhile (`dino stop`), and stops: whoever asked wants it stopped,
+    /// and the next one started is this dino anyway.
+    Stopped,
 }
 
 /// Have the running dinod become this dino (the one at this path now: an update put it in the
 /// place of the one dinod runs), its sessions going on in their terminals (`Request::Handover`).
 /// Whenever that doesn't come through, dinod starts as after `dino stop` and the sessions resume:
 /// it answers that it can't (an older dinod doesn't know the request), and is stopped; or the
-/// dino taking over ends (it couldn't read what it was handed, or didn't get to serving).
+/// dino taking over ends (it couldn't read what it was handed, or didn't get to serving). A dinod
+/// asked to stop meanwhile stops, and stays stopped.
 pub fn restart() -> io::Result<Restarted> {
     let path = ipc::socket_path();
     let Ok(mut asked) = UnixStream::connect(&path) else {
@@ -77,6 +81,7 @@ pub fn restart() -> io::Result<Restarted> {
     // It only answers when it can't; becoming this dino closes its end.
     if let Ok((_, answer)) = ipc::read_frame(&mut asked) {
         let why = match serde_json::from_slice(&answer) {
+            Ok(Response::Stopping) => return Ok(Restarted::Stopped),
             Ok(Response::Error { message }) => message,
             _ => "it didn't say why".into(),
         };

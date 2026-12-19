@@ -342,7 +342,20 @@ fn dino() -> anyhow::Result<()> {
                 println!("dino's background service isn't running.");
                 return Ok(());
             }
-            done(client::request(&Request::Shutdown)?)?;
+            // A dinod that became another dino just then (an update) let the connection go: the
+            // dino it is now is asked.
+            let mut stopped = client::request(&Request::Shutdown);
+            for _ in 0..20 {
+                if !stopped.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                match client::Control::open_existing() {
+                    Ok(mut dinod) => stopped = dinod.request(&Request::Shutdown),
+                    Err(_) => stopped = Ok(Response::Ok),
+                }
+            }
+            done(stopped?)?;
             say("Stopped dino's background service. Your sessions resume the next time you open dino or run a dino command.");
             return Ok(());
         }
@@ -353,6 +366,7 @@ fn dino() -> anyhow::Result<()> {
                 client::Restarted::Started => "Started dino's background service.".to_string(),
                 client::Restarted::Kept => "dino's background service is this dino now. Your sessions kept running.".to_string(),
                 client::Restarted::Resumed(why) => format!("Restarted dino's background service: your sessions resume. They couldn't be kept running: {}.", printable(&why)),
+                client::Restarted::Stopped => "dino's background service was asked to stop meanwhile, and stops. It starts as this dino the next time you open dino or run a dino command.".to_string(),
             };
             println!("{said}");
             return Ok(());

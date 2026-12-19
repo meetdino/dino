@@ -1884,8 +1884,12 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 let ending = handover::ENDING.lock().unwrap();
                 let e = handover::go(d, &exe);
                 drop(ending);
-                eprintln!("{} dinod goes on as it was: {e:#}", stamp());
-                Response::Error { message: format!("{e:#}") }
+                if handover::STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+                    Response::Stopping
+                } else {
+                    eprintln!("{} dinod goes on as it was: {e:#}", stamp());
+                    Response::Error { message: format!("{e:#}") }
+                }
             }
             Request::Shutdown => {
                 eprintln!("{} dinod stopping: asked to by {}", stamp(), peer(&stream));

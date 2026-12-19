@@ -224,27 +224,35 @@ fn no_more_files_are_open_after_each_time_dinod_becomes_another_dino() {
     assert!(first > 0 && later.iter().all(|n| *n <= first), "open files after the first time: {first}; after the next three: {later:?}");
 }
 
-/// `dino stop` while dinod is becoming another dino: it stops, rather than answer that it did and
-/// go on as the new dino.
+/// `dino stop` while dinod is becoming another dino (an update's restart): it stops, rather than
+/// answer that it did and go on as the new dino; and what asked for the restart leaves it stopped,
+/// as whoever typed `dino stop` wants it.
 #[test]
-fn a_stop_asked_while_dinod_becomes_another_dino_stops_it() {
-    let dir = std::sync::Arc::new(Dir::new("stop", Some("slow")));
+fn a_stop_asked_while_dinod_becomes_another_dino_stops_it_for_good() {
+    // In this test dinod waits, about to become the other dino, until a stop is asked.
+    let dir = std::sync::Arc::new(Dir::new("stop", Some("stop")));
     let id = dir.shell();
-    let (_, dinod) = dir.pids(&id, "before");
+    let (shell, dinod) = dir.pids(&id, "before");
+    let alive = |pid: u32| Command::new("/bin/kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().unwrap().success();
 
     let restarting = std::thread::spawn({
         let dir = dir.clone();
         move || dir.restart()
     });
-    std::thread::sleep(Duration::from_millis(400));
+    let until = Instant::now() + Duration::from_secs(20);
+    while !std::fs::read_to_string(dir.0.join("dino/dinod.log")).unwrap_or_default().contains("to become") {
+        assert!(Instant::now() < until, "dinod wasn't asked to become another dino");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(dir.dino(&["stop"]).status.success());
-    // It answers, then closes its sessions and ends.
+    let said = restarting.join().unwrap();
+    assert!(said.contains("asked to stop meanwhile"), "{said}");
+    // It answers, then closes its sessions and ends; nothing starts it again.
     let until = Instant::now() + Duration::from_secs(10);
-    while Command::new("/bin/kill").args(["-0", &dinod.to_string()]).stderr(Stdio::null()).status().unwrap().success() {
-        assert!(Instant::now() < until, "dinod {dinod} went on after dino stop");
+    while alive(dinod) || alive(shell) {
+        assert!(Instant::now() < until, "dinod {dinod} or its shell {shell} went on after dino stop");
         std::thread::sleep(Duration::from_millis(50));
     }
-    // What asked it to restart starts it again, as after any hand-over that didn't come through.
-    let said = restarting.join().unwrap();
-    assert!(said.contains("resume") && said.contains("asked to stop"), "{said}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(UnixStream::connect(dir.socket()).is_err(), "dinod was started again after dino stop");
 }

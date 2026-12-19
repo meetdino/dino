@@ -807,6 +807,8 @@ pub enum Response {
     Error {
         message: String,
     },
+    /// To `Handover`: dinod was asked to stop meanwhile (`Shutdown`), and stops.
+    Stopping,
     /// `installed`: a newer `dino` this dinod put in place of its own binary; it becomes that one
     /// once no agent is working and no shell is running a command. `launchd`: the launch agent
     /// running this dinod (its label), if launchd started it. `build`: which build of `dino` it
