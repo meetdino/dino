@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::grid::{Dimensions, Row};
+use alacritty_terminal::grid::{Dimensions, Grid, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::term::{Config, TermMode};
-use alacritty_terminal::vte::ansi::{Color as AColor, Handler, Hyperlink as VteHyperlink, NamedColor, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color as AColor, Handler, Hyperlink as VteHyperlink, KeyboardModes, KeyboardModesApplyBehavior, NamedColor, Processor, Rgb};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 /// Colors reported to apps that query them (OSC 10/11); agents use this to pick a light/dark theme.
@@ -956,15 +956,15 @@ impl Pane {
     /// Bytes that bring a fresh terminal of the same size to this pane's state: up to `history`
     /// scrollback lines, the screen, cursor, title, and the input modes the app turned on.
     pub fn replay(&self, history: usize) -> Vec<u8> {
-        let term = self.term.lock();
-        self.replay_of(&term, history)
+        let mut term = self.term.lock();
+        self.replay_of(&mut term, history)
     }
 
     /// Compute the replay and run `f` with it before any further output is processed, so a
     /// subscriber added in `f` sees exactly the bytes after the replay.
     pub fn replay_then<R>(&self, history: usize, f: impl FnOnce(Vec<u8>) -> R) -> R {
-        let term = self.term.lock();
-        let bytes = self.replay_of(&term, history);
+        let mut term = self.term.lock();
+        let bytes = self.replay_of(&mut term, history);
         f(bytes)
     }
 
@@ -1006,38 +1006,31 @@ impl Pane {
         lines.join("\n")
     }
 
-    fn replay_of(&self, term: &Term<Listener>, history: usize) -> Vec<u8> {
-        let grid = term.grid();
+    fn replay_of(&self, term: &mut Term<Listener>, history: usize) -> Vec<u8> {
         let mode = *term.mode();
         let mut out = String::new();
         let alt = mode.contains(TermMode::ALT_SCREEN);
-        if alt {
-            out.push_str("\x1b[?1049h");
-        }
-        let hist = if alt { 0 } else { grid.history_size().min(history) as i32 };
-        let rows = grid.screen_lines() as i32;
-        let cols = grid.columns();
         let mut spans = Spans::default();
-        let mut wrapped = false;
-        for (n, line) in (-hist..rows).enumerate() {
-            // A row the text ran on from goes on without a line break, so the terminal wraps it
-            // itself and can rewrap it when its width changes.
-            if n > 0 && !wrapped {
-                out.push_str("\r\n");
-            }
-            let row = &grid[Line(line)];
-            wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-            out.push_str(&spans.row(row, cols, wrapped));
-            out.push_str("\x1b[0m");
-        }
-        let cursor = term.grid().cursor.point;
-        out.push_str(&format!("\x1b[{};{}H", cursor.line.0 + 1, cursor.column.0 + 1));
-        // Whatever the shell is in now (its prompt, the line being typed) goes on from the cursor.
-        if !alt {
-            let live = self.feed.lock().unwrap().mark.as_deref().map(Semantic::of).unwrap_or(Semantic::Output);
-            if live != spans.semantic {
-                out.push_str(&live.mark(false));
-            }
+        if alt {
+            // A full-screen program is up. The screen under it and its scrollback come first: the
+            // terminal keeps them for when the program ends, and so does whatever is made from
+            // this (a client's terminal, the pane of the dinod taking this one over). The
+            // emulator only gives the screen that is up, so the other is brought up for it and
+            // put back; going back clears the program's screen and sets its keyboard mode from
+            // what the program pushed, so both are put back as they were.
+            let over = term.grid().clone();
+            term.swap_alt();
+            screen(term.grid(), history, &mut spans, &mut out);
+            self.mark_live(&mut spans, &mut out);
+            term.swap_alt();
+            *term.grid_mut() = over;
+            let keys = KeyboardModes::from_bits_truncate(kitty(mode));
+            Handler::set_keyboard_mode(term, keys, KeyboardModesApplyBehavior::Replace);
+            out.push_str("\x1b[?1049h\x1b[H");
+            screen(term.grid(), 0, &mut spans, &mut out);
+        } else {
+            screen(term.grid(), history, &mut spans, &mut out);
+            self.mark_live(&mut spans, &mut out);
         }
         let set = |on: bool, code: &str, out: &mut String| {
             if on {
@@ -1057,17 +1050,7 @@ impl Pane {
         if !mode.contains(TermMode::SHOW_CURSOR) {
             out.push_str("\x1b[?25l");
         }
-        let kitty = [
-            (TermMode::DISAMBIGUATE_ESC_CODES, 1),
-            (TermMode::REPORT_EVENT_TYPES, 2),
-            (TermMode::REPORT_ALTERNATE_KEYS, 4),
-            (TermMode::REPORT_ALL_KEYS_AS_ESC, 8),
-            (TermMode::REPORT_ASSOCIATED_TEXT, 16),
-        ]
-        .iter()
-        .filter(|(m, _)| mode.contains(*m))
-        .map(|(_, bit)| bit)
-        .sum::<u8>();
+        let kitty = kitty(mode);
         if kitty > 0 {
             out.push_str(&format!("\x1b[={kitty};1u"));
         }
@@ -1077,6 +1060,16 @@ impl Pane {
         out.into_bytes()
     }
 
+    /// Whatever the shell is in now (its prompt, the line being typed) goes on from the cursor of
+    /// its screen.
+    fn mark_live(&self, spans: &mut Spans, out: &mut String) {
+        let live = self.feed.lock().unwrap().mark.as_deref().map(Semantic::of).unwrap_or(Semantic::Output);
+        if live != spans.semantic {
+            out.push_str(&live.mark(false));
+            spans.semantic = live;
+        }
+    }
+
     /// `text` as typed text, never keys: escapes and other control characters (C0 but tab and line
     /// breaks, DEL, C1) are dropped, so it can't end the bracketed paste early (`ESC[201~`) and go
     /// on to press keys in the program (`ESC[Z`, Shift+Tab).
@@ -1084,6 +1077,36 @@ impl Pane {
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
         self.write(pasted(text, bracketed));
     }
+}
+
+/// `grid`'s rows as a fresh terminal of its size takes them, under up to `history` lines of its
+/// scrollback, and its cursor.
+fn screen(grid: &Grid<Cell>, history: usize, spans: &mut Spans, out: &mut String) {
+    let hist = grid.history_size().min(history) as i32;
+    let cols = grid.columns();
+    let mut wrapped = false;
+    for (n, line) in (-hist..grid.screen_lines() as i32).enumerate() {
+        // A row the text ran on from goes on without a line break, so the terminal wraps it
+        // itself and can rewrap it when its width changes.
+        if n > 0 && !wrapped {
+            out.push_str("\r\n");
+        }
+        let row = &grid[Line(line)];
+        wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        out.push_str(&spans.row(row, cols, wrapped));
+        out.push_str("\x1b[0m");
+    }
+    let cursor = grid.cursor.point;
+    out.push_str(&format!("\x1b[{};{}H", cursor.line.0 + 1, cursor.column.0 + 1));
+}
+
+/// The kitty keyboard protocol's flags that are on in `mode`, as the protocol numbers them.
+fn kitty(mode: TermMode) -> u8 {
+    [(TermMode::DISAMBIGUATE_ESC_CODES, 1), (TermMode::REPORT_EVENT_TYPES, 2), (TermMode::REPORT_ALTERNATE_KEYS, 4), (TermMode::REPORT_ALL_KEYS_AS_ESC, 8), (TermMode::REPORT_ASSOCIATED_TEXT, 16)]
+        .iter()
+        .filter(|(m, _)| mode.contains(*m))
+        .map(|(_, bit)| bit)
+        .sum()
 }
 
 /// What a paste of `text` sends: no control characters but tab and line breaks, so it can't end
@@ -1512,6 +1535,43 @@ mod tests {
 
     const FULLSCREEN: &[&[u8]] = &[b"before\r\n", b"\x1b[?1049h\x1b[Hconversation\r\nPELICAN", b"\x1b[?1049l", b"\r\nResume this session with:\r\n"];
 
+    /// With a full-screen program up (vim, less, an agent on the alternate screen), the replay
+    /// still has the screen under it and its scrollback: a pane made from it (a dinod taking the
+    /// terminal over, a client attaching) shows them again once the program ends, where the
+    /// replay had the program's screen alone and they were gone.
+    #[test]
+    fn a_replay_with_a_fullscreen_program_up_keeps_the_screen_under_it() {
+        let p = pane();
+        for i in 1..=20 {
+            p.feed(format!("line-{i}\r\n").as_bytes());
+        }
+        // (Its keyboard mode set, not pushed: the emulator knows that from nowhere else.)
+        p.feed(b"$ vim notes\r\n\x1b[?1049h\x1b[Hnotes\r\n~\x1b[2;3H\x1b[=5u");
+        let under = "line-1\nline-2";
+        let replay = p.replay(100);
+        // Taking the replay leaves the pane as it was: the program's screen, its cursor and its
+        // keyboard mode.
+        assert_eq!(p.text(100), "notes\n~");
+        assert!(p.replay(100) == replay && replay.ends_with(b"\x1b[=5;1u"));
+        let again = Pane::showing(40, 6, &replay);
+        assert_eq!(again.text(100), "notes\n~");
+        for pane in [&p, &*again] {
+            pane.feed(b"X\x1b[?1049lback");
+            let text = pane.text(100);
+            assert!(text.starts_with(under) && text.ends_with("line-20\n$ vim notes\nback"), "{text}");
+        }
+        // Less scrollback asked for than there is: its last lines, and the program's screen still.
+        let p = pane();
+        for i in 1..=20 {
+            p.feed(format!("line-{i}\r\n").as_bytes());
+        }
+        p.feed(b"\x1b[?1049h\x1b[Hnotes");
+        let again = Pane::showing(40, 6, &p.replay(3));
+        assert_eq!(again.text(100), "notes");
+        again.feed(b"\x1b[?1049l");
+        assert_eq!(again.text(100), "line-13\nline-14\nline-15\nline-16\nline-17\nline-18\nline-19\nline-20");
+    }
+
     #[test]
     fn a_fullscreen_program_ends_on_its_last_screen() {
         let p = pane();
@@ -1566,7 +1626,8 @@ mod tests {
         p.feed(b"\x1b[?1049hfullscreen");
         exit(&p);
         assert!(!p.shared.kept_alt.load(Ordering::Relaxed));
-        assert!(p.replay(100).starts_with(b"\x1b[?1049h"));
+        let again = Pane::showing(40, 6, &p.replay(100));
+        assert!(again.text(100) == "fullscreen" && again.term.lock().mode().contains(TermMode::ALT_SCREEN));
         assert_eq!(p.text(100), "fullscreen");
         // Left it long before exiting, like vim in a shell: the shell's screen stays.
         let p = pane();
