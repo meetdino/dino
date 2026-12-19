@@ -309,7 +309,7 @@ pub struct Subagent {
 }
 
 /// One rolling subscription window, e.g. Claude's 5h or 7d.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Window {
     pub utilization: f32,
     pub resets_at: Option<u64>,
@@ -323,7 +323,7 @@ impl Window {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Quota {
     /// Window name ("5h", "7d") → state, as last reported by the provider.
     pub windows: Vec<(String, Window)>,
@@ -731,6 +731,9 @@ pub struct Carried {
 /// What a proxy knows that agents still running count on: its secret (their environments name its
 /// port and secret), the tokens of the sessions on other machines, and what each session said of
 /// itself (where its turn is, its tasks, its context), which it won't say again while it runs.
+/// And what it learned from their calls that a proxy started for new agents learns from theirs:
+/// which accounts and routes are spent until when (forgotten, each running session asks a spent
+/// one once more) and each account's usage windows (blank until its next call).
 #[derive(Serialize, Deserialize)]
 pub struct Kept {
     secret: String,
@@ -739,6 +742,11 @@ pub struct Kept {
     /// Each as a value of its own: one a newer dino can't read starts blank, the others don't.
     #[serde(default)]
     sessions: HashMap<String, Value>,
+    /// As values too: what a newer dino can't read starts as nothing known.
+    #[serde(default)]
+    limited: Value,
+    #[serde(default)]
+    quotas: Value,
 }
 
 /// The hook-only listener's state: which tokens stand for which sessions.
@@ -760,7 +768,7 @@ impl Proxy {
         let (std_listener, remote_listener, kept) = match carried {
             Some(c) => (c.listener, c.remote, c.kept),
             None => {
-                let kept = Kept { secret: random_secret()?, tokens: HashMap::new(), sessions: HashMap::new() };
+                let kept = Kept { secret: random_secret()?, tokens: HashMap::new(), sessions: HashMap::new(), limited: Value::Null, quotas: Value::Null };
                 (std::net::TcpListener::bind("127.0.0.1:0")?, std::net::TcpListener::bind("127.0.0.1:0")?, kept)
             }
         };
@@ -776,6 +784,8 @@ impl Proxy {
         // The calls under way ended with the proxy before: their agents make them again.
         let sessions = kept.sessions.into_iter().filter_map(|(id, v)| Some((id, SessionStats { in_flight: 0, ..serde_json::from_value(v).ok()? })));
         stats.sessions.lock().unwrap().extend(sessions);
+        *stats.limited.lock().unwrap() = serde_json::from_value(kept.limited).unwrap_or_default();
+        *stats.quotas.lock().unwrap() = serde_json::from_value(kept.quotas).unwrap_or_default();
         let keys = Arc::new(RwLock::new(keys));
         let budget = Arc::new(AtomicU64::new(0));
         let state = AppState {
@@ -837,7 +847,9 @@ impl Proxy {
     /// What the proxy that takes over from this one keeps (see `Kept`).
     pub fn kept(&self) -> Kept {
         let sessions = self.stats.sessions.lock().unwrap().iter().filter_map(|(id, s)| Some((id.clone(), serde_json::to_value(s).ok()?))).collect();
-        Kept { secret: self.secret.clone(), tokens: self.remote.read().unwrap().clone(), sessions }
+        let limited = serde_json::to_value(&*self.stats.limited.lock().unwrap()).unwrap_or_default();
+        let quotas = serde_json::to_value(&*self.stats.quotas.lock().unwrap()).unwrap_or_default();
+        Kept { secret: self.secret.clone(), tokens: self.remote.read().unwrap().clone(), sessions, limited, quotas }
     }
 
     /// Find the free tier's models and keep them current, remembering what was learned in `cache`.
@@ -3005,6 +3017,10 @@ mod tests {
             s.todos = vec![tasks::Todo::default()];
         });
         let hook = before.remote_hook_url("8", "its-token", 4000);
+        let spent = fallback::Limited { name: "Claude".into(), kind: fallback::Kind::Quota, said: "spent".into(), resets_at: Some(9), retry_at: 9, model: None };
+        before.stats.limited.lock().unwrap().insert("anthropic".into(), spent.clone());
+        let window = Window { utilization: 0.5, resets_at: Some(9), status: None };
+        before.stats.quotas.lock().unwrap().insert("anthropic".into(), Quota { windows: vec![("5h".into(), window)] });
         let mut kept = serde_json::to_value(before.kept()).unwrap();
         kept["sessions"]["9"] = json!({"activity": 3});
         let (listener, remote) = before.listeners();
@@ -3019,6 +3035,8 @@ mod tests {
         assert!(s.hooked && s.tracked);
         assert_eq!((s.agent_mode.as_deref(), s.todos.len()), (Some("plan"), 1));
         assert!(after.stats.session("9").activity.is_none());
+        assert_eq!(after.stats.limited.lock().unwrap().get("anthropic"), Some(&spent));
+        assert_eq!(after.stats.quotas.lock().unwrap()["anthropic"].windows[0].1.utilization, 0.5);
     }
 
     /// A session that was on a fallback goes back to its own route at a turn's start. When that

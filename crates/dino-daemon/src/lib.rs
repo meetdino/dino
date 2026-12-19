@@ -460,8 +460,8 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
         }
         known.retain(|k| k.is_absolute() && k.parent().is_some());
         // Taken over from the dinod before: what its sessions run is still theirs, in their
-        // terminals, and nothing is left over.
-        if handover::carried() { vec![] } else { procs::settle(&daemon.home, &ids, &known) }
+        // terminals, and what was left over before it is as it found it.
+        if handover::carried() { handover::leftovers() } else { procs::settle(&daemon.home, &ids, &known) }
     };
     *daemon.leftovers.lock().unwrap() = leftovers;
     restore(&daemon, saved);

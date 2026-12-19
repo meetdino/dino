@@ -8,6 +8,11 @@
 //! with time left to undo it. Each terminal's screen is kept beside it, whole, and nothing of a
 //! terminal is read between that and the next dinod's first read (`dino_term::hold_unread`).
 //!
+//! What isn't handed over starts as it does after dinod restarts: what a shell's last command
+//! printed and how it ended, notices not yet read, Codex models found unavailable, which account
+//! answered whom. What would be worse than that, or wrong on screen, is: the folder a shell is in,
+//! the builds left running by sessions before, the accounts found spent and their usage windows.
+//!
 //! `dino restart` asks for it (crates/dino/src/client.rs), and starts dinod as after `dino stop`
 //! whenever this doesn't come through: the dino asked can't take over (it says why, and goes on),
 //! or the one taking over can't read the record or doesn't get to serving in `TAKES` (it ends).
@@ -50,6 +55,9 @@ struct Record {
     terminals: Vec<Terminal>,
     #[serde(default)]
     closed: Vec<Closed>,
+    /// Builds found running for no session when dinod started, still offered to be stopped.
+    #[serde(default)]
+    leftovers: Vec<(dino_core::ipc::Leftover, u64)>,
 }
 
 /// A session's terminal, its program running, and what the session knew of it that only starting
@@ -68,6 +76,9 @@ pub(crate) struct Terminal {
     pub server: Option<agentserver::Address>,
     #[serde(default)]
     pub reach: Vec<String>,
+    /// The folder its shell said it is in.
+    #[serde(default)]
+    pub shell_cwd: Option<String>,
 }
 
 /// A session closed with time left to undo it: where it was in the list, and how long is left.
@@ -92,6 +103,7 @@ struct Taken {
     /// Each with the pane that shows what its terminal did, once that's read.
     terminals: HashMap<String, (Terminal, std::thread::JoinHandle<Arc<Pane>>)>,
     closed: Vec<Closed>,
+    leftovers: Vec<(dino_core::ipc::Leftover, u64)>,
 }
 
 /// dinod ends one way at a time: becoming another dino (held through `go`), or stopping (held
@@ -235,7 +247,8 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
     for s in sessions.iter().chain(closed.iter().map(|c| &c.0)).filter(|s| !s.pane.is_exited()) {
         let (Some(master), Some(pid)) = (s.pane.master_fd(), s.pane.pid()) else { continue };
         let (cols, rows) = s.pane.size();
-        terminals.push(Terminal { id: s.id.clone(), master, pid, cols, rows, cwd: s.cwd.clone(), server: s.server.clone(), reach: s.reach.clone() });
+        let shell_cwd = s.pane.shared.cwd.lock().unwrap().clone();
+        terminals.push(Terminal { id: s.id.clone(), master, pid, cols, rows, cwd: s.cwd.clone(), server: s.server.clone(), reach: s.reach.clone(), shell_cwd });
     }
     // Their screens, scrollback and all, each on a thread of its own: that's most of the wait.
     let screens = std::thread::scope(|scope| {
@@ -247,6 +260,9 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         let _ = std::fs::remove_dir_all(dir(home));
         return anyhow::anyhow!("couldn't keep the terminals' screens: {e}");
     }
+    // The calls that ended since the last look, for the usage statistics: the proxy's list of them
+    // ends with this process.
+    crate::stats::flush(d);
     let (proxy, remote) = d.proxy.listeners();
     let record = Record {
         format: FORMAT,
@@ -260,6 +276,7 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         launchd: crate::LAUNCHD_LABEL.get().cloned(),
         terminals,
         closed: record_closed,
+        leftovers: d.leftovers.lock().unwrap().clone(),
     };
     // Private: it holds the proxy's secret, until the next dinod has read it.
     let path = dir(home).join("record.json");
@@ -341,11 +358,15 @@ pub(crate) fn begin() -> Option<Carried> {
     // Their screens are read from here on, each on a thread of its own, while dinod starts.
     let screens = Path::new(&path).parent().map(Path::to_path_buf).unwrap_or_default();
     let showing = |t: &Terminal| {
-        let (file, cols, rows) = (screens.join(&t.id), t.cols, t.rows);
-        std::thread::spawn(move || Pane::showing(cols, rows, &std::fs::read(file).unwrap_or_default()))
+        let (file, cols, rows, shell_cwd) = (screens.join(&t.id), t.cols, t.rows, t.shell_cwd.clone());
+        std::thread::spawn(move || {
+            let pane = Pane::showing(cols, rows, &std::fs::read(file).unwrap_or_default());
+            *pane.shared.cwd.lock().unwrap() = shell_cwd;
+            pane
+        })
     };
     let terminals: HashMap<_, _> = record.terminals.into_iter().map(|t| (t.id.clone(), (showing(&t), t))).map(|(id, (pane, t))| (id, (t, pane))).collect();
-    *TAKEN.lock().unwrap() = Some(Taken { since, unread_since: record.unread_since, count: terminals.len(), terminals, closed: record.closed });
+    *TAKEN.lock().unwrap() = Some(Taken { since, unread_since: record.unread_since, count: terminals.len(), terminals, closed: record.closed, leftovers: record.leftovers });
     // SAFETY: descriptors the dinod before left open for this one, named in its record; each is
     // owned once, here.
     unsafe {
@@ -375,6 +396,11 @@ pub(crate) fn take(id: &str) -> Option<(Terminal, OwnedFd, Arc<Pane>)> {
     Some((t, master, pane.join().ok()?))
 }
 
+/// The builds the dinod before found running for no session, once.
+pub(crate) fn leftovers() -> Vec<(dino_core::ipc::Leftover, u64)> {
+    TAKEN.lock().unwrap().as_mut().map(|t| std::mem::take(&mut t.leftovers)).unwrap_or_default()
+}
+
 /// The sessions that were closed with time left to undo it, once.
 pub(crate) fn closed() -> Vec<Closed> {
     TAKEN.lock().unwrap().as_mut().map(|t| std::mem::take(&mut t.closed)).unwrap_or_default()
@@ -389,6 +415,8 @@ pub(crate) fn settle(home: &Path) {
         // SAFETY: as in `take`.
         drop(unsafe { OwnedFd::from_raw_fd(t.master) });
         dino_term::stop(t.pid);
+        // SAFETY: a child of this process that nothing else waits for, stopped: not left a zombie.
+        unsafe { libc::waitpid(t.pid as libc::pid_t, std::ptr::null_mut(), 0) };
     }
     let _ = std::fs::remove_dir_all(dir(home));
 }
@@ -405,5 +433,41 @@ pub(crate) fn serving() {
             now_ms().saturating_sub(t.unread_since),
             t.since.elapsed().as_millis()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fields(of: &serde_json::Value) -> String {
+        of.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(" ")).unwrap_or_default()
+    }
+
+    /// What one dinod hands the next, by name, and the least an older dino's record has. A field
+    /// added, removed or renamed (here or in the proxy's `Kept`) fails this until someone has
+    /// decided what a dino on the other side of the change does: a record without the new field
+    /// has to read right (its default), or `FORMAT` changes and an update across it resumes the
+    /// sessions instead of keeping them. And until what is and isn't carried, at the top of this
+    /// file, says so.
+    #[test]
+    fn what_is_handed_over_changes_only_on_purpose() {
+        let older = serde_json::json!({
+            "format": 1, "from": "", "unread_since": 0, "socket": 3, "lock": 4, "proxy": 5, "remote": 6, "launchd": null,
+            "kept": {"secret": ""},
+            "terminals": [{"id": "1", "master": 7, "pid": 8, "cols": 80, "rows": 24, "cwd": "/"}],
+        });
+        let record: Record = serde_json::from_value(older).expect("a record from the first dino that handed over");
+        assert_eq!(FORMAT, 1, "the record above is format 1's: keep one for each format a dino still takes over from");
+        let record = serde_json::to_value(record).unwrap();
+        let closed = serde_json::to_value(Closed { session: SavedSession::default(), at: 0, left_ms: 0 }).unwrap();
+        let now = [fields(&record), fields(&record["terminals"][0]), fields(&record["kept"]), fields(&closed)];
+        let known = [
+            "format from unread_since socket lock proxy remote kept launchd terminals closed leftovers",
+            "id master pid cols rows cwd server reach shell_cwd",
+            "secret tokens sessions limited quotas",
+            "session at left_ms",
+        ];
+        assert_eq!(now, known);
     }
 }

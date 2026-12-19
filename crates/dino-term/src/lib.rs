@@ -579,16 +579,22 @@ impl Pane {
         let fd = Some(master.0.as_raw_fd());
         let transport = PtyTransport { writer: Mutex::new(master.take_writer()?), master: Mutex::new(Box::new(master)), fd };
         let _ = pane.shared.transport.set(transport);
+        // A password prompt it is showing is one still (the terminal says, not the screen).
+        pane.look_for_password();
         let wait = move || {
             let mut status = 0;
             // SAFETY: `status` is ours; `pid` is this process's child (it kept its pid).
             loop {
                 let got = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-                if got == pid as libc::pid_t || (got < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted) {
-                    break;
+                if got == pid as libc::pid_t {
+                    return if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) as u32 } else { 1 };
+                }
+                // Not this process's to wait for: it ended as it was handed over, and the dinod
+                // before took how. Not known isn't a clean exit (0, the user quit it).
+                if got < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return 1;
                 }
             }
-            if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) as u32 } else { 1 }
         };
         pane.run(reader, fd, wait, tap)
     }

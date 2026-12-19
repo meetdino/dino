@@ -77,6 +77,12 @@ impl Dir {
         }
     }
 
+    /// The folder session `id`'s shell said it is in.
+    fn shell_cwd(&self, id: &str) -> Option<String> {
+        let Response::State { sessions, .. } = self.ask(&Request::State) else { panic!("no state") };
+        sessions.into_iter().find(|s| s.id == id)?.shell_cwd
+    }
+
     fn running(&self) -> Vec<String> {
         let Response::State { sessions, .. } = self.ask(&Request::State) else { panic!("no state") };
         sessions.into_iter().filter(|s| !s.exited).map(|s| s.id).collect()
@@ -126,8 +132,12 @@ fn sessions_go_on_in_their_terminals_when_dinod_becomes_another_dino() {
     let (open, closed) = (dir.shell(), dir.shell());
     // Its shell says something that only its screen keeps.
     assert!(matches!(dir.ask(&Request::SendInput { id: open.clone(), text: "echo before-$((6 * 7))".into(), submit: true }), Response::Ok));
+    // And where it is, as a shell with dino's integration does at each prompt.
+    let says = r"cd /usr && printf '\033]7;file://localhost/usr\007'";
+    assert!(matches!(dir.ask(&Request::SendInput { id: open.clone(), text: says.into(), submit: true }), Response::Ok));
     let (open_before, closed_before) = (dir.pids(&open, "open-1"), dir.pids(&closed, "closed-1"));
     assert_eq!(open_before.1, closed_before.1, "one dinod");
+    assert_eq!(dir.shell_cwd(&open).as_deref(), Some("/usr"));
     // A program that isn't a dino that takes over is refused, and dinod goes on.
     assert!(matches!(dir.ask(&Request::Handover { exe: Some("/usr/bin/true".into()) }), Response::Error { .. }));
     // Closed, with time to undo it.
@@ -138,6 +148,7 @@ fn sessions_go_on_in_their_terminals_when_dinod_becomes_another_dino() {
     assert_eq!(dir.pids(&open, "open-2"), open_before, "the same shell, under the same process");
     let Response::Text { text } = dir.ask(&Request::ReadSession { id: open.clone(), lines: None }) else { panic!("no screen") };
     assert!(text.contains("before-42"), "its screen from before: {text}");
+    assert_eq!(dir.shell_cwd(&open).as_deref(), Some("/usr"), "the folder its shell is in");
     // The closed one is still closed, and comes back as it was.
     assert_eq!(dir.running(), std::slice::from_ref(&open));
     assert!(matches!(dir.ask(&Request::Reopen { id: closed.clone() }), Response::Ok));

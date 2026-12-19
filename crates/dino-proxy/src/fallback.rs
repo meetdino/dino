@@ -77,7 +77,7 @@ pub struct Trigger {
 }
 
 /// A route found spent, until when dino leaves it alone.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Limited {
     pub name: String,
     pub kind: Kind,
