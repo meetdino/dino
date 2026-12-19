@@ -10,7 +10,7 @@ use bytes::Bytes;
 use serde_json::Value;
 
 /// A Codex model the backend rejected, and the one that answered instead.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Substitute {
     pub rejected: String,
     pub using: String,

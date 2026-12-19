@@ -2,8 +2,9 @@
 //! reads the release feed (the appcast the app's Sparkle reads too), and when it names a newer dino
 //! it downloads this machine's tarball, checks it against the SHA-256 and the release key's Ed25519
 //! signature in the feed, and puts the new binary in place of its own. dinod keeps running the old
-//! one until no agent is working and no shell is running a command, then restarts into the new one;
-//! sessions resume, as after `dino stop`.
+//! one until no agent is working and no shell is running a command, then becomes the new one in
+//! place, its sessions going on in their terminals (`handover`); if that doesn't come through it
+//! restarts, and sessions resume, as after `dino stop`.
 //!
 //! The `dino` inside Dino.app updates with the app, and Homebrew's with `brew upgrade`: neither is
 //! touched here. Nor is a build without the release key, so development builds never update.
@@ -34,7 +35,7 @@ pub(crate) fn installed() -> Option<String> {
     INSTALLED.lock().unwrap().clone()
 }
 
-/// Look now and then; restart into what was installed once nothing is busy.
+/// Look now and then; become what was installed once nothing is busy.
 pub(crate) fn start(d: Arc<Daemon>) {
     let Some(exe) = std::env::current_exe().ok().filter(|e| updates_itself(e)) else { return };
     let key = PUBLIC_KEY.and_then(|k| base64::engine::general_purpose::STANDARD.decode(k.trim()).ok());
@@ -56,7 +57,16 @@ pub(crate) fn start(d: Arc<Daemon>) {
                 }
             }
             if installed().is_some() && idle(&d) {
-                crate::restart_into(&d, &exe);
+                // The new dino has dinod become it, the sessions going on, or restarts it
+                // (`dino restart`): either ends this process, unless it couldn't run.
+                eprintln!("{} dinod restarting into the new dino", crate::stamp());
+                let mut restart = std::process::Command::new(&exe);
+                restart.arg("restart").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                // Apart from dinod, which it may stop and start again.
+                std::os::unix::process::CommandExt::process_group(&mut restart, 0);
+                if let Err(e) = restart.status() {
+                    eprintln!("dinod: couldn't run {} restart: {e}", exe.display());
+                }
             }
             std::thread::sleep(Duration::from_secs(15));
         }

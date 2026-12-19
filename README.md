@@ -54,9 +54,10 @@ dino to Applications; dino → Install Command Line Tool… puts the `dino` comm
 curl -fsSL https://meetdino.com/install.sh | sh
 ```
 
-dino updates itself. Installed it with `brew install asdf9384/tap/dino`, the tap's old name? Run
-`brew install meetdino/tap/dino` once: Homebrew stopped trusting the tap when it moved, and until
-then `brew upgrade` skips dino.
+dino updates itself; installed for the command line alone, it becomes the new version in place,
+and your sessions keep running. Installed it with `brew install asdf9384/tap/dino`, the tap's old
+name? Run `brew install meetdino/tap/dino` once: Homebrew stopped trusting the tap when it moved,
+and until then `brew upgrade` skips dino.
 
 ### Linux
 
