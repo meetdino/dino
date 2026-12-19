@@ -100,6 +100,14 @@ const DEFAULT_BG: Rgb = Rgb { r: 0x16, g: 0x16, b: 0x1a };
 /// user's tmux autostart, and a `tmux` typed there would refuse to nest or act on that pane).
 const STRIP_ENV: &[&str] = &["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_OAUTH_TOKEN", "TMUX", "TMUX_PANE"];
 
+/// What a terminal that showed something else is given before a [`Pane::replay`], which is
+/// written for a fresh one: back to its main screen, then that cleared with its scrollback. A
+/// pane's client may be on its alternate screen (it showed a full-screen program when its
+/// connection went, as every such pane's does when dinod becomes another dino): cleared there,
+/// it took the replay's main screen on its alternate one, and its own main screen and scrollback
+/// stayed what they were.
+pub const START_OVER: &[u8] = b"\x1b[?1049l\x1b[H\x1b[2J\x1b[3J";
+
 /// The ways a program switches back from the alternate screen (DECRST 1049, 1047, 47).
 const ALT_OFF: [&[u8]; 3] = [b"\x1b[?1049l", b"\x1b[?1047l", b"\x1b[?47l"];
 
@@ -960,7 +968,9 @@ impl Pane {
     }
 
     /// Bytes that bring a fresh terminal of the same size to this pane's state: up to `history`
-    /// scrollback lines, the screen, cursor, title, and the input modes the app turned on.
+    /// scrollback lines, the screen, cursor, title, and the input modes the app turned on. With a
+    /// full-screen program up, the screen under it first, then the program's on the alternate
+    /// screen. A terminal that isn't fresh starts over first ([`START_OVER`]).
     pub fn replay(&self, history: usize) -> Vec<u8> {
         let mut term = self.term.lock();
         self.replay_of(&mut term, history)
@@ -1032,7 +1042,9 @@ impl Pane {
             *term.grid_mut() = over;
             let keys = KeyboardModes::from_bits_truncate(kitty(mode));
             Handler::set_keyboard_mode(term, keys, KeyboardModesApplyBehavior::Replace);
-            out.push_str("\x1b[?1049h\x1b[H");
+            // Cleared too: rows are written as a blank screen takes them, and not every terminal
+            // comes to its alternate screen blank.
+            out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
             screen(term.grid(), 0, &mut spans, &mut out);
         } else {
             screen(term.grid(), history, &mut spans, &mut out);
@@ -1576,6 +1588,52 @@ mod tests {
         assert_eq!(again.text(100), "notes");
         again.feed(b"\x1b[?1049l");
         assert_eq!(again.text(100), "line-13\nline-14\nline-15\nline-16\nline-17\nline-18\nline-19\nline-20");
+    }
+
+    /// All the screen that is up holds: its scrollback and rows, its cursor, and which screen it is.
+    fn held(p: &Pane) -> (Vec<String>, (i32, usize), bool) {
+        let term = p.term.lock();
+        let grid = term.grid();
+        let rows = (-(grid.history_size() as i32)..grid.screen_lines() as i32).map(|line| plain_row(&grid[Line(line)], grid.columns())).collect();
+        (rows, (grid.cursor.point.line.0, grid.cursor.point.column.0), term.mode().contains(TermMode::ALT_SCREEN))
+    }
+
+    /// A terminal that showed something else (a client's, when its connection to dinod went and
+    /// came back) is made the pane's again by starting over and the replay, whichever screen it
+    /// was on: it holds what the pane holds, each screen as its own. One on its alternate screen
+    /// (it showed a full-screen program) took the screen under the program there, which showed
+    /// through wherever the program's screen is blank, and stayed there when the pane had no
+    /// such program up any more.
+    #[test]
+    fn a_terminal_made_the_panes_again_holds_each_screen_as_its_own() {
+        let lines = |p: &Pane, of: &str| (1..=30).for_each(|i| p.feed(format!("{of}-line-{i}\r\n").as_bytes()));
+        let on_main = || {
+            let c = pane();
+            lines(&c, "old");
+            c
+        };
+        let on_alternate = || {
+            let c = on_main();
+            c.feed(format!("\x1b[?1049h\x1b[H{}", "#".repeat(40 * 6)).as_bytes());
+            c
+        };
+        for fullscreen in [true, false] {
+            for (was, client) in [("on its alternate screen", on_alternate()), ("on its main screen", on_main())] {
+                let p = pane();
+                lines(&p, "main");
+                if fullscreen {
+                    p.feed(b"\x1b[?1049h\x1b[Hab\r\n\r\ncd");
+                }
+                client.feed(&[START_OVER, &p.replay(100)].concat());
+                assert_eq!(held(&client), held(&p), "a client {was}, a full-screen program up: {fullscreen}");
+                // The program ends: the screen under it, its scrollback, and where it was on it.
+                if fullscreen {
+                    client.feed(b"\x1b[?1049l");
+                    p.feed(b"\x1b[?1049l");
+                    assert_eq!(held(&client), held(&p), "a client {was}, once the program ended");
+                }
+            }
+        }
     }
 
     #[test]

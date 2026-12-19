@@ -265,7 +265,7 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
     // terminal, their scrollback stays.
     if fresh {
         let mut out = io::stdout();
-        let _ = out.write_all(b"\x1b[H\x1b[2J\x1b[3J");
+        let _ = out.write_all(dino_daemon::START_OVER);
         let _ = out.flush();
     }
     // This terminal reports its focus (mode 1004) to dinod, not to the program: the session's size
@@ -363,8 +363,9 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
                         if !visible(buf) && since.elapsed() < Duration::from_secs(3) {
                             continue;
                         }
-                        // The reattach replays the session's scrollback, so start from a clean screen.
-                        stdout.write_all(b"\x1b[H\x1b[2J\x1b[3J")?;
+                        // The reattach replays the session's screens and scrollback: this terminal
+                        // starts over, from whichever screen it was on.
+                        stdout.write_all(dino_daemon::START_OVER)?;
                         stdout.write_all(buf)?;
                         held = None;
                     } else {

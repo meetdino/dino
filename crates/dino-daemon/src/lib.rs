@@ -46,6 +46,7 @@ mod fork;
 mod fsevents;
 mod github;
 mod handover;
+pub use dino_term::START_OVER;
 pub use handover::FORMAT as HANDOVER_FORMAT;
 mod gitstate;
 mod hidden;
@@ -2855,7 +2856,7 @@ fn attach(d: &Arc<Daemon>, s: &Arc<Session>, mut stream: UnixStream, cols: u16, 
             if ended {
                 // A fullscreen agent ends on its last screen, not the one it switched back to.
                 if s2.pane.shared.kept_alt.load(Ordering::Relaxed) {
-                    let screen = [b"\x1b[H\x1b[2J\x1b[3J".as_slice(), &s2.pane.replay(history)].concat();
+                    let screen = [dino_term::START_OVER, &s2.pane.replay(history)].concat();
                     let _ = ipc::write_frame(&mut out, ipc::DATA, &screen);
                 }
                 let _ = ipc::write_frame(&mut out, ipc::EXIT, &ended_note(&d2, &s2));
