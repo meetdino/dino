@@ -150,23 +150,26 @@ final class Updates: ObservableObject {
     }
 
     /// dinod is from another build than this app's, or runs outside its launch agent
-    /// (`checkDaemonVersion`). `replaced`: it runs this app's own dino, as that was before: the
-    /// app was replaced under it, however that came about (Sparkle's relaunch, Restart to Update,
-    /// an update installed while dino was closed), and dinod becomes this app's dino, here. Now
-    /// and unasked when its sessions run on through it (`bringsAlong`), once a launch; otherwise,
-    /// and for a dinod of some other dino (one you started yourself, another copy of the app),
-    /// Restart to Update offers it, unless something else waits, and asks.
-    func daemonMismatch(_ mismatch: Bool, replaced: Bool, version: String) {
-        if mismatch, !tookDaemonAlong, let model, !model.restartingDaemon,
-           Updates.bringsAlong(replaced: replaced, running: model.daemonHandsOver, incoming: .known(Updates.bundledHandover)) {
+    /// (`checkDaemonVersion`). `replaced`: it runs this app's own dino, as that was before;
+    /// `outdated`: from another build. What the app does then, once a launch, is `opening`'s.
+    func daemonMismatch(_ mismatch: Bool, replaced: Bool, outdated: Bool, version: String) {
+        guard mismatch else {
+            if pending?.local == .daemon { pending = nil }
+            return
+        }
+        if pending == nil { pending = Pending(version: version, whenIdle: false, install: nil, local: .daemon) }
+        guard !tookDaemonAlong, let model, !model.restartingDaemon else { return }
+        switch Updates.opening(replaced: replaced, outdated: outdated, running: model.daemonHandsOver, incoming: .known(Updates.bundledHandover)) {
+        case .along:
             tookDaemonAlong = true
             if pending?.local == .daemon { pending = nil }
-            return model.restartDaemon()
-        }
-        if mismatch, pending == nil {
-            pending = Pending(version: version, whenIdle: false, install: nil, local: .daemon)
-        } else if !mismatch, pending?.local == .daemon {
-            pending = nil
+            model.restartDaemon()
+        case .restart where pending?.local == .daemon:
+            tookDaemonAlong = true
+            // Not from within the version check's answer: its alert, if it asks, waits for a person.
+            DispatchQueue.main.async { self.restart(.daemon, ask: true) }
+        default:
+            break
         }
     }
 
@@ -210,10 +213,27 @@ final class Updates: ObservableObject {
         return running == takes
     }
 
-    /// The app, opening, has dinod become its dino without being asked to: dinod is this app's
-    /// own from before it was replaced, and its sessions run on.
-    nonisolated static func bringsAlong(replaced: Bool, running: Int?, incoming: Incoming) -> Bool {
-        replaced && keepsSessions(running: running, incoming: incoming)
+    /// What the app, opening, does with a dinod from another build than its own, or outside its
+    /// launch agent.
+    enum Opening: Equatable {
+        /// dinod becomes this app's dino now, unasked: it is this app's own dino from before the
+        /// app was replaced (Sparkle's relaunch, Restart to Update, an update installed while dino
+        /// was closed), and its sessions run on.
+        case along
+        /// The app was replaced under dinod (as above), but the sessions don't run on into this
+        /// dino: it's restarted as quitting for the update did before dinod could hand over, now
+        /// where nothing would be cut off, otherwise asked about. Never left on the replaced app
+        /// until someone notices.
+        case restart
+        /// A dinod of some other dino (one you started yourself, another copy of the app), or this
+        /// build's own outside its agent: Restart to Update offers it.
+        case offer
+    }
+
+    nonisolated static func opening(replaced: Bool, outdated: Bool, running: Int?, incoming: Incoming) -> Opening {
+        guard replaced else { return .offer }
+        if keepsSessions(running: running, incoming: incoming) { return .along }
+        return outdated ? .restart : .offer
     }
 
     /// The restart cuts nothing off, so there's nothing to ask: nothing is working, or the
@@ -683,7 +703,7 @@ extension DinoModel {
                 self.daemonOutdated = outdated
                 self.daemonUnmanaged = unmanaged
                 self.daemonHandsOver = inPlace ? reply?.handover : nil
-                Updates.shared.daemonMismatch(outdated || unmanaged, replaced: replaced, version: Updates.bundledBuild ?? Updates.bundledVersion ?? "")
+                Updates.shared.daemonMismatch(outdated || unmanaged, replaced: replaced, outdated: outdated, version: Updates.bundledBuild ?? Updates.bundledVersion ?? "")
             }
         }
     }
@@ -726,10 +746,17 @@ extension DinoModel {
             // Stopped: the agent registered again if an update changed it, then started through it.
             if stopped { DinodAgent.setUp(stopped: true) }
             try? DinoEnvironment.ensureDaemon()
+            // What runs now, asked afresh: one that neither became this dino nor let go (`dino
+            // restart` gave up on it) is still the one from before, and is offered again.
+            let reply = try? DinoConnection(path: DinoEnvironment.socketPath).request(["type": "version"])
+            let still = reply.map { Updates.fromAnotherBuild(version: $0.dino, build: $0.build, exe: $0.exe) } ?? false
             await MainActor.run {
                 self.restartingDaemon = false
-                self.daemonOutdated = false
+                self.daemonOutdated = still
                 self.daemonUnmanaged = false
+                if still {
+                    Updates.shared.daemonMismatch(true, replaced: false, outdated: true, version: Updates.bundledBuild ?? Updates.bundledVersion ?? "")
+                }
             }
         }
     }

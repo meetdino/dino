@@ -51,13 +51,20 @@ final class UpdateRestartTests: XCTestCase {
     }
 
     /// The app, opening, takes dinod along unasked only when dinod is its own from before the
-    /// update and the sessions run on: not a dinod of some other dino, which is offered.
-    func testTheAppTakesAlongOnlyItsOwnDinodAndOnlyWithItsSessionsRunningOn() {
-        XCTAssertTrue(Updates.bringsAlong(replaced: true, running: 1, incoming: .known(1)))
-        XCTAssertFalse(Updates.bringsAlong(replaced: false, running: 1, incoming: .known(1)))
-        XCTAssertFalse(Updates.bringsAlong(replaced: true, running: 1, incoming: .known(2)))
-        XCTAssertFalse(Updates.bringsAlong(replaced: true, running: nil, incoming: .known(1)))
-        XCTAssertFalse(Updates.bringsAlong(replaced: true, running: 1, incoming: .known(nil)))
+    /// update and the sessions run on. Its own from before that can't take them along is
+    /// restarted (asked about where anything works), never left on the replaced app with a
+    /// banner. A dinod of some other dino, or this build's own outside its agent, is offered.
+    func testTheAppOpeningTakesAlongRestartsOrOffers() {
+        XCTAssertEqual(Updates.opening(replaced: true, outdated: true, running: 1, incoming: .known(1)), .along)
+        // Sparkle installed a dino that takes another form, says none, or dinod can't hand over.
+        XCTAssertEqual(Updates.opening(replaced: true, outdated: true, running: 1, incoming: .known(2)), .restart)
+        XCTAssertEqual(Updates.opening(replaced: true, outdated: true, running: 1, incoming: .known(nil)), .restart)
+        XCTAssertEqual(Updates.opening(replaced: true, outdated: true, running: nil, incoming: .known(1)), .restart)
+        // Some other dino's dinod, or another copy of the app: offered, as before.
+        XCTAssertEqual(Updates.opening(replaced: false, outdated: true, running: 1, incoming: .known(1)), .offer)
+        XCTAssertEqual(Updates.opening(replaced: false, outdated: true, running: nil, incoming: .known(1)), .offer)
+        // This build's own dino, started outside the launch agent: offered, never restarted unasked.
+        XCTAssertEqual(Updates.opening(replaced: true, outdated: false, running: nil, incoming: .known(1)), .offer)
     }
 
     /// The dino asked is one on this Mac: what it prints, and nil for one that isn't there or
