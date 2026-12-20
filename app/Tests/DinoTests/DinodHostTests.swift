@@ -111,7 +111,11 @@ final class DinodHostTests: XCTestCase {
         usleep(300_000)
         XCTAssertFalse(FileManager.default.fileExists(atPath: started), "dinod was started again")
 
-        // launchd stopping the job reaches dinod, and dinod's exit is the job's.
+        // launchd stopping the job reaches dinod, and dinod's exit is the job's: also a stop that
+        // comes while it is becoming the new app, its executable there only just starting.
+        try replace(asideAs: "old-3")
+        kill(pid, SIGUSR2)
+        try wait("what keeps dinod is the app at its path, a third time") { runs(pid) == inPlace }
         kill(pid, SIGTERM)
         host.waitUntilExit()
         XCTAssertEqual(host.terminationStatus, 7)

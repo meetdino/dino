@@ -268,6 +268,8 @@ enum DinodHost {
     nonisolated(unsafe) private static var child: pid_t = 0
     /// This executable's path and the arguments that have it keep `child`, for the SIGUSR2 handler.
     nonisolated(unsafe) private static var again: (path: UnsafeMutablePointer<CChar>?, argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) = (nil, nil)
+    /// The signals that stop it, which it passes on to dinod, for the SIGUSR2 handler.
+    nonisolated(unsafe) private static var stops = sigset_t()
 
     static func runIfAsked() {
         let arguments = Array(CommandLine.arguments.dropFirst())
@@ -292,16 +294,26 @@ enum DinodHost {
         let argv = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: 4)
         (argv[0], argv[1], argv[2], argv[3]) = (strdup("Dino"), strdup(argument), strdup(String(pid)), nil)
         again = (strdup(Bundle.main.executablePath ?? CommandLine.arguments[0]), argv)
-        // Only returns if the executable there couldn't start: this one goes on keeping dinod.
-        signal(SIGUSR2) { _ in if let path = DinodHost.again.path { execv(path, DinodHost.again.argv) } }
-        // Become from that handler, this process has SIGUSR2 held back: let it in for the next update.
-        var usr2 = sigset_t()
-        sigemptyset(&usr2)
-        sigaddset(&usr2, SIGUSR2)
-        sigprocmask(SIG_UNBLOCK, &usr2, nil)
+        sigemptyset(&stops)
         for sig in [SIGTERM, SIGINT, SIGHUP, SIGQUIT] {
+            sigaddset(&stops, sig)
             signal(sig) { sig in if DinodHost.child > 0 { kill(DinodHost.child, sig) } }
         }
+        // A stop is held back while the executable there starts (it stays so across `execv`, and
+        // comes once that one has its own handlers in): until then it would end this process the
+        // default way, unpassed, and leave dinod running with nothing keeping it. `execv` only
+        // returns if that executable couldn't start: this one goes on keeping dinod, and the
+        // stops are let in again as the handler returns.
+        signal(SIGUSR2) { _ in
+            guard let path = DinodHost.again.path else { return }
+            sigprocmask(SIG_BLOCK, &DinodHost.stops, nil)
+            execv(path, DinodHost.again.argv)
+        }
+        // Become from that handler, this process has SIGUSR2 and the stops held back: let them in,
+        // the handlers above in place (SIGUSR2 for the next update).
+        var held = stops
+        sigaddset(&held, SIGUSR2)
+        sigprocmask(SIG_UNBLOCK, &held, nil)
         var status: Int32 = 0
         while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
         // WIFSIGNALED / WTERMSIG / WEXITSTATUS, which Swift doesn't import.
