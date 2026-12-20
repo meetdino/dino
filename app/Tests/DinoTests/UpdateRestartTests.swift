@@ -50,6 +50,16 @@ final class UpdateRestartTests: XCTestCase {
         XCTAssertTrue(Updates.stopsAtQuit(running: nil, incoming: .unknown))
     }
 
+    /// The app, opening, takes dinod along unasked only when dinod is its own from before the
+    /// update and the sessions run on: not a dinod of some other dino, which is offered.
+    func testTheAppTakesAlongOnlyItsOwnDinodAndOnlyWithItsSessionsRunningOn() {
+        XCTAssertTrue(Updates.bringsAlong(replaced: true, running: 1, incoming: .known(1)))
+        XCTAssertFalse(Updates.bringsAlong(replaced: false, running: 1, incoming: .known(1)))
+        XCTAssertFalse(Updates.bringsAlong(replaced: true, running: 1, incoming: .known(2)))
+        XCTAssertFalse(Updates.bringsAlong(replaced: true, running: nil, incoming: .known(1)))
+        XCTAssertFalse(Updates.bringsAlong(replaced: true, running: 1, incoming: .known(nil)))
+    }
+
     /// The dino asked is one on this Mac: what it prints, and nil for one that isn't there or
     /// doesn't say a number.
     func testTheIncomingDinoIsAskedWhatItTakes() throws {
