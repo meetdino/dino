@@ -98,8 +98,23 @@ enum DinodAgent {
         let registeredPlist = UserDefaults.standard.string(forKey: registeredPlistKey)
         let restart = needsRestart(label: bundled.label, runningUnder: runningUnder, thisBuild: thisBuild, stale: stale,
                                    registeredPlist: registeredPlist, plist: plistDigest)
-        if !restart, stale, !tookOver { record() }
+        if provesRegistration(restart: restart, stale: stale, tookOver: tookOver) { record() }
         return restart
+    }
+
+    /// dinod running under the agent shows launchd starts this build under a registration another
+    /// build made (`stale`), which then counts as this build's: not a dinod that became this
+    /// build in place (`tookOver`), which launchd started as the build before.
+    nonisolated static func provesRegistration(restart: Bool, stale: Bool, tookOver: Bool) -> Bool {
+        !restart && stale && !tookOver
+    }
+
+    /// dinod can stay where it is and become this app's dino in place: it runs under this app's
+    /// agent as launchd has it (or there is none), so all it can lack is being this build.
+    static func keeps(runningUnder: String?) -> Bool {
+        guard enabled, let bundled else { return true }
+        return !needsRestart(label: bundled.label, runningUnder: runningUnder, thisBuild: true, stale: stale,
+                             registeredPlist: UserDefaults.standard.string(forKey: registeredPlistKey), plist: plistDigest)
     }
 
     /// This build's agent, as launchd has it now.

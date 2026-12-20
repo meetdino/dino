@@ -1,0 +1,190 @@
+import XCTest
+@testable import Dino
+
+/// Installing an update: does it cut anything off (ask first), and is dinod stopped as dino quits
+/// or left running to become the new dino? From the form dinod hands its sessions over in, the
+/// form the incoming dino takes, and whether anything is working.
+final class UpdateRestartTests: XCTestCase {
+    /// Sessions run on only when dinod hands over and the incoming dino is known to take that form.
+    func testSessionsAreKeptOnlyWhenTheIncomingDinoIsKnownToTakeThem() {
+        XCTAssertTrue(Updates.keepsSessions(running: 1, incoming: .known(1)))
+        XCTAssertFalse(Updates.keepsSessions(running: 1, incoming: .known(2)))
+        // An older dino, which doesn't say: it takes none over.
+        XCTAssertFalse(Updates.keepsSessions(running: 1, incoming: .known(nil)))
+        // Sparkle's download, not on this Mac to ask.
+        XCTAssertFalse(Updates.keepsSessions(running: 1, incoming: .unknown))
+        // A dinod that can't hand over: from before it could, or outside this app's launch agent.
+        XCTAssertFalse(Updates.keepsSessions(running: nil, incoming: .known(1)))
+        XCTAssertFalse(Updates.keepsSessions(running: nil, incoming: .known(nil)))
+        XCTAssertFalse(Updates.keepsSessions(running: nil, incoming: .unknown))
+    }
+
+    /// With something working, dino asks unless the sessions are known to run on.
+    func testWorkingAgentsAreAskedAboutUnlessTheirSessionsAreKnownToRunOn() {
+        XCTAssertTrue(Updates.quiet(running: 1, incoming: .known(1), working: true))
+        XCTAssertFalse(Updates.quiet(running: 1, incoming: .known(2), working: true))
+        XCTAssertFalse(Updates.quiet(running: 1, incoming: .known(nil), working: true))
+        XCTAssertFalse(Updates.quiet(running: 1, incoming: .unknown, working: true))
+        XCTAssertFalse(Updates.quiet(running: nil, incoming: .known(1), working: true))
+        XCTAssertFalse(Updates.quiet(running: nil, incoming: .unknown, working: true))
+    }
+
+    /// With nothing working there's nothing to ask, whatever the dinos say.
+    func testNothingWorkingIsNeverAskedAbout() {
+        for running in [nil, 1] as [Int?] {
+            for incoming in [.known(1), .known(2), .known(nil), .unknown] as [Updates.Incoming] {
+                XCTAssertTrue(Updates.quiet(running: running, incoming: incoming, working: false))
+            }
+        }
+    }
+
+    /// As dino quits for the update: dinod is left running for the new dino to take along when
+    /// its sessions run on, and when the new dino isn't there to ask (it decides: `dino restart`
+    /// keeps them or stops and starts). Stopped, as before dinod could hand over, otherwise.
+    func testDinodIsStoppedAtQuitUnlessTheNewDinoMayTakeItAlong() {
+        XCTAssertFalse(Updates.stopsAtQuit(running: 1, incoming: .known(1)))
+        XCTAssertFalse(Updates.stopsAtQuit(running: 1, incoming: .unknown))
+        XCTAssertTrue(Updates.stopsAtQuit(running: 1, incoming: .known(2)))
+        XCTAssertTrue(Updates.stopsAtQuit(running: 1, incoming: .known(nil)))
+        XCTAssertTrue(Updates.stopsAtQuit(running: nil, incoming: .known(1)))
+        XCTAssertTrue(Updates.stopsAtQuit(running: nil, incoming: .unknown))
+    }
+
+    /// The dino asked is one on this Mac: what it prints, and nil for one that isn't there or
+    /// doesn't say a number.
+    func testTheIncomingDinoIsAskedWhatItTakes() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dino-takes-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func dino(_ name: String, _ script: String) throws -> String {
+            let path = dir.appendingPathComponent(name).path
+            try "#!/bin/sh\n\(script)\n".write(toFile: path, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+            return path
+        }
+        XCTAssertEqual(Updates.takes(dinoAt: try dino("new", "[ \"$1\" = handover-format ] && echo 3")), 3)
+        XCTAssertNil(Updates.takes(dinoAt: try dino("older", "echo 'no agent called handover-format' >&2; exit 1")))
+        XCTAssertNil(Updates.takes(dinoAt: try dino("odd", "echo dino")))
+        XCTAssertNil(Updates.takes(dinoAt: dir.appendingPathComponent("none").path))
+    }
+
+    // MARK: Once the app has quit
+
+    /// A stand-in for the app on disk: its version, and a `dino` that writes down what it's asked.
+    private final class App {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dino-after-quit-\(UUID().uuidString)")
+        /// Not "Dino.app": nothing here is to be registered as an app.
+        var path: String { dir.appendingPathComponent("Dino").path }
+        var staged: String { dir.appendingPathComponent(".Dino.next/Dino").path }
+        var log: String { dir.appendingPathComponent("log").path }
+
+        init() throws {
+            try build(at: path, version: "1", named: "old")
+        }
+
+        deinit { try? FileManager.default.removeItem(at: dir) }
+
+        func build(at path: String, version: String, named name: String) throws {
+            try FileManager.default.createDirectory(atPath: path + "/Contents/Helpers", withIntermediateDirectories: true)
+            try NSDictionary(dictionary: ["CFBundleVersion": version]).write(to: URL(fileURLWithPath: path + "/Contents/Info.plist"))
+            let dino = path + "/Contents/Helpers/dino"
+            try "#!/bin/sh\necho \"\(name) dino $*\" >> '\(log)'\n".write(toFile: dino, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dino)
+        }
+
+        /// What opens the app again: it writes down how it was asked to.
+        func opener() throws -> String {
+            let path = dir.appendingPathComponent("open").path
+            try "#!/bin/sh\necho \"open $*\" >> '\(log)'\n".write(toFile: path, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+            return path
+        }
+
+        var version: String? {
+            NSDictionary(contentsOfFile: path + "/Contents/Info.plist")?["CFBundleVersion"] as? String
+        }
+
+        /// What was run, in order.
+        var ran: [String] {
+            ((try? String(contentsOfFile: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        }
+
+        /// The script, as the app starts it on its way out: the app (a process that has exited
+        /// already) is gone. `meanwhile` runs while the script does.
+        func afterQuit(awaiting: String = "", daemon: String, opener: String = "", inFront: Bool = true,
+                       meanwhile: () throws -> Void = {}) throws {
+            let gone = Process()
+            gone.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+            try gone.run()
+            gone.waitUntilExit()
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = Updates.afterQuit(pid: gone.processIdentifier, app: path, awaiting: awaiting, daemon: daemon,
+                                            opener: opener, inFront: inFront, tries: 10)
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            try meanwhile()
+            p.waitUntilExit()
+        }
+    }
+
+    /// Restart to Update: the build waiting beside the app goes in its place and dino opens again
+    /// from it. Nothing is asked of dinod on the way, so nothing there can keep dino from opening:
+    /// the app that opens sees to it.
+    func testRestartToUpdatePutsTheWaitingBuildInPlaceAndOpensIt() throws {
+        let app = try App()
+        try app.build(at: app.staged, version: "2", named: "new")
+        try app.afterQuit(daemon: "left", opener: try app.opener())
+        XCTAssertEqual(app.version, "2")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: app.staged))
+        XCTAssertEqual(app.ran, ["open \(app.path)"])
+        // Not in front when dino wasn't: a restart once agents are idle.
+        try app.afterQuit(daemon: "stopped", opener: try app.opener(), inFront: false)
+        XCTAssertEqual(app.ran.last, "open -g \(app.path)")
+    }
+
+    /// Quit with a rebuilt dino waiting, dino staying closed: the new build's `dino restart`
+    /// brings dinod along, left running or stopped.
+    func testQuittingWithABuildWaitingBringsDinodAlongWithoutTheApp() throws {
+        for daemon in ["left", "stopped"] {
+            let app = try App()
+            try app.build(at: app.staged, version: "2", named: "new")
+            try app.afterQuit(daemon: daemon)
+            XCTAssertEqual(app.version, "2")
+            XCTAssertEqual(app.ran, ["new dino restart"], daemon)
+        }
+    }
+
+    /// Quit with a downloaded update waiting: Sparkle puts the new app in place after dino has
+    /// quit, and its `dino restart` runs once it's there.
+    func testQuittingWithADownloadWaitingBringsDinodAlongOnceSparkleHasInstalled() throws {
+        let app = try App()
+        try app.afterQuit(awaiting: "1", daemon: "left") {
+            usleep(500_000)
+            XCTAssertEqual(app.ran, [])
+            try FileManager.default.removeItem(atPath: app.path)
+            try app.build(at: app.path, version: "2", named: "new")
+        }
+        XCTAssertEqual(app.ran, ["new dino restart"])
+    }
+
+    /// The update never came: a dinod left running is left as it is, and one stopped for it is
+    /// started by the dino that's there.
+    func testAnUpdateThatNeverInstallsLeavesDinodRunningOrStartsItAgain() throws {
+        let app = try App()
+        try app.afterQuit(awaiting: "1", daemon: "left")
+        XCTAssertEqual(app.ran, [])
+        try app.afterQuit(awaiting: "1", daemon: "stopped")
+        XCTAssertEqual(app.ran, ["old dino restart"])
+    }
+
+    /// A dinod that wasn't running stays so; the build waiting still goes in place.
+    func testADinodThatWasNotRunningIsNotStarted() throws {
+        let app = try App()
+        try app.build(at: app.staged, version: "2", named: "new")
+        try app.afterQuit(daemon: "")
+        XCTAssertEqual(app.version, "2")
+        XCTAssertEqual(app.ran, [])
+    }
+}

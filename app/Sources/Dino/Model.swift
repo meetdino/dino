@@ -328,10 +328,11 @@ final class DinoModel: ObservableObject {
     /// the agent. Offered a restart like an outdated one (LaunchAgent.swift).
     @Published var daemonUnmanaged = false
     @Published var restartingDaemon = false
-    /// dinod can become this app's dino in place, its sessions running on: restarting it (an
-    /// update, a dinod from another build) cuts nothing off. Not one outside this app's launch
-    /// agent, which has to stop to start under it.
-    @Published var daemonKeepsSessions = false
+    /// The form dinod hands its sessions over in, when it can become another dino in place with
+    /// them running on: restarting it into a dino that takes that form (`Updates.keepsSessions`)
+    /// cuts nothing off. Nil for one that can't, and for one outside this app's launch agent,
+    /// which has to stop to start under it.
+    @Published var daemonHandsOver: Int?
 
     /// dinod's tag for the state last applied: it answers once there's something else to show.
     private var stateSeen: UInt64?
@@ -611,7 +612,7 @@ final class DinoModel: ObservableObject {
         }
         // An update waiting for quiet installs now, restarting dino and dinod both (Updates.swift).
         if Updates.shared.pending?.whenIdle == true {
-            Updates.shared.sessionsChanged(quiet: restartIsQuiet)
+            Updates.shared.sessionsChanged(quiet: nothingWorking)
         }
         updateBadge(next)
     }

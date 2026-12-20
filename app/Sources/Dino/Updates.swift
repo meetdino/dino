@@ -10,12 +10,18 @@ import SwiftUI
 /// none, you decline it, or the feed hasn't answered in a few seconds. While the card is up, the
 /// daily check waits, and runs once it's closed.
 ///
-/// Installing brings dinod along, into the dino the new app carries. A dinod that can
-/// (`daemonKeepsSessions`) becomes it in place once the new app is there, its sessions running on
-/// (`dino restart`), and nothing is asked. One that can't (from before that, or outside this app's
-/// launch agent) is stopped as the app quits for the update (every session saved) and started by
-/// the new one, which resumes them. Before that, if anything would be cut off, dino says what
-/// (`RestartImpact`) and lets you choose: now, once nothing is working, or when you next quit dino.
+/// Installing brings dinod along, into the dino the new app carries, and one place says so,
+/// however the update was installed: the new app, when it opens and finds the dinod from before
+/// (`daemonMismatch`). dinod becomes its dino in place, its sessions running on (`dino restart`),
+/// when it hands them over in the form that dino takes (`keepsSessions`); nothing is asked then.
+/// Where it can't (a dinod from before that, one outside this app's launch agent, another form),
+/// it is stopped as the app quits for the update (every session saved) and started by the new
+/// one, which resumes them; and before that, if anything is working, dino says what would be cut
+/// off (`RestartImpact`) and lets you choose: now, once nothing is working, or when you next quit
+/// dino. An update Sparkle installs isn't on this Mac to ask until dino has quit (`Incoming`): it
+/// isn't known to keep the sessions, so dino asks as for one that can't, and leaves dinod running
+/// for the new dino to take along if it can. Only where dino isn't opened again (quit with an
+/// update waiting) does a shell do it in the app's place, with the new app's `dino restart`.
 ///
 /// Nothing restarts by itself. A dino rebuilt while it runs (app/build.sh --install) offers Restart
 /// to Update the same way: the new build waits beside this one (`staged`) and goes in its place
@@ -48,6 +54,10 @@ final class Updates: ObservableObject {
     @Published private(set) var pending: Pending?
     /// dino is quitting so an update can install and relaunch it.
     private(set) var relaunching = false
+    /// It opens itself again, into the build waiting beside it (Restart to Update): Sparkle doesn't.
+    private var reopens = false
+    /// dinod was told to become this app's dino unasked, this launch: once, then it's offered.
+    private var tookDaemonAlong = false
 
     /// Before the Welcome card: looking for an update, or one is being offered or installed.
     @Published private(set) var holdingWelcome = false
@@ -139,9 +149,19 @@ final class Updates: ObservableObject {
         pending = Pending(version: onDisk, whenIdle: false, install: nil, local: .rebuilt)
     }
 
-    /// dinod is from another build than this app's, or runs outside its launch agent: Restart to
-    /// Update restarts it into this app's (`checkDaemonVersion`), unless something else waits.
+    /// dinod is from another build than this app's, or runs outside its launch agent
+    /// (`checkDaemonVersion`). The app was replaced under it, however that came about (Sparkle's
+    /// relaunch, Restart to Update, an update installed while dino was closed): dinod becomes this
+    /// app's dino, here. Now and unasked when its sessions run on through it, once a launch (two
+    /// copies of dino open would pass it back and forth); otherwise Restart to Update offers it,
+    /// unless something else waits, and asks.
     func daemonMismatch(_ mismatch: Bool, version: String) {
+        if mismatch, !tookDaemonAlong, let model, !model.restartingDaemon,
+           Updates.keepsSessions(running: model.daemonHandsOver, incoming: .known(Updates.bundledHandover)) {
+            tookDaemonAlong = true
+            if pending?.local == .daemon { pending = nil }
+            return model.restartDaemon()
+        }
         if mismatch, pending == nil {
             pending = Pending(version: version, whenIdle: false, install: nil, local: .daemon)
         } else if !mismatch, pending?.local == .daemon {
@@ -151,7 +171,7 @@ final class Updates: ObservableObject {
 
     private func restart(_ local: Local, ask: Bool) {
         guard let model else { return }
-        if ask, !model.daemonDown, !model.restartIsQuiet {
+        if ask, !model.daemonDown, !model.restartIsQuiet(into: incoming(local, model)) {
             switch askToRestart("Restart dino to update?", impact: RestartImpact(model)) {
             case .now: break
             case .whenIdle:
@@ -165,30 +185,56 @@ final class Updates: ObservableObject {
         case .daemon:
             model.restartDaemon()
         case .rebuilt:
-            // Quitting stops dinod (`quitForUpdate`) and the new build opens and starts its own, or
-            // dinod becomes the new build's once that is in place.
+            // Quitting stops dinod where its sessions wouldn't run on (`quitForUpdate`), and the
+            // new build opens and starts its own, or has the one left running become it.
             relaunching = true
-            Self.reopenAfterQuit(restartingDaemon: model.daemonKeepsSessions && !model.daemonDown)
+            reopens = true
             NSApp.terminate(nil)
         }
     }
 
-    /// The app opens again from where it is once this one has quit, the build waiting beside it in
-    /// its place: opened while this one runs, LaunchServices would bring this one forward instead.
-    /// In front only if this one was: a restart once agents are idle doesn't take over what you're
-    /// doing elsewhere.
-    private static func reopenAfterQuit(restartingDaemon: Bool) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; \(installStaged); [ -z \"$4\" ] || \"$2/Contents/Helpers/dino\" restart; exec /usr/bin/open $3 \"$2\"", "dino-reopen",
-                       String(getpid()), Bundle.main.bundlePath, NSApp.isActive ? "" : "-g", restartingDaemon ? "restart" : ""]
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = DinoEnvironment.loginPath
-        env["DINO_HOME"] = DinoEnvironment.home
-        p.environment = env
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try? p.run()
+    /// The form the dino that dinod is to become takes its sessions over in.
+    enum Incoming: Equatable {
+        /// That dino is on this Mac and says (`dino handover-format`); nil: it takes none over.
+        case known(Int?)
+        /// It isn't on this Mac to ask: an update Sparkle puts in place once dino has quit.
+        case unknown
+    }
+
+    /// The sessions run on through dinod's restart into the incoming dino: dinod hands them over
+    /// (`running`: the form it does in, nil when it can't) in the form that dino is known to
+    /// take. Not known is no.
+    nonisolated static func keepsSessions(running: Int?, incoming: Incoming) -> Bool {
+        guard let running, case .known(let takes?) = incoming else { return false }
+        return running == takes
+    }
+
+    /// The restart cuts nothing off, so there's nothing to ask: nothing is working, or the
+    /// sessions run on through it.
+    nonisolated static func quiet(running: Int?, incoming: Incoming, working: Bool) -> Bool {
+        !working || keepsSessions(running: running, incoming: incoming)
+    }
+
+    /// dinod is stopped as dino quits for the update, and the new dino starts it: one that hands
+    /// nothing over, and one whose sessions the incoming dino is known not to take. One left
+    /// running becomes the new dino, or is stopped and started by it then (it wasn't known).
+    nonisolated static func stopsAtQuit(running: Int?, incoming: Incoming) -> Bool {
+        running == nil || (incoming != .unknown && !keepsSessions(running: running, incoming: incoming))
+    }
+
+    /// What dinod is to become: this app's dino, the dino of the build waiting beside this app
+    /// (or in its place already), or what Sparkle has downloaded. Asked only of a dinod that
+    /// hands its sessions over: for another the answer changes nothing.
+    private func incoming(_ local: Local?, _ model: DinoModel) -> Incoming {
+        guard model.daemonHandsOver != nil, let local else { return .unknown }
+        switch local {
+        case .daemon:
+            return .known(Updates.bundledHandover)
+        case .rebuilt:
+            let staged = Updates.staged.appendingPathComponent("Contents/Helpers/dino").path
+            let inPlace = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/dino").path
+            return .known(Updates.takes(dinoAt: FileManager.default.isExecutableFile(atPath: staged) ? staged : inPlace))
+        }
     }
 
     /// Where app/build.sh --install leaves a new build while this one runs: in a hidden folder
@@ -201,7 +247,7 @@ final class Updates: ObservableObject {
     }
 
     /// Shell: the build waiting at `staged` put in place of the app at "$2" (this one, quit).
-    private static let installStaged = """
+    nonisolated private static let installStaged = """
         next="$(dirname "$2")/.$(basename "$2").next"; old="$(dirname "$2")/.$(basename "$2").old.$$"
         if [ -d "$next/$(basename "$2")" ] && mv "$2" "$old"; then
             if mv "$next/$(basename "$2")" "$2"; then rm -rf "$old" "$next"; else mv "$old" "$2"; fi
@@ -260,7 +306,7 @@ final class Updates: ObservableObject {
     /// "Install and Relaunch" was clicked: with nothing to cut off, go ahead; otherwise say what
     /// restarting would interrupt, and install now, once it's quiet, or when dino quits.
     fileprivate func shouldPostpone(_ item: SUAppcastItem, install: @escaping () -> Void) -> Bool {
-        guard let model, !model.daemonDown, !model.restartIsQuiet else { return false }
+        guard let model, !model.daemonDown, !model.restartIsQuiet(into: .unknown) else { return false }
         switch askToRestart("Restart dino to install \(item.displayVersionString)?", impact: RestartImpact(model)) {
         case .now:
             return false
@@ -332,30 +378,30 @@ final class Updates: ObservableObject {
 
     // MARK: Quitting
 
-    /// dino is quitting and the update installs as it does: dinod restarts too, into the new dino.
-    /// Nil when there's no update to install; otherwise whether to quit.
+    /// dino is quitting and an update installs as it does: Sparkle's relaunch, Restart to Update
+    /// into a build waiting beside this one, or quitting with either waiting. Nil when there's no
+    /// update to install; otherwise whether to quit. One decision about dinod for all of them:
+    /// stopped here, for the new dino to start, or left running, for the new dino to take along.
     func quitForUpdate(_ model: DinoModel) -> Bool? {
-        if relaunching {
-            // Confirmed already (or nothing was running): the new app starts dinod again, unless
-            // dinod becomes the new build's in place.
-            if !model.daemonDown, !model.daemonKeepsSessions { Self.stopDaemon(model) }
-            return true
-        }
         // dinod from another build stays as it is: quitting doesn't stop it otherwise either.
-        guard let pending, pending.local != .daemon else { return nil }
-        if !QuitChoice.systemIsGoingDown, !model.daemonDown, !model.restartIsQuiet {
+        guard relaunching || (pending != nil && pending?.local != .daemon) else { return nil }
+        let incoming = incoming(relaunching ? (reopens ? .rebuilt : nil) : pending?.local, model)
+        let running = !model.daemonDown
+        // A relaunch was confirmed already (or nothing was working).
+        if !relaunching, running, !QuitChoice.systemIsGoingDown, !model.restartIsQuiet(into: incoming) {
             let alert = NSAlert()
-            alert.messageText = "Quit and install dino \(pending.version)?"
+            alert.messageText = "Quit and install dino \(pending?.version ?? "")?"
             alert.informativeText = RestartImpact(model).sentence
             alert.addButton(withTitle: "Install and Quit")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return false }
         }
-        let running = !model.daemonDown
-        if running, !model.daemonKeepsSessions { Self.stopDaemon(model) }
-        // Rebuilt, the new app is beside this one: put in place, no waiting for it.
-        if running || pending.local == .rebuilt {
-            Self.startDaemonAfterInstall(waiting: pending.local == nil, start: running)
+        let stops = running && Updates.stopsAtQuit(running: model.daemonHandsOver, incoming: incoming)
+        if stops { Self.stopDaemon(model) }
+        // Sparkle's relaunch needs nothing more: it puts the new app in place and opens it.
+        if reopens || !relaunching {
+            Self.afterQuit(reopens: reopens, awaitsSparkle: !relaunching && pending?.local == nil,
+                           daemon: !running ? "" : stops ? "stopped" : "left")
         }
         return true
     }
@@ -369,29 +415,23 @@ final class Updates: ObservableObject {
         }
     }
 
-    /// Once this app has quit and Sparkle (or this, for a rebuild) has put the new one in its
-    /// place, `dino restart` from it: a dinod left running becomes the new dino, its sessions
-    /// running on; one stopped is started, which resumes them. They don't wait for dino to be
-    /// opened again. Gives up waiting for the new app after two minutes (the update failed) and
-    /// starts the one that's there. `start` false: dinod wasn't running, and stays stopped.
-    private static func startDaemonAfterInstall(waiting: Bool, start: Bool) {
-        let bundle = Bundle.main.bundlePath
-        let build = waiting ? Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "" : ""
-        let script = """
-        while /bin/kill -0 "$1" 2>/dev/null; do sleep 0.2; done
-        \(installStaged)
-        [ -n "$4" ] || exit 0
-        i=0
-        while [ -n "$3" ] && [ $i -lt 600 ]; do
-            v=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$2/Contents/Info.plist" 2>/dev/null)
-            [ -n "$v" ] && [ "$v" != "$3" ] && [ -x "$2/Contents/Helpers/dino" ] && break
-            sleep 0.2; i=$((i+1))
-        done
-        exec "$2/Contents/Helpers/dino" restart
-        """
+    /// What is left once this app has quit, done by a shell that outlives it. The build waiting
+    /// beside the app goes in its place. Then, `reopens`: dino opens again from there (opened
+    /// while this one runs, LaunchServices would bring this one forward instead), in front only
+    /// if this one was (a restart once agents are idle doesn't take over what you're doing
+    /// elsewhere), and the new app sees to dinod (`daemonMismatch`), which nothing here waits for.
+    /// Otherwise dino stays closed and the new app's `dino restart` stands in for it, so the
+    /// sessions don't wait for dino to be opened: a dinod left running becomes the new dino, or
+    /// is stopped and started by it; one stopped is started, which resumes them; one that wasn't
+    /// running (`daemon` empty) stays so. `awaitsSparkle`: once Sparkle has put the new app
+    /// there, waited for two minutes; without one by then (the update failed) a dinod left
+    /// running is left as it is, and one stopped is started by the dino that's there.
+    private static func afterQuit(reopens: Bool, awaitsSparkle: Bool, daemon: String) {
+        let build = awaitsSparkle ? Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "" : ""
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", script, "dino-update", String(getpid()), bundle, build, start ? "start" : ""]
+        p.arguments = afterQuit(pid: getpid(), app: Bundle.main.bundlePath, awaiting: build, daemon: daemon,
+                                opener: reopens ? "/usr/bin/open" : "", inFront: NSApp.isActive)
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = DinoEnvironment.loginPath
         env["DINO_HOME"] = DinoEnvironment.home
@@ -401,15 +441,37 @@ final class Updates: ObservableObject {
         try? p.run()
     }
 
-    /// The dino this app carries, as `dino --version` says it ("dino 0.2.0 (c1ddaea2f)": the
-    /// version); nil in a build without one (app/build.sh without --install).
+    /// `/bin/sh`'s arguments for it: the app `pid` to wait for, at `app`; the CFBundleVersion
+    /// Sparkle is to replace (`awaiting`; empty: nothing to wait for), looked for `tries` times,
+    /// 0.2 s apart; `daemon`: "left" running, "stopped", or empty for one that wasn't running;
+    /// `opener`: what opens the app again, empty when dino stays closed.
+    nonisolated static func afterQuit(pid: Int32, app: String, awaiting: String, daemon: String, opener: String,
+                                      inFront: Bool, tries: Int = 600) -> [String] {
+        let script = """
+        while /bin/kill -0 "$1" 2>/dev/null; do sleep 0.1; done
+        \(installStaged)
+        [ -z "$5" ] || exec "$5" $6 "$2"
+        [ -n "$4" ] || exit 0
+        new=; i=0
+        while [ -n "$3" ] && [ $i -lt "$7" ]; do
+            v=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$2/Contents/Info.plist" 2>/dev/null)
+            if [ -n "$v" ] && [ "$v" != "$3" ] && [ -x "$2/Contents/Helpers/dino" ]; then new=1; break; fi
+            sleep 0.2; i=$((i+1))
+        done
+        [ -z "$3" ] || [ -n "$new" ] || [ "$4" = stopped ] || exit 0
+        exec "$2/Contents/Helpers/dino" restart
+        """
+        return ["-c", script, "dino-update", String(pid), app, awaiting, daemon, opener, inFront ? "" : "-g", String(tries)]
+    }
+
+    /// What the dino at `bin` prints when run with `args`; nil when it can't be run.
     /// It waits for `dino` without `waitUntilExit`: that runs the run loop, and code it runs on
     /// the way (a SwiftUI update) reaching this again while it's being set crashed the app.
-    nonisolated static let bundledVersion: String? = {
-        guard let bin = DinoEnvironment.bundledDino else { return nil }
+    nonisolated private static func said(_ bin: String, _ args: [String]) -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
-        p.arguments = ["--version"]
+        p.arguments = args
+        p.standardInput = FileHandle.nullDevice
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
@@ -418,7 +480,22 @@ final class Updates: ObservableObject {
         guard (try? p.run()) != nil else { return nil }
         let said = out.fileHandleForReading.readDataToEndOfFile()
         exited.wait()
-        let text = String(data: said, encoding: .utf8) ?? ""
+        return p.terminationStatus == 0 ? String(data: said, encoding: .utf8) : nil
+    }
+
+    /// The form the dino at `path` takes a dinod's sessions over in (`dino handover-format`, as
+    /// dinod itself asks the dino it is to become); nil when it doesn't say: it takes none over.
+    nonisolated static func takes(dinoAt path: String) -> Int? {
+        said(path, ["handover-format"]).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
+
+    /// The form this app's own dino takes them over in.
+    nonisolated static let bundledHandover: Int? = DinoEnvironment.bundledDino.flatMap(takes(dinoAt:))
+
+    /// The dino this app carries, as `dino --version` says it ("dino 0.2.0 (c1ddaea2f)": the
+    /// version); nil in a build without one (app/build.sh without --install).
+    nonisolated static let bundledVersion: String? = {
+        guard let bin = DinoEnvironment.bundledDino, let text = said(bin, ["--version"]) else { return nil }
         let words = text.split(whereSeparator: \.isWhitespace)
         return words.count > 1 ? String(words[1]) : nil
     }()
@@ -550,8 +627,8 @@ struct UpdateBanner: View {
                 Spacer(minLength: 8)
                 Button(pending.whenIdle ? "Restart Now" : "Restart to Update") { updates.installNow() }
                     .controlSize(.small)
-                    .help(updates.model?.daemonKeepsSessions == true ? "Restarts dino now. Your sessions keep running."
-                        : "Restarts dino now. Working agents are interrupted and resume afterwards.")
+                    .help(pending.whenIdle ? "Restarts dino now. Working agents are interrupted and resume afterwards."
+                        : "Restarts dino now. If that would interrupt anything, dino asks first.")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
@@ -587,45 +664,59 @@ extension DinoModel {
             let running = reply?.dino
             let outdated = Updates.fromAnotherBuild(version: running, build: reply?.build, exe: reply?.exe)
             let unmanaged = DinodAgent.needsRestart(runningUnder: reply?.launchd, thisBuild: !outdated, tookOver: reply?.took_over == true)
+            // Under this app's agent as launchd has it: all it can lack is being this build, which
+            // it becomes in place. (Asked here, off the main thread, what this app's dino takes.)
+            let inPlace = DinodAgent.keeps(runningUnder: reply?.launchd)
+            _ = Updates.bundledHandover
             if reply?.launchd != nil, reply?.launchd == DinodAgent.bundled?.label { DinodAgent.retirePredecessor() }
             await MainActor.run {
                 self.daemonVersion = running.map { v in reply?.build.map { "\(v) (\($0))" } ?? v } ?? "an older version"
                 self.daemonOutdated = outdated
                 self.daemonUnmanaged = unmanaged
-                self.daemonKeepsSessions = reply?.keeps_sessions == true && !unmanaged
+                self.daemonHandsOver = inPlace ? reply?.handover : nil
                 Updates.shared.daemonMismatch(outdated || unmanaged, version: Updates.bundledBuild ?? Updates.bundledVersion ?? "")
             }
         }
     }
 
-    /// Nothing that restarting dinod would cut off: no agent working, waiting on background work
+    /// Nothing that stopping dinod would cut off: no agent working, waiting on background work
     /// or asking for something, and no shell running a command.
-    var restartIsQuiet: Bool {
-        if daemonKeepsSessions { return true }
-        return sessions.allSatisfy { s in
+    var nothingWorking: Bool {
+        sessions.allSatisfy { s in
             if s.exited { return true }
             if s.agent_id == "shell", s.running == true { return false }
             return ![.thinking, .working, .waiting, .needsYou].contains(status(of: s))
         }
     }
 
+    /// Restarting dinod into the `incoming` dino cuts nothing off (`Updates.quiet`).
+    func restartIsQuiet(into incoming: Updates.Incoming) -> Bool {
+        Updates.quiet(running: daemonHandsOver, incoming: incoming, working: !nothingWorking)
+    }
+
     /// Restart dinod into the dino this app carries: it becomes that dino in place, its sessions
-    /// running on, when it can; otherwise sessions are saved, stopped and resumed.
+    /// running on, when it hands them over in the form that dino takes; otherwise, and where
+    /// that didn't come through, sessions are saved, stopped and resumed.
     func restartDaemon() {
         guard !restartingDaemon else { return }
         restartingDaemon = true
-        let keeps = daemonKeepsSessions
+        let keeps = Updates.keepsSessions(running: daemonHandsOver, incoming: .known(Updates.bundledHandover))
         Task.detached {
-            if !keeps {
+            var stopped = true
+            if keeps {
+                // `dino restart --or-stop`: left stopped where it couldn't become this dino.
+                try? DinoEnvironment.ensureDaemon(restart: true)
+                stopped = (try? DinoConnection(path: DinoEnvironment.socketPath)) == nil
+            } else {
                 _ = try? DinoConnection(path: DinoEnvironment.socketPath).request(["type": "shutdown"])
                 // Until the old one has let go of the socket, `ping` would find it.
                 for _ in 0..<50 where (try? DinoConnection(path: DinoEnvironment.socketPath)) != nil {
                     try? await Task.sleep(for: .milliseconds(100))
                 }
-                // Stopped: the agent registered again if an update changed it, then started through it.
-                DinodAgent.setUp(stopped: true)
             }
-            try? DinoEnvironment.ensureDaemon(restart: keeps)
+            // Stopped: the agent registered again if an update changed it, then started through it.
+            if stopped { DinodAgent.setUp(stopped: true) }
+            try? DinoEnvironment.ensureDaemon()
             await MainActor.run {
                 self.restartingDaemon = false
                 self.daemonOutdated = false
@@ -671,7 +762,7 @@ struct UpdatesSection: View {
             }
         } footer: {
             Footnote(updates.available
-                ? "dino checks once a day. Updates include the dino command-line tool. Installing an update restarts your sessions: agents resume their conversations, and shells start fresh. If anything is working, dino asks first."
+                ? "dino checks once a day. Updates include the dino command-line tool. Where the new version can take your sessions over, they keep running; otherwise installing restarts them: agents resume their conversations, and shells start fresh. If anything is working, dino asks first."
                 : "This build isn't a release, so it doesn't update itself.")
         }
         .alert("Restart dino's background service?", isPresented: $confirming) {

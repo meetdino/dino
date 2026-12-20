@@ -825,7 +825,7 @@ struct Response: Decodable {
     var exe: String?
     /// It can become the dino of a new build of this app in place, its sessions running on, and
     /// whether it did (launchd hasn't started the build it is now); nil from an older dinod.
-    var keeps_sessions: Bool?
+    var handover: Int?
     var took_over: Bool?
 }
 
@@ -1249,13 +1249,15 @@ enum DinoEnvironment {
     }()
     static let socketPath = "\(home)/dinod.sock"
 
-    /// `dino ping` starts dinod (with the login PATH) if it isn't running. `restart`: `dino restart`,
-    /// which also has a running one become this app's dino in place, its sessions running on.
+    /// `dino ping` starts dinod (with the login PATH) if it isn't running. `restart`: `dino restart
+    /// --or-stop`, which has a running one become this app's dino in place, its sessions running
+    /// on, and leaves it stopped where that doesn't come through (`DinoModel.restartDaemon`
+    /// starts it then, through the launch agent).
     static func ensureDaemon(restart: Bool = false) throws {
         let command = restart ? "restart" : "ping"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: dinoBinary)
-        p.arguments = [command]
+        p.arguments = restart ? [command, "--or-stop"] : [command]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = loginPath
         p.environment = env
