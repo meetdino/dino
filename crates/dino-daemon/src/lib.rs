@@ -1907,7 +1907,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 launchd: LAUNCHD_LABEL.get().cloned(),
                 build: BUILD.get().cloned().flatten(),
                 exe: EXE.get().cloned().flatten(),
-                keeps_sessions: handover::keeps_sessions(),
+                handover: handover::hands_over(),
                 took_over: handover::carried(),
             },
         };

@@ -130,10 +130,10 @@ pub(crate) fn note_host() {
     }
 }
 
-/// An app can keep its sessions running across an update of itself: dinod becomes the new dino,
-/// and under launchd what keeps it becomes the new app.
-pub(crate) fn keeps_sessions() -> bool {
-    crate::LAUNCHD_LABEL.get().is_none() || HOST.load(Ordering::SeqCst)
+/// The form the sessions are handed over in, when an app can keep them running across an update
+/// of itself: dinod becomes the new dino, and under launchd what keeps it becomes the new app.
+pub(crate) fn hands_over() -> Option<u32> {
+    (crate::LAUNCHD_LABEL.get().is_none() || HOST.load(Ordering::SeqCst)).then_some(FORMAT)
 }
 
 static TAKEN: Mutex<Option<Taken>> = Mutex::new(None);

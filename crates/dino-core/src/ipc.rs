@@ -823,11 +823,13 @@ pub enum Response {
         build: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exe: Option<String>,
-        /// An app can have this dinod become the dino of a new build of itself, its sessions
-        /// running on (`Request::Handover`), rather than stop it first: under launchd, only when
-        /// what keeps it becomes the new app too.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        keeps_sessions: bool,
+        /// The form this dinod hands its sessions over in, when an app can have it become the dino
+        /// of a new build of itself, its sessions running on (`Request::Handover`), rather than
+        /// stop it first: under launchd, only when what keeps it becomes the new app too. The dino
+        /// to take over says the form it takes (`dino handover-format`): another, or not known,
+        /// and the sessions are stopped and resumed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<u32>,
         /// It became this dino in place: launchd hasn't started this build.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         took_over: bool,
@@ -1897,13 +1899,13 @@ mod tests {
             launchd: None,
             build: Some("c1ddaea2f".into()),
             exe: Some("/Applications/Dino.app/Contents/Helpers/dino".into()),
-            keeps_sessions: false,
+            handover: None,
             took_over: false,
         };
         let json = serde_json::to_string(&v).unwrap();
         assert_eq!(json, r#"{"type":"version","dino":"0.1.4","installed":null,"build":"c1ddaea2f","exe":"/Applications/Dino.app/Contents/Helpers/dino"}"#);
         // A plain `cargo build` has no build to say: the field isn't sent.
-        let plain = Response::Version { dino: "0.1.4".into(), installed: None, launchd: None, build: None, exe: None, keeps_sessions: false, took_over: false };
+        let plain = Response::Version { dino: "0.1.4".into(), installed: None, launchd: None, build: None, exe: None, handover: None, took_over: false };
         assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"type":"version","dino":"0.1.4","installed":null}"#);
     }
 
