@@ -336,6 +336,8 @@ final class DinoModel: ObservableObject {
 
     /// dinod's tag for the state last applied: it answers once there's something else to show.
     private var stateSeen: UInt64?
+    /// dinod has said what runs, on this connection: until then `sessions` is empty, not quiet.
+    var sessionsKnown: Bool { stateSeen != nil }
     /// The waits have a connection of their own: on the shared one, every request would wait too.
     private var stateConnection: DinoConnection?
 
@@ -373,6 +375,7 @@ final class DinoModel: ObservableObject {
                         ClaudeAccountInfo.codexOwnShort = codex.first(where: \.isOwn)?.short ?? "ChatGPT account 1"
                     }
                     self.stateSeen = resp.version
+                    Updates.shared.sessionsArrived()
                     self.poll()
                 } else if refused {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.poll() }

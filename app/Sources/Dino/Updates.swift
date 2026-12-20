@@ -155,6 +155,7 @@ final class Updates: ObservableObject {
     func daemonMismatch(_ mismatch: Bool, replaced: Bool, outdated: Bool, version: String) {
         guard mismatch else {
             if pending?.local == .daemon { pending = nil }
+            restartOnceSessionsKnown = false
             return
         }
         if pending == nil { pending = Pending(version: version, whenIdle: false, install: nil, local: .daemon) }
@@ -166,11 +167,24 @@ final class Updates: ObservableObject {
             model.restartDaemon()
         case .restart where pending?.local == .daemon:
             tookDaemonAlong = true
-            // Not from within the version check's answer: its alert, if it asks, waits for a person.
-            DispatchQueue.main.async { self.restart(.daemon, ask: true) }
+            // Whether anything would be cut off is known only once dinod has said what runs: an
+            // app just opened has no sessions yet, and nothing would look like nothing working.
+            restartOnceSessionsKnown = true
+            if model.sessionsKnown { sessionsArrived() }
         default:
             break
         }
+    }
+
+    /// `.restart` waiting for dinod's first word on what runs, on this connection (`sessionsArrived`).
+    private var restartOnceSessionsKnown = false
+
+    /// dinod has said what runs (its first state on a connection, and each one after it).
+    func sessionsArrived() {
+        guard restartOnceSessionsKnown, pending?.local == .daemon else { return }
+        restartOnceSessionsKnown = false
+        // Not from within the state's answer: its alert, if it asks, waits for a person.
+        DispatchQueue.main.async { self.restart(.daemon, ask: true) }
     }
 
     private func restart(_ local: Local, ask: Bool) {
