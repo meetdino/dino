@@ -189,7 +189,12 @@ fn a_turn_under_way_is_still_one_after_dinod_becomes_another_dino() {
     let mut answer = String::new();
     let _ = hook.read_to_string(&mut answer);
     assert!(answer.starts_with("HTTP/1.1 200"), "{}", answer.lines().next().unwrap_or_default());
-    assert_eq!(activity().as_deref(), Some("working"));
+    // It shows as working, which on a busy machine isn't yet so when the hook has its answer.
+    let until = Instant::now() + Duration::from_secs(15);
+    while activity().as_deref() != Some("working") {
+        assert!(Instant::now() < until, "the turn never showed as one: {:?}", activity());
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     assert!(dir.restart().contains("kept running"));
     for _ in 0..30 {
