@@ -294,6 +294,39 @@ final class UpdateRestartTests: XCTestCase {
         XCTAssertEqual(app.ran, ["old dino restart"])
     }
 
+    /// Switching Macs as dino quits with a download waiting: dino opens again once Sparkle has
+    /// put the new app in place, never before (it would run the old app as it's replaced). Not
+    /// connected to this Mac's dinod, nothing is asked of one.
+    func testSwitchingMacsWithADownloadWaitingOpensTheNewAppOnceItIsThere() throws {
+        let app = try App()
+        let opener = try app.opener()
+        try app.afterQuit(awaiting: "1", daemon: "", opener: opener) {
+            usleep(500_000)
+            XCTAssertEqual(app.ran, [])
+            try FileManager.default.removeItem(atPath: app.path)
+            try app.build(at: app.path, version: "2", named: "new")
+        }
+        XCTAssertEqual(app.version, "2")
+        XCTAssertEqual(app.ran, ["open \(app.path)"])
+    }
+
+    /// The download never installs: dino still opens, as it is.
+    func testSwitchingMacsWithADownloadThatNeverInstallsStillOpensDino() throws {
+        let app = try App()
+        try app.afterQuit(awaiting: "1", daemon: "", opener: try app.opener())
+        XCTAssertEqual(app.version, "1")
+        XCTAssertEqual(app.ran, ["open \(app.path)"])
+    }
+
+    /// Switching Macs with a rebuilt dino waiting: it goes in place first, then dino opens.
+    func testSwitchingMacsWithABuildWaitingOpensItOnceInPlace() throws {
+        let app = try App()
+        try app.build(at: app.staged, version: "2", named: "new")
+        try app.afterQuit(daemon: "", opener: try app.opener())
+        XCTAssertEqual(app.version, "2")
+        XCTAssertEqual(app.ran, ["open \(app.path)"])
+    }
+
     /// A dinod that wasn't running stays so; the build waiting still goes in place.
     func testADinodThatWasNotRunningIsNotStarted() throws {
         let app = try App()

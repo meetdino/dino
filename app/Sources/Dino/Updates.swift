@@ -526,9 +526,13 @@ final class Updates: ObservableObject {
         Updates.note("quitting for the update", running: running ? said : nil, incoming: incoming, working: !model.nothingWorking,
                      outcome: !running ? "dinod not running" : stops ? "stops dinod" : "leaves dinod running for the new dino")
         if stops { Self.stopDaemon(model) }
+        // Quitting to switch Macs: dino opens again once the update is in place, from here, not
+        // from SwitchMac, whose `open` could come while the app is being moved.
+        let switching = SwitchMac.reopening
+        SwitchMac.reopening = false
         // Sparkle's relaunch needs nothing more: it puts the new app in place and opens it.
-        if reopens || !relaunching {
-            Self.afterQuit(reopens: reopens, awaitsSparkle: !relaunching && pending?.local == nil,
+        if reopens || switching || !relaunching {
+            Self.afterQuit(reopens: reopens || switching, awaitsSparkle: !relaunching && pending?.local == nil,
                            daemon: Updates.daemonAfterQuit(running: running, stops: stops, remote: remote))
         }
         return true
@@ -572,20 +576,22 @@ final class Updates: ObservableObject {
     /// `/bin/sh`'s arguments for it: the app `pid` to wait for, at `app`; the CFBundleVersion
     /// Sparkle is to replace (`awaiting`; empty: nothing to wait for), looked for `tries` times,
     /// 0.2 s apart; `daemon`: "left" running, "stopped", or empty for one that wasn't running;
-    /// `opener`: what opens the app again, empty when dino stays closed.
+    /// `opener`: what opens the app again, empty when dino stays closed; with Sparkle's update
+    /// awaited (switching Macs as dino quits with one waiting), once it's in place.
     nonisolated static func afterQuit(pid: Int32, app: String, awaiting: String, daemon: String, opener: String,
                                       inFront: Bool, tries: Int = 600) -> [String] {
         let script = """
         while /bin/kill -0 "$1" 2>/dev/null; do sleep 0.1; done
         \(installStaged)
-        [ -z "$5" ] || exec "$5" $6 "$2"
-        [ -n "$4" ] || exit 0
+        [ -n "$4" ] || [ -n "$5" ] || exit 0
         new=; i=0
         while [ -n "$3" ] && [ $i -lt "$7" ]; do
             v=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$2/Contents/Info.plist" 2>/dev/null)
             if [ -n "$v" ] && [ "$v" != "$3" ] && [ -x "$2/Contents/Helpers/dino" ]; then new=1; break; fi
             sleep 0.2; i=$((i+1))
         done
+        [ -z "$5" ] || exec "$5" $6 "$2"
+        [ -n "$4" ] || exit 0
         [ -z "$3" ] || [ -n "$new" ] || [ "$4" = stopped ] || exit 0
         exec "$2/Contents/Helpers/dino" restart
         """
