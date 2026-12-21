@@ -90,6 +90,21 @@ final class RemoteMacTests: XCTestCase {
         let home = dir.path
         XCTAssertEqual(try probe(["HOME": home, "PATH": "/usr/bin:/bin"]), .init(home: home, socket: "\(home)/.config/dino/dinod.sock", running: false))
         XCTAssertEqual(try probe(["HOME": home, "DINO_HOME": "\(home)/other", "PATH": "/usr/bin:/bin"])?.socket, "\(home)/other/dinod.sock")
+        // dinod's socket there: running, unless dinod left the mark of being stopped (it leaves
+        // its socket either way).
+        let dino = "\(home)/.config/dino"
+        try FileManager.default.createDirectory(atPath: dino, withIntermediateDirectories: true)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        defer { close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let path = "\(dino)/dinod.sock"
+        _ = withUnsafeMutableBytes(of: &addr.sun_path) { dst in path.utf8CString.withUnsafeBytes { dst.copyBytes(from: $0) } }
+        let bound = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(try probe(["HOME": home, "PATH": "/usr/bin:/bin"])?.running, true)
+        FileManager.default.createFile(atPath: "\(dino)/dinod.stopped", contents: nil)
+        XCTAssertEqual(try probe(["HOME": home, "PATH": "/usr/bin:/bin"])?.running, false)
     }
 
     /// What ssh says, as what to do.

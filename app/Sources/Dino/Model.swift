@@ -440,6 +440,7 @@ final class DinoModel: ObservableObject {
         terminals.removeAll()
         sessions = []
         restartAfterCrash()
+        Tunnel.shared.lost()
         reconnect()
     }
 

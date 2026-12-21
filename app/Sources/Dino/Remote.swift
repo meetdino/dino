@@ -88,8 +88,10 @@ struct RemoteMac: Equatable {
     ]
 
     /// Asks the other Mac where its dinod's socket is (its `$DINO_HOME`, else ~/.config/dino),
-    /// its home folder, and whether dinod is running. In `sh` there, whatever the login shell is.
-    nonisolated static let probeScript = #"sh -c 'd="${DINO_HOME:-$HOME/.config/dino}"; printf "%s\n%s/dinod.sock\n" "$HOME" "$d"; if [ -S "$d/dinod.sock" ]; then echo running; else echo stopped; fi'"#
+    /// its home folder, and whether dinod is there: its socket, and no mark that it was stopped
+    /// (one that crashed leaves its socket, and its answer, or none, tells). In `sh` there,
+    /// whatever the login shell is.
+    nonisolated static let probeScript = #"sh -c 'd="${DINO_HOME:-$HOME/.config/dino}"; printf "%s\n%s/dinod.sock\n" "$HOME" "$d"; if [ -S "$d/dinod.sock" ] && [ ! -e "$d/dinod.stopped" ]; then echo running; else echo stopped; fi'"#
 
     nonisolated static func probeArguments(host: String) -> [String] {
         options + ["--", host, probeScript]
@@ -230,6 +232,13 @@ final class Tunnel: ObservableObject {
         retry = nil
         failures = 0
         start()
+    }
+
+    /// dinod there stopped answering though the connection is up (it was stopped, or is
+    /// restarting): made again, which asks that Mac afresh and says if dinod isn't running.
+    func lost() {
+        guard DinoEnvironment.isRemote, state == .up else { return }
+        process?.terminate()
     }
 
     /// As the app quits: the connection goes with it.
@@ -494,7 +503,8 @@ struct RemoteState: View {
                 case .connecting, .up:
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("Connecting to \(remote.host)…")
+                        // Up, and still waiting: SSH is there, dinod hasn't answered.
+                        Text(tunnel.state == .up ? "Connected to \(remote.host), waiting for dino there to answer…" : "Connecting to \(remote.host)…")
                     }
                     .foregroundStyle(.secondary)
                 case .down(let why):
