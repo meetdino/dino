@@ -48,7 +48,8 @@ struct RemoteMac: Equatable {
     /// `base/<host>`, or a shorter name for it where a socket's path (104 bytes at most) wouldn't
     /// fit; under the temporary folder where even that doesn't.
     nonisolated static func folder(for host: String, in base: String) -> String {
-        let fits = { (dir: String) in "\(dir)/dinod.sock".utf8.count < 104 }
+        // A socket's path has 104 bytes, and `-L` takes no colon in it.
+        let fits = { (dir: String) in "\(dir)/dinod.sock".utf8.count < 104 && !dir.contains(":") }
         let name = String(host.map { $0.isLetter || $0.isNumber || "._-@".contains($0) ? $0 : "_" })
         let plain = (base as NSString).appendingPathComponent(name)
         if fits(plain) { return plain }
@@ -106,7 +107,7 @@ struct RemoteMac: Equatable {
     /// connection ends with the app however it ends (a crash too), leaving no ssh behind.
     nonisolated static func tunnelArguments(host: String, control: String) -> [String] {
         options + [
-            "-o", "ControlMaster=yes", "-o", "ControlPath=\(control)", "-o", "ControlPersist=no",
+            "-o", "ControlMaster=yes", "-o", "ControlPath=\(quoted(control))", "-o", "ControlPersist=no",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
             "-o", "StreamLocalBindUnlink=yes", "-o", "StreamLocalBindMask=0177",
             "--", host, "cat >/dev/null",
@@ -116,8 +117,18 @@ struct RemoteMac: Equatable {
     /// The other Mac's socket at `local`, asked of the connection through its control socket.
     /// No ~/.ssh/config: what it says for the host is the connection's.
     nonisolated static func forwardArguments(control: String, local: String, remote: String) -> [String] {
-        ["-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ControlPath=\(control)", "-O", "forward", "-L", "\(local):\(remote)", "--", "dino"]
+        ["-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ControlPath=\(quoted(control))", "-O", "forward",
+         "-L", "\(literal(local)):\(literal(remote))", "--", "dino"]
     }
+
+    /// A path as an `-o` value: ssh splits those at spaces (Application Support has one) unless
+    /// quoted, and reads `%` as the start of a token.
+    nonisolated static func quoted(_ path: String) -> String {
+        "\"" + literal(path).replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    /// A path as `-L` takes it: whole, `%` not a token.
+    nonisolated static func literal(_ path: String) -> String { path.replacingOccurrences(of: "%", with: "%%") }
 
     struct Probe: Equatable {
         var home: String
