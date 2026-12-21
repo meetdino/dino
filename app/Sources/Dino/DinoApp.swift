@@ -104,8 +104,12 @@ struct DinoApp: App {
                     .keyboardShortcut("o")
                 Button("Open File…") { model.chooseFile() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .disabled(!Folders.here)
                 Button(SessionSearch.title) { model.showSessionSearch = true }
                     .keyboardShortcut("k")
+                Divider()
+                RemoteMenuItems(connecting: $model.showConnectToMac)
+                Divider()
                 Button("Continue a Session…") {
                     model.loadFound()
                     model.showContinue = true
@@ -407,7 +411,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let model, let quit = Updates.shared.quitForUpdate(model) {
             return quit ? .terminateNow : .terminateCancel
         }
-        guard let model, !model.daemonDown, !model.sessions.isEmpty, !QuitChoice.systemIsGoingDown else {
+        // Another Mac's sessions run on there whatever this app does: nothing to ask.
+        guard let model, !model.daemonDown, !model.sessions.isEmpty, !QuitChoice.systemIsGoingDown, !DinoEnvironment.isRemote else {
             return .terminateNow
         }
         let choice = QuitChoice(rawValue: UserDefaults.standard.string(forKey: QuitChoice.key) ?? "") ?? ask(model)
@@ -418,6 +423,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateNow
         case .cancel: return .terminateCancel
         }
+    }
+
+    func applicationWillTerminate(_: Notification) {
+        Tunnel.shared.stop()
+        SwitchMac.reopenAfterQuit()
     }
 
     private func ask(_ model: DinoModel) -> QuitChoice {
@@ -537,6 +547,7 @@ struct ContentView: View {
         .sheet(item: $model.startRequest) { StartSessionSheet(request: $0) }
         .sheet(item: $model.tmuxLook) { TmuxLook(session: $0) }
         .sheet(isPresented: $model.showNewProject) { NewProjectSheet() }
+        .sheet(isPresented: $model.showConnectToMac) { ConnectToMacSheet() }
         .sheet(isPresented: $model.showShortcuts) { ShortcutSheet() }
         .sheet(isPresented: $model.showPalette) { CommandPalette() }
         .sheet(isPresented: $model.showSessionSearch) { SessionSearch() }
@@ -823,11 +834,13 @@ struct EmptyState: View {
     var body: some View {
         VStack(spacing: 18) {
             DinoMark(size: 34)
-            Text("One place for every agent on your Mac").foregroundStyle(.secondary)
+            Text(DinoEnvironment.remote.map { "Every agent on \($0.host)" } ?? "One place for every agent on your Mac").foregroundStyle(.secondary)
             if let error = model.error {
                 Text(error).foregroundStyle(SessionStatus.exited.color).font(.callout)
             }
-            if model.daemonDown {
+            if model.daemonDown, DinoEnvironment.isRemote {
+                RemoteState()
+            } else if model.daemonDown {
                 Text("dino's background service isn't running. Your sessions are saved and resume when it starts.")
                     .foregroundStyle(.secondary).font(.callout)
                 Button("Start Background Service") { model.startDaemon() }.controlSize(.large)
@@ -1159,6 +1172,7 @@ struct Sidebar: View {
                 } else {
                     HStack {
                         DinoMark(size: 15)
+                        RemoteChip()
                         Spacer()
                         if !model.sessions.isEmpty {
                             Button { model.findingSessions = true } label: { Image(systemName: "magnifyingglass") }

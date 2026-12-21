@@ -319,17 +319,25 @@ final class Updates: ObservableObject {
 
     /// The restart cuts nothing off, so there's nothing to ask: nothing is working, or the
     /// sessions run on through it.
-    nonisolated static func quiet(running: Int?, incoming: Incoming, working: Bool) -> Bool {
-        !working || keepsSessions(running: running, incoming: incoming)
+    /// Connected to another Mac (`remote`), installing touches nothing there: always quiet.
+    nonisolated static func quiet(running: Int?, incoming: Incoming, working: Bool, remote: Bool = false) -> Bool {
+        remote || !working || keepsSessions(running: running, incoming: incoming)
     }
 
     /// dinod is stopped as dino quits for the update, and the new dino starts it: one that hands
     /// nothing over, and one whose sessions the incoming dino is known not to take. One left
     /// running becomes the new dino, or is stopped and started by it then (it wasn't known).
     /// One that didn't answer is left too: the new dino asks it again, and decides then.
-    nonisolated static func stopsAtQuit(running: Said, incoming: Incoming) -> Bool {
-        guard case .handsOver(let form) = running else { return false }
+    /// Another Mac's dinod (`remote`) is never stopped: the update is this Mac's app's alone.
+    nonisolated static func stopsAtQuit(running: Said, incoming: Incoming, remote: Bool = false) -> Bool {
+        guard !remote, case .handsOver(let form) = running else { return false }
         return form == nil || (incoming != .unknown && !keepsSessions(running: form, incoming: incoming))
+    }
+
+    /// What `afterQuit` does with dinod: "stopped" (start it), "left" (have it become the new
+    /// dino), or "" (nothing). Nothing for another Mac's, which is never this app's to start.
+    nonisolated static func daemonAfterQuit(running: Bool, stops: Bool, remote: Bool) -> String {
+        remote || !running ? "" : stops ? "stopped" : "left"
     }
 
     /// What dinod is to become: this app's dino, the dino of the build waiting beside this app
@@ -513,14 +521,15 @@ final class Updates: ObservableObject {
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return false }
         }
-        let stops = running && Updates.stopsAtQuit(running: said, incoming: incoming)
+        let remote = DinoEnvironment.isRemote
+        let stops = running && Updates.stopsAtQuit(running: said, incoming: incoming, remote: remote)
         Updates.note("quitting for the update", running: running ? said : nil, incoming: incoming, working: !model.nothingWorking,
                      outcome: !running ? "dinod not running" : stops ? "stops dinod" : "leaves dinod running for the new dino")
         if stops { Self.stopDaemon(model) }
         // Sparkle's relaunch needs nothing more: it puts the new app in place and opens it.
         if reopens || !relaunching {
             Self.afterQuit(reopens: reopens, awaitsSparkle: !relaunching && pending?.local == nil,
-                           daemon: !running ? "" : stops ? "stopped" : "left")
+                           daemon: Updates.daemonAfterQuit(running: running, stops: stops, remote: remote))
         }
         return true
     }
@@ -777,6 +786,7 @@ extension DinoModel {
     /// another build (the dino you use, rebuilt; a release beside it) or too old to say is marked,
     /// and Restart to Update offers to restart it.
     func checkDaemonVersion() {
+        if DinoEnvironment.isRemote { return checkRemoteVersion() }
         guard DinoEnvironment.bundledDino != nil, let conn = connection else { return }
         Task.detached {
             let reply = try? conn.request(["type": "version"])
@@ -799,6 +809,21 @@ extension DinoModel {
         }
     }
 
+    /// Another Mac's dinod: which dino it is, said and never changed from here (Settings →
+    /// General). Updating this app leaves it as it is.
+    private func checkRemoteVersion() {
+        guard let conn = connection else { return }
+        Task.detached {
+            let reply = try? conn.request(["type": "version"])
+            let running = reply?.dino
+            let other = Updates.fromAnotherBuild(version: running, build: reply?.build, exe: nil)
+            await MainActor.run {
+                self.daemonVersion = running.map { v in reply?.build.map { "\(v) (\($0))" } ?? v } ?? "an older version"
+                self.remoteOtherBuild = DinoEnvironment.bundledDino != nil && other
+            }
+        }
+    }
+
     /// Nothing that stopping dinod would cut off: no agent working, waiting on background work
     /// or asking for something, and no shell running a command.
     var nothingWorking: Bool {
@@ -812,14 +837,14 @@ extension DinoModel {
     /// Restarting dinod, which hands its sessions over in the form `running`, into the `incoming`
     /// dino cuts nothing off (`Updates.quiet`).
     func restartIsQuiet(running: Int?, into incoming: Updates.Incoming) -> Bool {
-        Updates.quiet(running: running, incoming: incoming, working: !nothingWorking)
+        Updates.quiet(running: running, incoming: incoming, working: !nothingWorking, remote: DinoEnvironment.isRemote)
     }
 
     /// Restart dinod into the dino this app carries: it becomes that dino in place, its sessions
     /// running on, when it hands them over in the form that dino takes; otherwise, and where
     /// that didn't come through, sessions are saved, stopped and resumed.
     func restartDaemon() {
-        guard !restartingDaemon else { return }
+        guard !restartingDaemon, !DinoEnvironment.isRemote else { return }
         restartingDaemon = true
         let working = !nothingWorking
         Task.detached {
@@ -887,7 +912,10 @@ struct UpdatesSection: View {
                     .disabled(!updates.available || !updates.canCheck)
             }
             .settingAnchor("check-now")
-            if model.daemonOutdated {
+            if let remote = DinoEnvironment.remote {
+                LabeledContent("\(remote.host) runs dino \(model.daemonVersion ?? "…")") {}
+                    .help(model.remoteOtherBuild ? "Another build than this app's. dino on that Mac updates there, never from here." : "")
+            } else if model.daemonOutdated {
                 LabeledContent("Background service is still on \(model.daemonVersion ?? "an older version")") {
                     Button("Restart Now") { confirming = true }
                         .disabled(model.restartingDaemon)

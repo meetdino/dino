@@ -1148,6 +1148,9 @@ final class DinoConnection: @unchecked Sendable {
             let message = err.message ?? "error"
             // A request this dinod predates: it's still running an older build than the app.
             if message.hasPrefix("bad request: unknown variant") {
+                if let remote = DinoEnvironment.remote {
+                    throw DinoError.daemon("The dino on \(remote.host) is older than this app and can't do this yet. Update dino on that Mac.")
+                }
                 throw DinoError.daemon("dino's background service is older than this app and can't do this yet. To restart it, run `dino stop` in a terminal, then click Start Background Service in dino. Your sessions come back.")
             }
             throw DinoError.daemon(message)
@@ -1214,10 +1217,20 @@ enum DinoEnvironment {
         return NSString(string: "~/.local/bin/dino").expandingTildeInPath
     }()
 
+    /// The Mac whose dino this app shows when it isn't this one (File → Connect to Mac…): its
+    /// dinod, reached over SSH (Remote.swift), is never started, stopped or updated from here.
+    static let remote: RemoteMac? = RemoteMac.chosen()
+    static var isRemote: Bool { remote != nil }
+
     /// `$DINO_HOME` points the app at a second, isolated dinod (as it does the CLI). A build made
     /// for one (scripts/release.sh's `DINO_AGENT_HOME`) says which in Info.plist, so it uses that
     /// one however it's opened (Finder, a relaunch after an update), as do the programs it starts.
+    /// Connected to another Mac, it's that Mac's folder here, whose `dinod.sock` SSH forwards.
     static let home: String = {
+        if let remote {
+            setenv("DINO_HOME", remote.folder, 1)
+            return remote.folder
+        }
         if let home = ProcessInfo.processInfo.environment["DINO_HOME"] { return home }
         if let home = Bundle.main.object(forInfoDictionaryKey: "DinoHome") as? String, !home.isEmpty {
             setenv("DINO_HOME", home, 1)
@@ -1231,7 +1244,9 @@ enum DinoEnvironment {
     /// --or-stop`, which has a running one become this app's dino in place, its sessions running
     /// on, and leaves it stopped where that doesn't come through (`DinoModel.restartDaemon`
     /// starts it then, through the launch agent).
-    static func ensureDaemon(restart: Bool = false) throws {
+    /// Never for another Mac's dinod (`remote`): that one is its own Mac's to start and update.
+    static func ensureDaemon(restart: Bool = false, remote: Bool = isRemote) throws {
+        guard !remote else { throw DinoError.daemon(RemoteMac.notOurs) }
         let command = restart ? "restart" : "ping"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: dinoBinary)

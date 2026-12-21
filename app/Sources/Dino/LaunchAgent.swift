@@ -19,8 +19,10 @@ import SwiftUI
 enum DinodAgent {
     /// The agent this app carries for this dino: the one whose `DINO_HOME` is the one the app runs
     /// with (none in its plist: the user's own). Nil in a development build, and for an isolated
-    /// `$DINO_HOME` the build wasn't made for, which never touches the real agent.
+    /// `$DINO_HOME` the build wasn't made for, which never touches the real agent; and while
+    /// connected to another Mac, whose dinod is that Mac's.
     static let bundled: (plist: String, label: String, data: Data)? = {
+        guard !DinoEnvironment.isRemote else { return nil }
         let dir = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents")
         let own = canonical(DinoEnvironment.home)
         // Not the agent from before `DinodHost` (`<bundle>.dinod`), carried only to be unregistered.

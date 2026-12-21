@@ -135,6 +135,8 @@ final class DinoModel: ObservableObject {
     /// The New Session sheet: agent, place, mode, model and effort.
     @Published var showNewSession = false
     @Published var showNewProject = false
+    /// File → Connect to Mac….
+    @Published var showConnectToMac = false
     /// The new-session picker that's open (StartSession.swift): where, then which agent.
     @Published var startRequest: StartRequest?
     /// The toolbar's mode, model or effort picker that's open (⇧⌘M, ⇧⌘I, ⇧⌘E).
@@ -213,10 +215,9 @@ final class DinoModel: ObservableObject {
     }
     static let lastFolderKey = "folder.\(DinoEnvironment.home)"
     private static var lastFolder: URL {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let home = URL(fileURLWithPath: Folders.home)
         guard let path = UserDefaults.standard.string(forKey: lastFolderKey) else { return home }
-        var dir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue ? URL(fileURLWithPath: path) : home
+        return Folders.isDir(path) ? URL(fileURLWithPath: path) : home
     }
 
     /// Launch has been handled: the session left selected is back, or a shell was started.
@@ -275,17 +276,29 @@ final class DinoModel: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        if DinoEnvironment.isRemote {
+            Tunnel.shared.start()
+            daemonDown = true
+        }
         Task.detached {
             do {
-                // Before dinod starts: `dino ping` starts it through the agent, once registered.
-                // Not running (stopped as dino quit for an update, say): the agent can be
-                // registered again if an update changed it.
-                DinodAgent.setUp(stopped: (try? DinoConnection(path: DinoEnvironment.socketPath)) == nil)
-                try DinoEnvironment.ensureDaemon()
-                let conn = try DinoConnection(path: DinoEnvironment.socketPath)
+                let conn: DinoConnection
+                if DinoEnvironment.isRemote {
+                    // Another Mac's dinod: there once SSH has it here, never started from here.
+                    conn = await Self.remoteConnection()
+                } else {
+                    // Before dinod starts: `dino ping` starts it through the agent, once registered.
+                    // Not running (stopped as dino quit for an update, say): the agent can be
+                    // registered again if an update changed it.
+                    DinodAgent.setUp(stopped: (try? DinoConnection(path: DinoEnvironment.socketPath)) == nil)
+                    try DinoEnvironment.ensureDaemon()
+                    conn = try DinoConnection(path: DinoEnvironment.socketPath)
+                }
                 let launchers = try conn.request(["type": "launchers"]).launchers ?? []
                 await MainActor.run {
                     self.connection = conn
+                    self.daemonDown = false
+                    self.startRemote()
                     self.checkDaemonVersion()
                     self.launchers = launchers
                     self.polling = true
@@ -298,9 +311,40 @@ final class DinoModel: ObservableObject {
                     DinodAgent.askForApproval()
                 }
             } catch {
-                await MainActor.run { self.error = error.localizedDescription }
+                await MainActor.run {
+                    // Another Mac's, lost between answering and listing: waited for again.
+                    if DinoEnvironment.isRemote {
+                        self.started = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.start() }
+                        return
+                    }
+                    self.error = error.localizedDescription
+                }
             }
         }
+    }
+
+    /// The other Mac's dinod, once the connection to it answers: tried every second meanwhile.
+    nonisolated private static func remoteConnection() async -> DinoConnection {
+        while true {
+            if let conn = try? DinoConnection(path: DinoEnvironment.socketPath) {
+                conn.timeout(10)
+                // The forward takes a connection even while the other end can't: dinod's answer counts.
+                if (try? conn.request(["type": "version"])) != nil {
+                    conn.timeout(0)
+                    return conn
+                }
+            }
+            try? await Task.sleep(for: .seconds(1))
+        }
+    }
+
+    /// Connected to another Mac for the first time this launch: where new sessions start is its
+    /// home folder until one has been chosen there.
+    private func startRemote() {
+        guard let remote = DinoEnvironment.remote, UserDefaults.standard.string(forKey: Self.lastFolderKey) == nil,
+              remote.knowsHome, folder.path != remote.home else { return }
+        folder = URL(fileURLWithPath: remote.home)
     }
 
     @Published private(set) var daemonDown = false
@@ -323,6 +367,8 @@ final class DinoModel: ObservableObject {
     /// dinod isn't the dino this app carries (it's from before an update); see Updates.swift.
     @Published var daemonOutdated = false
     @Published var daemonVersion: String?
+    /// The other Mac's dinod is another build than this app's dino: said, never changed from here.
+    @Published var remoteOtherBuild = false
     /// dinod isn't run by this app's launch agent, though it's registered: it was started before
     /// the agent was (or allowed), so what it runs lacks dino's permissions; or an update changed
     /// the agent. Offered a restart like an outdated one (LaunchAgent.swift).
@@ -401,6 +447,7 @@ final class DinoModel: ObservableObject {
     /// again, so its sessions come back, as they would at the next launch. One stopped on purpose
     /// (`dino stop`, quitting with Stop) stays stopped until someone starts it.
     private func restartAfterCrash() {
+        guard !DinoEnvironment.isRemote else { return }
         let mark = URL(fileURLWithPath: DinoEnvironment.socketPath).deletingLastPathComponent().appendingPathComponent("dinod.stopped")
         guard !FileManager.default.fileExists(atPath: mark.path) else { return }
         crashRestarts = crashRestarts.filter { $0.timeIntervalSinceNow > -60 }
@@ -414,7 +461,9 @@ final class DinoModel: ObservableObject {
 
     private func reconnect() {
         Task.detached {
-            if let conn = try? DinoConnection(path: DinoEnvironment.socketPath) {
+            var found: DinoConnection?
+            if DinoEnvironment.isRemote { found = await Self.remoteConnection() } else { found = try? DinoConnection(path: DinoEnvironment.socketPath) }
+            if let conn = found {
                 await MainActor.run {
                     self.connection = conn
                     self.checkDaemonVersion()
@@ -435,7 +484,9 @@ final class DinoModel: ObservableObject {
     }
 
     /// Saves and stops every session; the next dinod resumes them. Blocks: used while quitting.
+    /// Never another Mac's.
     func stopDaemon() {
+        guard !DinoEnvironment.isRemote else { return }
         _ = try? DinoConnection(path: DinoEnvironment.socketPath).request(["type": "shutdown"])
     }
 
