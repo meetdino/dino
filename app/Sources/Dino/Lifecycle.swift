@@ -415,8 +415,7 @@ struct ArchivedSection: View {
                     ArchivedRow(session: a, delete: { deleting = a })
                         .contextMenu {
                             Button("Unarchive") { model.unarchive(a) }
-                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: a.cwd)]) }
-                                .disabled(a.worktree_removed || !Folders.here)
+                            ShowInFinder(path: a.cwd).disabled(a.worktree_removed)
                             Divider()
                             Button("Delete…", role: .destructive) { deleting = a }
                         }

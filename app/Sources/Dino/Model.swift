@@ -934,7 +934,7 @@ final class DinoModel: ObservableObject {
         ClipboardConfirmation.install(on: t, session: id)
         // ⌘-clicked paths and local URLs open in dino's side pane; dropped files paste as paths.
         t.makePlatformView = { [weak self] in
-            let view = LinkTerminalView(local: { Folders.here && self?.sessions.first { $0.id == id }?.host == nil }) { self?.openLink($0, from: id) }
+            let view = LinkTerminalView(local: { self?.sessions.first { $0.id == id }?.host == nil }) { self?.openLink($0, from: id) }
             view.pointerEntered = { self?.pointerEntered(id) }
             return view
         }

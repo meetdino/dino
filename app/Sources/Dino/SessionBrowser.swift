@@ -459,7 +459,7 @@ private struct SessionDetail: View {
         }
         if let path, Folders.here {
             Button {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                Finder.reveal(path)
             } label: {
                 Image(systemName: "doc.text.magnifyingglass")
             }

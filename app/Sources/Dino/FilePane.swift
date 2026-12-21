@@ -673,7 +673,7 @@ struct OpenInEditorButton: View {
             }
             if !editors.isEmpty { Divider() }
             Button("Open with Default App") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
-            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+            ShowInFinder(path: path, title: "Reveal in Finder")
             Button("Copy Path") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(path, forType: .string)

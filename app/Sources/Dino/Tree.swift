@@ -741,8 +741,7 @@ struct RepoRows: View {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(place.path, forType: .string)
         }
-        Button("Show in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: place.path) }
-            .disabled(!Folders.here)
+        ShowInFinder(path: place.path, inside: true)
     }
 
     /// The branch itself for the chip, as `git` would print it, not a commit subject.

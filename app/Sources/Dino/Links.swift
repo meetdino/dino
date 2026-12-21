@@ -14,8 +14,9 @@ final class LinkTerminalView: TerminalView {
     private var forwarder: LinkForwarder?
     private let highlight = DropHighlight()
 
+    /// Never on this Mac while dino is connected to another: its paths are that Mac's.
     init(local: @escaping () -> Bool, onOpen: @escaping (String) -> Void) {
-        self.local = local
+        self.local = { Folders.here && local() }
         self.onOpen = onOpen
         super.init(frame: .zero)
         highlight.frame = bounds
@@ -516,16 +517,16 @@ extension DinoModel {
     func openLink(_ link: String, from id: String) {
         let session = sessions.first { $0.id == id }
         switch LinkTarget.resolve(link, cwd: session?.cwd) {
-        case .file where session?.host != nil || !Folders.here:
-            // The path is on the SSH host, or the Mac dino is connected to, not on this one.
+        case .file where session?.host != nil:
+            // The path is on the SSH host, not on this Mac.
             NSSound.beep()
         case .web where DinoEnvironment.isRemote:
             // A page on that Mac's localhost: this Mac's is another.
             error = session?.previewReason
         case let .file(path, line):
             var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            if Folders.here, FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+                Finder.reveal(path)
             } else {
                 openFile(path, line: line, session: id)
             }
@@ -565,6 +566,9 @@ enum LinkPolicy {
         switch LinkTarget.resolve(link, cwd: cwd) {
         case let .file(path, _):
             reveal(path)
+        case .web where DinoEnvironment.isRemote:
+            // That Mac's localhost: this one's is another.
+            NSSound.beep()
         case let .web(url), let .elsewhere(url):
             openElsewhere(url)
         case nil:
@@ -579,11 +583,11 @@ enum LinkPolicy {
 
     /// Selects it in a Finder window; nothing is opened.
     static func reveal(_ path: String) {
-        guard FileManager.default.fileExists(atPath: path) else {
+        guard Folders.here, FileManager.default.fileExists(atPath: path) else {
             NSSound.beep()
             return
         }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        Finder.reveal(path)
     }
 
     /// Before handing `url` to whichever app claims its scheme: the whole URL, and that app.

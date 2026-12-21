@@ -197,6 +197,35 @@ struct RemoteMac: Equatable {
 }
 
 /// Where the sessions' folders are: on this Mac, or on the one dino is connected to.
+/// This Mac's Finder, for a path on the Mac dino works with: nothing while that's another one,
+/// where the same path is another file here, or none.
+enum Finder {
+    /// Selects it in a Finder window.
+    static func reveal(_ path: String) {
+        guard Folders.here else { return NSSound.beep() }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    /// A Finder window on the folder.
+    static func open(_ folder: String) {
+        guard Folders.here else { return NSSound.beep() }
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder)
+    }
+}
+
+/// Show in Finder, off while connected to another Mac.
+struct ShowInFinder: View {
+    let path: String
+    /// A window on the folder, rather than it selected in its parent.
+    var inside = false
+    var title = "Show in Finder"
+
+    var body: some View {
+        Button(title) { inside ? Finder.open(path) : Finder.reveal(path) }
+            .disabled(!Folders.here)
+    }
+}
+
 extension View {
     /// A button that chooses a folder in the Finder's panel, which shows this Mac's: off while
     /// connected to another.

@@ -278,11 +278,11 @@ struct WorktreeMenuItems: View {
         // Its files are on the Mac dino is connected to, not this one.
         if Folders.here {
             Button("Open a File from Its Worktree…") { model.chooseFile(in: path, session: session) }
-            if let editor = ExternalEditor.preferred(for: path) {
-                Button("Open in \(editor.name)") { editor.openFolder(path) }
-            }
-            Button("Show in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path) }
         }
+        if let editor = ExternalEditor.preferred(for: path) {
+            Button("Open in \(editor.name)") { editor.openFolder(path) }
+        }
+        ShowInFinder(path: path, inside: true)
     }
 }
 
