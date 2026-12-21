@@ -796,7 +796,7 @@ struct NewSessionSheet: View {
                                     .lineLimit(1)
                                     .truncationMode(.head)
                                     .foregroundStyle(.secondary)
-                                Button("Choose…") { model.chooseFolder() }
+                                Button("Choose…") { model.chooseFolder() }.choosesFolderHere()
                             }
                         }
                         Toggle("In a new worktree", isOn: $worktree)

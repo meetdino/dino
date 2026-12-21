@@ -298,7 +298,7 @@ struct TemplateGallery: View {
                 if let repo {
                     Text("· \(repo)").foregroundStyle(.secondary).lineLimit(1)
                 }
-                Button("Change…", action: changeFolder).buttonStyle(.link)
+                Button("Change…", action: changeFolder).buttonStyle(.link).choosesFolderHere()
             }
             .font(.callout)
             ScrollView {

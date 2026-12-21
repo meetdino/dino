@@ -193,6 +193,8 @@ extension DinoModel {
     /// Show `path` beside the terminals, at `line`. HTML shows rendered, in the preview, unless
     /// it's the source that's wanted (`source`, or a line to go to).
     func openFile(_ path: String, line: Int? = nil, session: String? = nil, source: Bool = false) {
+        // This Mac's file of that name, not the one the session works on.
+        if let remote = DinoEnvironment.remote { return error = remote.filesElsewhere }
         let session = session ?? selected
         let ext = (path as NSString).pathExtension.lowercased()
         if ext == "html" || ext == "htm", line == nil, !source {

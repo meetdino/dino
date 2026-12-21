@@ -714,7 +714,7 @@ struct Terminals: View {
             ToolbarItem(placement: .primaryAction) { SidePanePicker() }
         }
         .overlay(alignment: .bottomTrailing) {
-            if let s = model.selectedSession, let u = s.local_url, model.offered[s.id] != u, model.sidePane != .preview {
+            if let s = model.selectedSession, let u = s.local_url, s.previewReason == nil, model.offered[s.id] != u, model.sidePane != .preview {
                 PreviewOffer(session: s, url: u)
             } else if !model.leftovers.isEmpty {
                 LeftoversOffer(leftovers: model.leftovers)

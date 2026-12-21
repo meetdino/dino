@@ -2096,6 +2096,7 @@ private struct ReposPane: View {
                     Button("Choose Folder…") {
                         if let url = FolderPanel.choose(in: nil, verb: "Add", canCreate: false) { adding = url.path }
                     }
+                    .choosesFolderHere()
                 }
                 .fixedSize()
             }

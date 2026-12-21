@@ -35,26 +35,44 @@ final class RemoteMacTests: XCTestCase {
         XCTAssertLessThan("\(tmp)/dinod.sock".utf8.count, 104)
     }
 
-    /// The forward: a Unix socket here to the one there, never a port; private to you; signed in
-    /// with keys only; a connection of its own that ends with the app; nothing of this Mac's
-    /// (its SSH agent) handed over; the host after `--`, so it can never be an option.
+    /// The connection: signed in with keys only; with a control socket of its own, through
+    /// which the forward is added; none of ~/.ssh/config's forwards (they'd open ports here, or
+    /// fail it); nothing of this Mac's (its SSH agent) handed over; ends with the app; the host
+    /// after `--`, so it can never be an option.
     func testTunnelArguments() {
-        let args = RemoteMac.tunnelArguments(host: "mini", local: "/here/dinod.sock", remote: "/Users/me/.config/dino/dinod.sock")
-        let options = stride(from: 0, to: args.count - 1, by: 1).filter { args[$0] == "-o" }.map { args[$0 + 1] }
-        for o in ["BatchMode=yes", "ControlPath=none", "ControlMaster=no", "RemoteCommand=none", "ForwardAgent=no", "ForwardX11=no",
-                  "ExitOnForwardFailure=yes", "StreamLocalBindUnlink=yes", "StreamLocalBindMask=0177", "ServerAliveInterval=15"] {
+        let args = RemoteMac.tunnelArguments(host: "mini", control: "/here/ssh")
+        let options = Self.options(args)
+        for o in ["BatchMode=yes", "ClearAllForwardings=yes", "ControlMaster=yes", "ControlPath=/here/ssh", "ControlPersist=no",
+                  "RemoteCommand=none", "SessionType=default", "StdinNull=no", "ForkAfterAuthentication=no", "PermitLocalCommand=no",
+                  "ForwardAgent=no", "ForwardX11=no", "StreamLocalBindUnlink=yes", "StreamLocalBindMask=0177", "ServerAliveInterval=15"] {
             XCTAssertTrue(options.contains(o), o)
         }
+        XCTAssertFalse(args.contains("-L") || args.contains("-R") || args.contains("-D") || args.contains("-g") || args.contains("-N"))
+        XCTAssertEqual(Array(args.suffix(3)), ["--", "mini", "cat >/dev/null"])
+    }
+
+    /// The forward, added through that control socket: a Unix socket here to the one there,
+    /// never a port, and nothing of ~/.ssh/config's.
+    func testForwardArguments() {
+        let args = RemoteMac.forwardArguments(control: "/here/ssh", local: "/here/dinod.sock", remote: "/Users/me/.config/dino/dinod.sock")
+        XCTAssertEqual(Array(args.prefix(2)), ["-F", "/dev/null"])
+        XCTAssertTrue(Self.options(args).contains("ControlPath=/here/ssh"))
+        XCTAssertEqual(args[args.firstIndex(of: "-O")! + 1], "forward")
         XCTAssertEqual(args.filter { $0 == "-L" }.count, 1)
         XCTAssertEqual(args[args.firstIndex(of: "-L")! + 1], "/here/dinod.sock:/Users/me/.config/dino/dinod.sock")
         XCTAssertFalse(args.contains("-R") || args.contains("-D") || args.contains("-g"))
-        XCTAssertEqual(Array(args.suffix(3)), ["--", "mini", "cat >/dev/null"])
     }
 
     func testProbeArguments() {
         let args = RemoteMac.probeArguments(host: "me@mini")
         XCTAssertEqual(Array(args.suffix(3)), ["--", "me@mini", RemoteMac.probeScript])
-        XCTAssertTrue(args.contains("BatchMode=yes"))
+        for o in ["BatchMode=yes", "ClearAllForwardings=yes", "ControlMaster=no", "ControlPath=none", "RemoteCommand=none"] {
+            XCTAssertTrue(Self.options(args).contains(o), o)
+        }
+    }
+
+    private static func options(_ args: [String]) -> [String] {
+        stride(from: 0, to: args.count - 1, by: 1).filter { args[$0] == "-o" }.map { args[$0 + 1] }
     }
 
     /// What the other Mac says: its home, dinod's socket, and whether dinod runs. A shell's

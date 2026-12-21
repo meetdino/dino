@@ -76,14 +76,16 @@ struct RemoteMac: Equatable {
     /// `$DINO_SSH` (an ssh of your own), else the Mac's.
     static var ssh: String { ProcessInfo.processInfo.environment["DINO_SSH"].flatMap { $0.isEmpty ? nil : $0 } ?? "/usr/bin/ssh" }
 
-    /// For both connections: never a password prompt (there's no terminal to type it in), a
-    /// connection of its own (not one shared through a control socket, which would outlive it),
-    /// nothing from ~/.ssh/config that would run in place of dino's command, and nothing of this
-    /// Mac's handed over there (its SSH agent, its display).
+    /// For both connections, ~/.ssh/config's way to reach the host (its name, user, keys, a
+    /// jump host) and nothing of how it's used there: never a password prompt (there's no
+    /// terminal to type it in); none of its forwards (the tunnel's own is added through its
+    /// control socket, which this would clear); nothing run in place of dino's command, or on
+    /// this Mac, or put in the background; and nothing of this Mac's handed over (its SSH agent,
+    /// its display).
     nonisolated static let options = [
-        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-        "-o", "ControlMaster=no", "-o", "ControlPath=none",
-        "-o", "RemoteCommand=none", "-o", "RequestTTY=no", "-o", "PermitLocalCommand=no",
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes",
+        "-o", "RemoteCommand=none", "-o", "SessionType=default", "-o", "RequestTTY=no",
+        "-o", "StdinNull=no", "-o", "ForkAfterAuthentication=no", "-o", "PermitLocalCommand=no",
         "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
     ]
 
@@ -93,19 +95,28 @@ struct RemoteMac: Equatable {
     /// whatever the login shell is.
     nonisolated static let probeScript = #"sh -c 'd="${DINO_HOME:-$HOME/.config/dino}"; printf "%s\n%s/dinod.sock\n" "$HOME" "$d"; if [ -S "$d/dinod.sock" ] && [ ! -e "$d/dinod.stopped" ]; then echo running; else echo stopped; fi'"#
 
+    /// A connection of its own, not one shared through a control socket of ~/.ssh/config's.
     nonisolated static func probeArguments(host: String) -> [String] {
-        options + ["--", host, probeScript]
+        options + ["-o", "ControlMaster=no", "-o", "ControlPath=none", "--", host, probeScript]
     }
 
-    /// The forward itself: the other Mac's socket at `local`, readable by you alone (as is its
-    /// folder); a dead link noticed within 45 s. Not `-N`: the command there reads from this app,
-    /// so the connection ends with the app however it ends (a crash too), leaving no ssh behind.
-    nonisolated static func tunnelArguments(host: String, local: String, remote: String) -> [String] {
+    /// The connection that carries the forward, with its control socket at `control` (in the
+    /// folder only you can open), and the forward it is given there readable by you alone; a dead
+    /// link noticed within 45 s. Not `-N`: the command there reads from this app, so the
+    /// connection ends with the app however it ends (a crash too), leaving no ssh behind.
+    nonisolated static func tunnelArguments(host: String, control: String) -> [String] {
         options + [
+            "-o", "ControlMaster=yes", "-o", "ControlPath=\(control)", "-o", "ControlPersist=no",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-            "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes", "-o", "StreamLocalBindMask=0177",
-            "-L", "\(local):\(remote)", "--", host, "cat >/dev/null",
+            "-o", "StreamLocalBindUnlink=yes", "-o", "StreamLocalBindMask=0177",
+            "--", host, "cat >/dev/null",
         ]
+    }
+
+    /// The other Mac's socket at `local`, asked of the connection through its control socket.
+    /// No ~/.ssh/config: what it says for the host is the connection's.
+    nonisolated static func forwardArguments(control: String, local: String, remote: String) -> [String] {
+        ["-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ControlPath=\(control)", "-O", "forward", "-L", "\(local):\(remote)", "--", "dino"]
     }
 
     struct Probe: Equatable {
@@ -171,9 +182,18 @@ struct RemoteMac: Equatable {
 
     /// "Not available while connected to mini: the files are on that Mac, not this one."
     var filesElsewhere: String { "Not available while connected to \(host): the files are on that Mac, not this one" }
+    var foldersThere: String { "Folders are \(host)'s: type a folder's path in New Session (⌘N), or choose one there" }
 }
 
 /// Where the sessions' folders are: on this Mac, or on the one dino is connected to.
+extension View {
+    /// A button that chooses a folder in the Finder's panel, which shows this Mac's: off while
+    /// connected to another.
+    @ViewBuilder func choosesFolderHere() -> some View {
+        if let remote = DinoEnvironment.remote { disabled(true).help(remote.foldersThere) } else { self }
+    }
+}
+
 enum Folders {
     /// The home folder there.
     static var home: String { DinoEnvironment.remote?.home ?? FileManager.default.homeDirectoryForCurrentUser.path }
@@ -213,6 +233,8 @@ final class Tunnel: ObservableObject {
     private var retry: Task<Void, Never>?
     private var attempt = 0
     private var stopping = false
+    /// Why the connection is being ended from here, said in place of ssh's last words.
+    private var ending: String?
     private var wake: NSObjectProtocol?
 
     func start() {
@@ -237,7 +259,8 @@ final class Tunnel: ObservableObject {
     /// dinod there stopped answering though the connection is up (it was stopped, or is
     /// restarting): made again, which asks that Mac afresh and says if dinod isn't running.
     func lost() {
-        guard DinoEnvironment.isRemote, state == .up else { return }
+        guard let remote = DinoEnvironment.remote, state == .up else { return }
+        ending = "The connection to \(remote.host) ended."
         process?.terminate()
     }
 
@@ -252,6 +275,7 @@ final class Tunnel: ObservableObject {
 
     private func connect(_ remote: RemoteMac) {
         attempt += 1
+        ending = nil
         let mine = attempt
         // Still down while it tries again: the last reason stays up until something new is known.
         if failures == 0 { state = .connecting }
@@ -274,9 +298,12 @@ final class Tunnel: ObservableObject {
 
     private func forward(_ remote: RemoteMac, to socket: String) {
         let local = "\(remote.folder)/dinod.sock"
+        let control = "\(remote.folder)/ssh"
+        // One left by an ssh that was killed would keep the new one from making its own.
+        try? FileManager.default.removeItem(atPath: control)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: RemoteMac.ssh)
-        p.arguments = RemoteMac.tunnelArguments(host: remote.host, local: local, remote: socket)
+        p.arguments = RemoteMac.tunnelArguments(host: remote.host, control: control)
         let stdin = Pipe()
         // Only ssh has the reading end, and only this app the writing one: nothing started later
         // (a pane's program) keeps the connection open after the app has gone.
@@ -287,12 +314,8 @@ final class Tunnel: ObservableObject {
         p.standardOutput = FileHandle.nullDevice
         let err = Pipe()
         p.standardError = err
-        final class Said: @unchecked Sendable { var text = "" }
         let said = Said()
-        err.fileHandleForReading.readabilityHandler = { h in
-            let chunk = String(decoding: h.availableData, as: UTF8.self)
-            if !chunk.isEmpty { said.text = String((said.text + chunk).suffix(2000)) }
-        }
+        err.fileHandleForReading.readabilityHandler = { h in said.add(h.availableData) }
         let mine = attempt
         p.terminationHandler = { _ in
             err.fileHandleForReading.readabilityHandler = nil
@@ -302,7 +325,8 @@ final class Tunnel: ObservableObject {
                 try? self.input?.close()
                 self.input = nil
                 guard !self.stopping else { return }
-                self.failed(said.text.isEmpty ? "The connection to \(remote.host) ended." : RemoteMac.reason(said.text, host: remote.host), remote)
+                let text = said.text
+                self.failed(self.ending ?? (text.isEmpty ? "The connection to \(remote.host) ended." : RemoteMac.reason(text, host: remote.host)), remote)
             }
         }
         do {
@@ -313,21 +337,37 @@ final class Tunnel: ObservableObject {
         // (Its reading end, ssh's, Process has closed here already.)
         process = p
         input = stdin.fileHandleForWriting
-        // Up once the socket here answers (ssh has signed in and is listening).
+        // Up once the forward is added: tried until ssh has signed in (its control socket is
+        // there), for as long as it's trying.
         Task.detached {
-            for _ in 0..<150 {
-                if (try? DinoConnection(path: local)) != nil {
-                    await MainActor.run {
-                        guard mine == self.attempt, self.process != nil else { return }
+            while true {
+                let (status, _, err) = Self.run(RemoteMac.ssh, RemoteMac.forwardArguments(control: control, local: local, remote: socket), timeout: 10)
+                let done: Bool = await MainActor.run {
+                    guard mine == self.attempt, let process = self.process else { return true }
+                    if status == 0 {
                         self.failures = 0
                         self.state = .up
+                        return true
                     }
-                    return
+                    guard err.contains("Control socket connect") else {
+                        self.ending = RemoteMac.reason(err, host: remote.host)
+                        process.terminate()
+                        return true
+                    }
+                    return false
                 }
-                try? await Task.sleep(for: .milliseconds(100))
-                if await MainActor.run(body: { mine != self.attempt || self.process == nil }) { return }
+                if done { return }
+                try? await Task.sleep(for: .milliseconds(200))
             }
         }
+    }
+
+    /// What ssh said last, from the queue that reads it.
+    private final class Said: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        func add(_ chunk: Data) { lock.withLock { data = (data + chunk).suffix(2000) } }
+        var text: String { lock.withLock { String(decoding: data, as: UTF8.self) } }
     }
 
     private func failed(_ why: String, _ remote: RemoteMac) {
@@ -343,8 +383,9 @@ final class Tunnel: ObservableObject {
         }
     }
 
-    /// A program's exit status, output and errors.
-    nonisolated private static func run(_ tool: String, _ args: [String]) -> (Int32, String, String) {
+    /// A program's exit status, output and errors; stopped after `timeout` seconds (a link
+    /// lost while signing in, a shell there whose startup hangs).
+    nonisolated private static func run(_ tool: String, _ args: [String], timeout: Double = 30) -> (Int32, String, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: tool)
         p.arguments = args
@@ -362,10 +403,20 @@ final class Tunnel: ObservableObject {
             errData.data = err.fileHandleForReading.readDataToEndOfFile()
             readErr.signal()
         }
-        let outData = out.fileHandleForReading.readDataToEndOfFile()
+        let outData = Box()
+        let readOut = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            outData.data = out.fileHandleForReading.readDataToEndOfFile()
+            readOut.signal()
+        }
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            exited.wait()
+            return (-1, "", "Connection timed out")
+        }
+        readOut.wait()
         readErr.wait()
-        exited.wait()
-        return (p.terminationStatus, String(decoding: outData, as: UTF8.self), String(decoding: errData.data, as: UTF8.self))
+        return (p.terminationStatus, String(decoding: outData.data, as: UTF8.self), String(decoding: errData.data, as: UTF8.self))
     }
 }
 
@@ -376,11 +427,18 @@ enum SwitchMac {
     @MainActor static var reopening = false
 
     @MainActor static func to(_ host: String?) {
-        if let host { UserDefaults.standard.set(host, forKey: RemoteMac.key) } else { UserDefaults.standard.removeObject(forKey: RemoteMac.key) }
+        let before = UserDefaults.standard.string(forKey: RemoteMac.key)
+        set(host)
         reopening = true
         NSApp.terminate(nil)
-        // Quitting was called off: the choice holds for the next time dino opens.
+        // Still here: quitting was called off (Cancel when asked about the sessions), and so is
+        // the switch.
         reopening = false
+        set(before)
+    }
+
+    private static func set(_ host: String?) {
+        if let host { UserDefaults.standard.set(host, forKey: RemoteMac.key) } else { UserDefaults.standard.removeObject(forKey: RemoteMac.key) }
     }
 
     /// From `applicationWillTerminate`: a shell that outlives the app opens it again.

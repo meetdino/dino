@@ -29,7 +29,7 @@ struct WorktreesPane: View {
                         TextField("", text: $location, prompt: Text(DinoSettings.Worktrees.defaultLocation))
                             .onSubmit { saveLocation() }
                             .frame(minWidth: 180)
-                        Button("Choose…") { chooseLocation() }
+                        Button("Choose…") { chooseLocation() }.choosesFolderHere()
                     }
                 }
                 .orgLocked("worktrees.location")
