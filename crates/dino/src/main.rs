@@ -137,7 +137,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ("mcp", "dino mcp [--read-only]"),
     ("ping", "dino ping"),
     ("stop", "dino stop"),
-    ("restart", "dino restart"),
+    ("restart", "dino restart [--or-stop]"),
     ("daemon", "dino daemon"),
     ("version", "dino version"),
 ];
@@ -362,10 +362,12 @@ fn dino() -> anyhow::Result<()> {
         // What an update runs once the new dino is in place (the app, `dino`'s own update).
         Some("restart") => {
             // Said piped too: how it went is what the command is asked for.
-            let said = match client::restart()? {
+            let said = match client::restart(cli.iter().any(|a| a == "--or-stop"))? {
                 client::Restarted::Started => "Started dino's background service.".to_string(),
                 client::Restarted::Kept => "dino's background service is this dino now. Your sessions kept running.".to_string(),
                 client::Restarted::Resumed(why) => format!("Restarted dino's background service: your sessions resume. They couldn't be kept running: {}.", printable(&why)),
+                client::Restarted::Left(None) => "dino's background service isn't running.".to_string(),
+                client::Restarted::Left(Some(why)) => format!("Stopped dino's background service: it couldn't become this dino ({}). Your sessions resume when it starts.", printable(&why)),
                 client::Restarted::Stopped => "dino's background service was asked to stop meanwhile, and stops. It starts as this dino the next time you open dino or run a dino command.".to_string(),
             };
             println!("{said}");

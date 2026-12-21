@@ -113,6 +113,29 @@ pub(crate) static ENDING: Mutex<()> = Mutex::new(());
 /// A stop is waiting for `ENDING`: `go` gives way to it.
 pub(crate) static STOPPING: AtomicBool = AtomicBool::new(false);
 
+/// Set for dinod by what keeps it under launchd when that is the app's executable and can become,
+/// on SIGUSR2, the app's executable as it is on disk by then (the app's `DinodHost`). macOS gives
+/// what dinod starts the privacy permissions of that process's app: once an update has put a new
+/// app in its place, it's the new one's again only when both have become it.
+const HOST_ENV: &str = "DINO_HOST_BECOMES";
+static HOST: AtomicBool = AtomicBool::new(false);
+
+/// As dinod starts, before any thread: whether what keeps it can become the new app (`HOST_ENV`),
+/// kept out of what dinod starts.
+pub(crate) fn note_host() {
+    if std::env::var_os(HOST_ENV).is_some() {
+        // SAFETY: before dinod starts any thread.
+        unsafe { std::env::remove_var(HOST_ENV) };
+        HOST.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The form the sessions are handed over in, when an app can keep them running across an update
+/// of itself: dinod becomes the new dino, and under launchd what keeps it becomes the new app.
+pub(crate) fn hands_over() -> Option<u32> {
+    (crate::LAUNCHD_LABEL.get().is_none() || HOST.load(Ordering::SeqCst)).then_some(FORMAT)
+}
+
 static TAKEN: Mutex<Option<Taken>> = Mutex::new(None);
 static SERVING: AtomicBool = AtomicBool::new(false);
 /// This dinod's own socket and lock, to hand on in turn.
@@ -296,12 +319,17 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         // SAFETY: a copy of this process's standard error.
         unsafe { libc::dup(2) };
     }
+    // What keeps it can become the new app still, in the next dino's eyes too.
+    let mut env = vec![(ENV, path.as_os_str())];
+    if HOST.load(Ordering::SeqCst) {
+        env.push((HOST_ENV, OsStr::new("1")));
+    }
     // Only returns if it failed: this dinod goes on.
     let e = if STOPPING.load(Ordering::SeqCst) {
         std::io::Error::other("dinod was asked to stop meanwhile")
     } else {
         eprintln!("{} dinod handing {} terminals over to {}", crate::stamp(), record.terminals.len(), exe.display());
-        become_dino(exe, &[(ENV, path.as_os_str())], &keep)
+        become_dino(exe, &env, &keep)
     };
     let _ = std::fs::remove_dir_all(dir(home));
     drop(gate);
@@ -425,6 +453,10 @@ pub(crate) fn settle(home: &Path) {
 pub(crate) fn serving() {
     SERVING.store(true, Ordering::SeqCst);
     if let Some(t) = TAKEN.lock().unwrap().as_ref() {
+        if HOST.load(Ordering::SeqCst) {
+            // SAFETY: a signal to this process's parent, which asked for it (`HOST_ENV`).
+            unsafe { libc::kill(libc::getppid(), libc::SIGUSR2) };
+        }
         eprintln!(
             "{} dinod took over {} terminals: unanswered for {} ms, {} ms of it this dino starting",
             crate::stamp(),

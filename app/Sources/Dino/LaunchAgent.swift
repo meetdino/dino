@@ -91,14 +91,30 @@ enum DinodAgent {
     }
 
     /// For `checkDaemonVersion`: false in a build without an agent, or with it off in Login Items.
-    /// dinod under this agent and from this build: the registration counts as this build's from now on.
-    static func needsRestart(runningUnder: String?, thisBuild: Bool) -> Bool {
+    /// dinod under this agent and from this build: the registration counts as this build's from now
+    /// on, unless dinod became this build in place (`tookOver`): launchd hasn't started it then.
+    static func needsRestart(runningUnder: String?, thisBuild: Bool, tookOver: Bool) -> Bool {
         guard enabled, let bundled else { return false }
         let registeredPlist = UserDefaults.standard.string(forKey: registeredPlistKey)
         let restart = needsRestart(label: bundled.label, runningUnder: runningUnder, thisBuild: thisBuild, stale: stale,
                                    registeredPlist: registeredPlist, plist: plistDigest)
-        if !restart, stale { record() }
+        if provesRegistration(restart: restart, stale: stale, tookOver: tookOver) { record() }
         return restart
+    }
+
+    /// dinod running under the agent shows launchd starts this build under a registration another
+    /// build made (`stale`), which then counts as this build's: not a dinod that became this
+    /// build in place (`tookOver`), which launchd started as the build before.
+    nonisolated static func provesRegistration(restart: Bool, stale: Bool, tookOver: Bool) -> Bool {
+        !restart && stale && !tookOver
+    }
+
+    /// dinod can stay where it is and become this app's dino in place: it runs under this app's
+    /// agent as launchd has it (or there is none), so all it can lack is being this build.
+    static func keeps(runningUnder: String?) -> Bool {
+        guard enabled, let bundled else { return true }
+        return !needsRestart(label: bundled.label, runningUnder: runningUnder, thisBuild: true, stale: stale,
+                             registeredPlist: UserDefaults.standard.string(forKey: registeredPlistKey), plist: plistDigest)
     }
 
     /// This build's agent, as launchd has it now.
@@ -239,30 +255,65 @@ struct DinodAgentSection: View {
 ///
 /// Signals launchd sends go on to dinod, and its end is this process's: an exit with its status,
 /// or the same signal, so launchd still tells a crash (restarted) from `dino stop` (not).
+///
+/// An update puts a new app in this one's place while dinod runs on: dinod becomes the new dino in
+/// place, its sessions running on (`dino restart`), and then tells this process (SIGUSR2), which
+/// becomes the new app's executable the same way, still dinod's parent (`--dinod <pid>`). Until
+/// both have, macOS knows neither (the app they started from is gone), nor what runs in dinod's
+/// terminals. dinod only does this under an executable that says it can (`DINO_HOST_BECOMES`).
 enum DinodHost {
     static let argument = "--dinod"
 
     /// dinod, for the signal handlers (which can't capture anything).
     nonisolated(unsafe) private static var child: pid_t = 0
+    /// This executable's path and the arguments that have it keep `child`, for the SIGUSR2 handler.
+    nonisolated(unsafe) private static var again: (path: UnsafeMutablePointer<CChar>?, argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) = (nil, nil)
+    /// The signals that stop it, which it passes on to dinod, for the SIGUSR2 handler.
+    nonisolated(unsafe) private static var stops = sigset_t()
 
     static func runIfAsked() {
-        guard CommandLine.arguments.dropFirst().first == argument else { return }
-        exit(run())
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        guard arguments.first == argument else { return }
+        exit(run(keeping: arguments.dropFirst().first.flatMap { pid_t($0) }))
     }
 
-    private static func run() -> Int32 {
-        let dino = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/dino").path
-        let argv: [UnsafeMutablePointer<CChar>?] = [strdup("dino"), strdup("daemon"), nil]
-        var pid: pid_t = 0
-        let spawned = posix_spawn(&pid, dino, nil, nil, argv, environ)
-        guard spawned == 0 else {
-            FileHandle.standardError.write(Data("dino: couldn't start dinod at \(dino): \(String(cString: strerror(spawned)))\n".utf8))
-            return 1
+    /// `keeping`: dinod, already running as this process's child (it became this executable).
+    private static func run(keeping: pid_t?) -> Int32 {
+        var pid: pid_t = keeping ?? 0
+        if keeping == nil {
+            let dino = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/dino").path
+            let argv: [UnsafeMutablePointer<CChar>?] = [strdup("dino"), strdup("daemon"), nil]
+            setenv("DINO_HOST_BECOMES", "1", 1)
+            let spawned = posix_spawn(&pid, dino, nil, nil, argv, environ)
+            guard spawned == 0 else {
+                FileHandle.standardError.write(Data("dino: couldn't start dinod at \(dino): \(String(cString: strerror(spawned)))\n".utf8))
+                return 1
+            }
         }
         child = pid
+        let argv = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: 4)
+        (argv[0], argv[1], argv[2], argv[3]) = (strdup("Dino"), strdup(argument), strdup(String(pid)), nil)
+        again = (strdup(Bundle.main.executablePath ?? CommandLine.arguments[0]), argv)
+        sigemptyset(&stops)
         for sig in [SIGTERM, SIGINT, SIGHUP, SIGQUIT] {
+            sigaddset(&stops, sig)
             signal(sig) { sig in if DinodHost.child > 0 { kill(DinodHost.child, sig) } }
         }
+        // A stop is held back while the executable there starts (it stays so across `execv`, and
+        // comes once that one has its own handlers in): until then it would end this process the
+        // default way, unpassed, and leave dinod running with nothing keeping it. `execv` only
+        // returns if that executable couldn't start: this one goes on keeping dinod, and the
+        // stops are let in again as the handler returns.
+        signal(SIGUSR2) { _ in
+            guard let path = DinodHost.again.path else { return }
+            sigprocmask(SIG_BLOCK, &DinodHost.stops, nil)
+            execv(path, DinodHost.again.argv)
+        }
+        // Become from that handler, this process has SIGUSR2 and the stops held back: let them in,
+        // the handlers above in place (SIGUSR2 for the next update).
+        var held = stops
+        sigaddset(&held, SIGUSR2)
+        sigprocmask(SIG_UNBLOCK, &held, nil)
         var status: Int32 = 0
         while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
         // WIFSIGNALED / WTERMSIG / WEXITSTATUS, which Swift doesn't import.

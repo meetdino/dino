@@ -772,33 +772,11 @@ private struct StatsResponse: Decodable {
     var report: StatsReport
 }
 
+/// Decoded as declared: a field added here is read, with no list of them to keep up as well.
 struct Response: Decodable {
     var type: String
+    /// A state reply's; `found` and `archived` replies have their own types.
     var sessions: [SessionInfo]?
-
-    enum CodingKeys: String, CodingKey { case type, sessions, quotas, power, limits, leftovers, claude_accounts, codex_accounts, launchers, id, message, version, dino, installed, launchd, build, exe }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        type = try c.decode(String.self, forKey: .type)
-        // `sessions` means SessionInfo only in a state reply.
-        sessions = type == "state" ? try c.decodeIfPresent([SessionInfo].self, forKey: .sessions) : nil
-        quotas = try c.decodeIfPresent([QuotaInfo].self, forKey: .quotas)
-        power = try c.decodeIfPresent(PowerInfo.self, forKey: .power)
-        limits = try c.decodeIfPresent([AgentLimit].self, forKey: .limits)
-        leftovers = try c.decodeIfPresent([Leftover].self, forKey: .leftovers)
-        claude_accounts = try c.decodeIfPresent([ClaudeAccountInfo].self, forKey: .claude_accounts)
-        codex_accounts = try c.decodeIfPresent([ClaudeAccountInfo].self, forKey: .codex_accounts).map(AccountsKind.codex.mark)
-        launchers = try c.decodeIfPresent([LauncherInfo].self, forKey: .launchers)
-        id = try c.decodeIfPresent(String.self, forKey: .id)
-        message = try c.decodeIfPresent(String.self, forKey: .message)
-        version = try c.decodeIfPresent(UInt64.self, forKey: .version)
-        dino = try c.decodeIfPresent(String.self, forKey: .dino)
-        installed = try c.decodeIfPresent(String.self, forKey: .installed)
-        launchd = try c.decodeIfPresent(String.self, forKey: .launchd)
-        build = try c.decodeIfPresent(String.self, forKey: .build)
-        exe = try c.decodeIfPresent(String.self, forKey: .exe)
-    }
     var quotas: [QuotaInfo]?
     var power: PowerInfo?
     /// Agents at their limit; nil when none is (and from an older dinod).
@@ -823,6 +801,10 @@ struct Response: Decodable {
     /// Which build of dino it is (the commit), and the binary it runs from; nil from an older dinod.
     var build: String?
     var exe: String?
+    /// It can become the dino of a new build of this app in place, its sessions running on, and
+    /// whether it did (launchd hasn't started the build it is now); nil from an older dinod.
+    var handover: Int?
+    var took_over: Bool?
 }
 
 /// Keeping agents running with the lid closed, as dinod sees it.
@@ -1245,11 +1227,15 @@ enum DinoEnvironment {
     }()
     static let socketPath = "\(home)/dinod.sock"
 
-    /// `dino ping` starts dinod (with the login PATH) if it isn't running.
-    static func ensureDaemon() throws {
+    /// `dino ping` starts dinod (with the login PATH) if it isn't running. `restart`: `dino restart
+    /// --or-stop`, which has a running one become this app's dino in place, its sessions running
+    /// on, and leaves it stopped where that doesn't come through (`DinoModel.restartDaemon`
+    /// starts it then, through the launch agent).
+    static func ensureDaemon(restart: Bool = false) throws {
+        let command = restart ? "restart" : "ping"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: dinoBinary)
-        p.arguments = ["ping"]
+        p.arguments = restart ? [command, "--or-stop"] : [command]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = loginPath
         p.environment = env
@@ -1266,7 +1252,7 @@ enum DinoEnvironment {
         guard p.terminationStatus == 0 else {
             // What it said, not a guess: on a new Mac, say, the folder it couldn't make.
             let why = String(decoding: said, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw DinoError.daemon("dino's background service didn't start: \(why.isEmpty ? "`dino ping` exited with \(p.terminationStatus)" : why)")
+            throw DinoError.daemon("dino's background service didn't start: \(why.isEmpty ? "`dino \(command)` exited with \(p.terminationStatus)" : why)")
         }
     }
 }

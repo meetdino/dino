@@ -408,6 +408,7 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
             unsafe { std::env::remove_var(var) };
         }
     }
+    handover::note_host();
     let path = ipc::socket_path();
     // Started over the dinod before it, in its process: its socket, its lock and its proxy's
     // sockets are this one's already (see `handover`).
@@ -1906,6 +1907,8 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 launchd: LAUNCHD_LABEL.get().cloned(),
                 build: BUILD.get().cloned().flatten(),
                 exe: EXE.get().cloned().flatten(),
+                handover: handover::hands_over(),
+                took_over: handover::carried(),
             },
         };
         if reshapes {

@@ -288,7 +288,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Run as a regular app with a Dock icon and menu bar even when launched from a binary, and
         // come forward then, as nothing else brings it. Opened by Launch Services (Finder, the Dock,
         // `open`; launchd is its parent), coming forward is Launch Services' call: `open -g`, and
-        // dino reopening after an update while you're elsewhere (`Updates.reopenAfterQuit`), stay
+        // dino reopening after an update while you're elsewhere (`Updates.afterQuit`), stay
         // behind your windows.
         NSApp.setActivationPolicy(.regular)
         if getppid() != 1 { NSApp.activate(ignoringOtherApps: true) }
