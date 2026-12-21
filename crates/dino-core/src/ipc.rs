@@ -152,6 +152,10 @@ pub enum Request {
         /// names for new sessions (Settings → Agents).
         #[serde(default)]
         stay: bool,
+        /// `cwd` was chosen (picked, or typed, in a window that may be on another Mac): refused
+        /// in words when it isn't a folder, rather than started in your home folder.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chosen: bool,
     },
     Kill {
         id: String,

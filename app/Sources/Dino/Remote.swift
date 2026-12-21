@@ -207,7 +207,10 @@ extension View {
 
 enum Folders {
     /// The home folder there.
-    static var home: String { DinoEnvironment.remote?.home ?? FileManager.default.homeDirectoryForCurrentUser.path }
+    static var home: String { home(on: DinoEnvironment.remote) }
+
+    /// `remote`'s, as it said (its user can be another), else this Mac's.
+    static func home(on remote: RemoteMac?) -> String { remote?.home ?? FileManager.default.homeDirectoryForCurrentUser.path }
 
     /// `path` is a folder. Not looked at on another Mac (only dinod there can): taken as one, and
     /// dinod says when it isn't as a session starts.

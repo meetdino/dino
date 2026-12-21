@@ -1516,9 +1516,10 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 let (models, loading, error) = providers::rows(&provider);
                 Response::Models { provider, models, loading, error }
             }
-            // A folder that isn't one here (typed in a window on another Mac, say) is said as such.
-            Request::New { cwd: Some(cwd), host: None, .. } if !cwd.is_empty() && !Path::new(&cwd).is_dir() => Response::Error { message: format!("There's no folder at {cwd}") },
-            Request::New { launcher, args, cwd, cols, rows, worktree, controls, host, prompt, by, route, reveal, tmux, stay } => {
+            // A folder chosen that isn't one here (typed in a window on another Mac, say) is said as
+            // such; any other starts in your home folder (a shell's folder since removed).
+            Request::New { cwd: Some(cwd), host: None, chosen: true, .. } if !Path::new(&cwd).is_dir() => Response::Error { message: format!("There's no folder at {cwd}") },
+            Request::New { launcher, args, cwd, cols, rows, worktree, controls, host, prompt, by, route, reveal, tmux, stay, chosen: _ } => {
                 // A shell's "prompt" is a line typed at its prompt (a script opened with dino, a
                 // man page), not an argument; a tmux session to attach to takes its place.
                 let shell = launcher == "shell";
@@ -5586,12 +5587,13 @@ mod tests {
         assert!(kept().is_empty());
     }
 
-    /// A session asked for in a folder that isn't one (a path typed in a window on another Mac)
-    /// is said as such, and none starts.
+    /// A session asked for in a folder chosen that isn't one (a path typed in a window on another
+    /// Mac) is said as such, and none starts; one not chosen (⌘T from a shell whose folder was
+    /// removed, a split beside a removed worktree) starts in your home folder, as it always did.
     #[test]
-    fn a_session_in_a_folder_that_isnt_there_is_refused_in_words() {
+    fn a_session_in_a_chosen_folder_that_isnt_there_is_refused_in_words() {
         let d = shell_daemon();
-        let new = |cwd: &str| Request::New {
+        let new = |cwd: &str, chosen: bool| Request::New {
             launcher: "shell".into(),
             args: vec![],
             cwd: Some(cwd.into()),
@@ -5606,14 +5608,23 @@ mod tests {
             reveal: false,
             tmux: None,
             stay: false,
+            chosen,
         };
         let missing = std::env::temp_dir().join("dino-no-such-folder-for-this-test");
         let missing = missing.to_str().unwrap();
-        match request(&d, &new(missing)) {
+        match request(&d, &new(missing, true)) {
             Response::Error { message } => assert_eq!(message, format!("There's no folder at {missing}")),
             other => panic!("{other:?}"),
         }
         assert!(d.sessions.lock().unwrap().is_empty());
+        match request(&d, &new(missing, false)) {
+            Response::Created { .. } => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(d.sessions.lock().unwrap().len(), 1);
+        // An older app, which doesn't send it, is one that didn't choose.
+        let old: Request = serde_json::from_str(&format!(r#"{{"type":"new","launcher":"shell","args":[],"cwd":"{missing}","cols":80,"rows":24}}"#)).unwrap();
+        assert!(matches!(old, Request::New { chosen: false, .. }));
     }
 
     /// One request through dinod's socket, as a client sends it.

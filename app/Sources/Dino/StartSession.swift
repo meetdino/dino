@@ -485,7 +485,7 @@ struct StartSessionSheet: View {
         guard let folder = chosen ?? folder, let l = model.launchers.first(where: { $0.short == short }) else { return }
         model.folder = URL(fileURLWithPath: folder)
         model.rememberLocalFolder(folder)
-        model.newSession(l, worktree: worktree && isRepo(folder) && l.agent_id != "shell", in: folder, route: request.route)
+        model.newSession(l, worktree: worktree && isRepo(folder) && l.agent_id != "shell", in: folder, chosen: true, route: request.route)
         dismiss()
     }
 

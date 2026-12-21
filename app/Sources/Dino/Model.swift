@@ -951,7 +951,7 @@ final class DinoModel: ObservableObject {
     /// `tmux`: for a shell, the tmux session it attaches to at its prompt (dinod types it, and keeps
     /// a plain shell when tmux doesn't answer); `line` is that for a dinod that doesn't know it.
     /// `stay`: start this agent even while it's at its limit, not the one Settings → Agents names.
-    func newSession(_ launcher: LauncherInfo, worktree: Bool = false, controls: Controls = Controls(), host: String? = nil, remoteFolder: String = "", in dir: String? = nil, line: String? = nil, tmux: String? = nil, label: String? = nil, route: ProviderRoute? = nil, stay: Bool = false) {
+    func newSession(_ launcher: LauncherInfo, worktree: Bool = false, controls: Controls = Controls(), host: String? = nil, remoteFolder: String = "", in dir: String? = nil, chosen: Bool = false, line: String? = nil, tmux: String? = nil, label: String? = nil, route: ProviderRoute? = nil, stay: Bool = false) {
         guard let conn = connection else { return }
         var body: [String: Any] = [
             "type": "new", "launcher": launcher.short, "args": [], "cwd": dir ?? folder.path, "cols": 120, "rows": 40,
@@ -961,6 +961,8 @@ final class DinoModel: ObservableObject {
         if let tmux { body["tmux"] = tmux }
         if let route { body["route"] = ["provider": route.provider, "model": route.model] }
         if stay { body["stay"] = true }
+        // Picked or typed: dinod says if it isn't a folder there, rather than starting in home.
+        if chosen { body["chosen"] = true }
         if let host {
             body["host"] = host
             body["cwd"] = remoteFolder.isEmpty ? nil : remoteFolder

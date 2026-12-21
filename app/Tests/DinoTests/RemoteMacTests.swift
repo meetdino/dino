@@ -227,4 +227,17 @@ final class RemoteMacTests: XCTestCase {
         XCTAssertEqual(DinoModel.thisMac, "local")
         XCTAssertFalse(DinoEnvironment.isRemote)
     }
+
+    /// Where the quick terminal, ⌘N's home and the picker start: the other Mac's home folder as
+    /// it said, whose user can be another than this Mac's; this Mac's when not connected.
+    func testTheHomeFolderIsTheOtherMacs() {
+        let mac = RemoteMac(host: "mini", folder: "/tmp/dino-home-test-\(UUID().uuidString)")
+        defer {
+            UserDefaults.standard.removeObject(forKey: "remoteHome.\(mac.folder)")
+            UserDefaults.standard.removeObject(forKey: "remoteDino.\(mac.folder)")
+        }
+        mac.note(.init(home: "/Users/someone-else", socket: "/Users/someone-else/.config/dino/dinod.sock", running: true))
+        XCTAssertEqual(Folders.home(on: mac), "/Users/someone-else")
+        XCTAssertEqual(Folders.home(on: nil), FileManager.default.homeDirectoryForCurrentUser.path)
+    }
 }
