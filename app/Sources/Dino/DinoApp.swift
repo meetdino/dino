@@ -841,14 +841,14 @@ struct EmptyState: View {
             if let error = model.error {
                 Text(error).foregroundStyle(SessionStatus.exited.color).font(.callout)
             }
-            if model.daemonDown, DinoEnvironment.isRemote {
+            if model.daemonDown || model.connectingRemote, DinoEnvironment.isRemote {
                 RemoteState()
             } else if model.daemonDown {
                 Text("dino's background service isn't running. Your sessions are saved and resume when it starts.")
                     .foregroundStyle(.secondary).font(.callout)
                 Button("Start Background Service") { model.startDaemon() }.controlSize(.large)
             }
-            if !model.daemonDown {
+            if !model.daemonDown, !model.connectingRemote {
                 Button {
                     model.loadFound()
                     model.showContinue = true
@@ -860,7 +860,7 @@ struct EmptyState: View {
                 .tint(Brand.green)
                 Text("or start a new one").font(.caption).foregroundStyle(.tertiary)
             }
-            if !model.daemonDown {
+            if !model.daemonDown, !model.connectingRemote {
                 Button { model.startSession() } label: {
                     Label("New Session…", systemImage: "plus").frame(width: 240)
                 }

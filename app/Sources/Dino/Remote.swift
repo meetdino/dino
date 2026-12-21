@@ -201,7 +201,9 @@ final class Tunnel: ObservableObject {
         case down(String)
     }
 
-    @Published private(set) var state: State = .connecting
+    @Published private(set) var state: State = .connecting {
+        didSet { if state != oldValue { NSLog("dino: \(DinoEnvironment.remote?.host ?? ""): \(state)") } }
+    }
     private var process: Process?
     /// The command's input on the other Mac: open as long as this app is.
     private var input: FileHandle?

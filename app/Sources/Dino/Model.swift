@@ -278,7 +278,7 @@ final class DinoModel: ObservableObject {
         started = true
         if DinoEnvironment.isRemote {
             Tunnel.shared.start()
-            daemonDown = true
+            connectingRemote = true
         }
         Task.detached {
             do {
@@ -297,7 +297,7 @@ final class DinoModel: ObservableObject {
                 let launchers = try conn.request(["type": "launchers"]).launchers ?? []
                 await MainActor.run {
                     self.connection = conn
-                    self.daemonDown = false
+                    self.connectingRemote = false
                     self.startRemote()
                     self.checkDaemonVersion()
                     self.launchers = launchers
@@ -348,6 +348,9 @@ final class DinoModel: ObservableObject {
     }
 
     @Published private(set) var daemonDown = false
+    /// Another Mac's dinod hasn't answered yet this launch. Not `daemonDown`: the sidebar is built
+    /// once dinod's first answers are in, as it is here.
+    @Published private(set) var connectingRemote = false
     /// dinod has answered once for everything the sidebar lists: the sessions, the repos and
     /// worktrees they're filed under, the agents in other terminals and the scheduled tasks. The
     /// sidebar is built then, whole (see Sidebar).

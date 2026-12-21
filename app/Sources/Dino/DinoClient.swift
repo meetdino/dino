@@ -910,6 +910,10 @@ final class DinoConnection: @unchecked Sendable {
     init(path: String) throws {
         fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw DinoError.socket("socket() failed") }
+        // A write after the other end has gone is an error, not SIGPIPE ending the app: ssh's
+        // forward takes a connection, then lets it go when the other Mac's dinod can't take it.
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8CString)
@@ -1192,9 +1196,15 @@ enum DinoEnvironment {
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
-        let path = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        // Waited for without `waitUntilExit`, which runs the run loop: asked first from a view's
+        // update (a pane's terminal, where nothing started dinod before), SwiftUI re-entered its
+        // update and the app aborted.
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
+        let ran = (try? p.run()) != nil
+        let said = ran ? out.fileHandleForReading.readDataToEndOfFile() : Data()
+        if ran { exited.wait() }
+        let path = String(data: said, encoding: .utf8) ?? ""
         return path.isEmpty ? (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin") : path
     }()
 
