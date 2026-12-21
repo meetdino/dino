@@ -151,10 +151,10 @@ final class UpdateRestartTests: XCTestCase {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
             }
             guard bound == 0, Darwin.listen(fd, 4) == 0 else { throw DinoError.socket("can't listen at \(path)") }
-            let fd = fd
+            let listener = fd
             Thread.detachNewThread { [self] in
                 while true {
-                    let c = Darwin.accept(fd, nil, nil)
+                    let c = Darwin.accept(listener, nil, nil)
                     guard c >= 0 else { return }
                     lock.lock(); held.append(c); lock.unlock()
                     guard let reply else { continue }
