@@ -226,7 +226,7 @@ final class UpdateRestartTests: XCTestCase {
 
         /// The script, as the app starts it on its way out: the app (a process that has exited
         /// already) is gone. `meanwhile` runs while the script does.
-        func afterQuit(awaiting: String = "", daemon: String, opener: String = "", inFront: Bool = true,
+        func afterQuit(awaiting: String = "", daemon: String, opener: String = "", inFront: Bool = true, leaving: Bool = false,
                        meanwhile: () throws -> Void = {}) throws {
             let gone = Process()
             gone.executableURL = URL(fileURLWithPath: "/usr/bin/true")
@@ -235,7 +235,7 @@ final class UpdateRestartTests: XCTestCase {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/sh")
             p.arguments = Updates.afterQuit(pid: gone.processIdentifier, app: path, awaiting: awaiting, daemon: daemon,
-                                            opener: opener, inFront: inFront, tries: 10)
+                                            opener: opener, inFront: inFront, leaving: leaving, tries: 10)
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
             try p.run()
@@ -324,6 +324,24 @@ final class UpdateRestartTests: XCTestCase {
         try app.build(at: app.staged, version: "2", named: "new")
         try app.afterQuit(daemon: "", opener: try app.opener())
         XCTAssertEqual(app.version, "2")
+        XCTAssertEqual(app.ran, ["open \(app.path)"])
+    }
+
+    /// Switching from this Mac to another with a build waiting: this Mac's dinod, left running or
+    /// stopped for the update, is brought along by the new build's `dino restart` before dino
+    /// opens (connected to the other Mac, it never starts this one's).
+    func testLeavingThisMacWithABuildWaitingBringsItsDinodAlongBeforeOpening() throws {
+        for daemon in ["left", "stopped"] {
+            let app = try App()
+            try app.build(at: app.staged, version: "2", named: "new")
+            try app.afterQuit(daemon: daemon, opener: try app.opener(), leaving: true)
+            XCTAssertEqual(app.version, "2")
+            XCTAssertEqual(app.ran, ["new dino restart", "open \(app.path)"], daemon)
+        }
+        // Restart to Update stays as it was: the app that opens sees to dinod.
+        let app = try App()
+        try app.build(at: app.staged, version: "2", named: "new")
+        try app.afterQuit(daemon: "stopped", opener: try app.opener())
         XCTAssertEqual(app.ran, ["open \(app.path)"])
     }
 

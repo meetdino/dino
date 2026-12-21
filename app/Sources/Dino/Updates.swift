@@ -533,7 +533,7 @@ final class Updates: ObservableObject {
         // Sparkle's relaunch needs nothing more: it puts the new app in place and opens it.
         if reopens || switching || !relaunching {
             Self.afterQuit(reopens: reopens || switching, awaitsSparkle: !relaunching && pending?.local == nil,
-                           daemon: Updates.daemonAfterQuit(running: running, stops: stops, remote: remote))
+                           daemon: Updates.daemonAfterQuit(running: running, stops: stops, remote: remote), leaving: switching)
         }
         return true
     }
@@ -558,12 +558,13 @@ final class Updates: ObservableObject {
     /// running (`daemon` empty) stays so. `awaitsSparkle`: once Sparkle has put the new app
     /// there, waited for two minutes; without one by then (the update failed) a dinod left
     /// running is left as it is, and one stopped is started by the dino that's there.
-    private static func afterQuit(reopens: Bool, awaitsSparkle: Bool, daemon: String) {
+    /// `leaving`: the app that opens is another Mac's, so this one's dinod is seen to first.
+    private static func afterQuit(reopens: Bool, awaitsSparkle: Bool, daemon: String, leaving: Bool) {
         let build = awaitsSparkle ? Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "" : ""
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = afterQuit(pid: getpid(), app: Bundle.main.bundlePath, awaiting: build, daemon: daemon,
-                                opener: reopens ? "/usr/bin/open" : "", inFront: NSApp.isActive)
+                                opener: reopens ? "/usr/bin/open" : "", inFront: NSApp.isActive, leaving: leaving)
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = DinoEnvironment.loginPath
         env["DINO_HOME"] = DinoEnvironment.home
@@ -577,9 +578,11 @@ final class Updates: ObservableObject {
     /// Sparkle is to replace (`awaiting`; empty: nothing to wait for), looked for `tries` times,
     /// 0.2 s apart; `daemon`: "left" running, "stopped", or empty for one that wasn't running;
     /// `opener`: what opens the app again, empty when dino stays closed; with Sparkle's update
-    /// awaited (switching Macs as dino quits with one waiting), once it's in place.
+    /// awaited (switching Macs as dino quits with one waiting), once it's in place; `leaving`:
+    /// what opens is connected to another Mac, so this one's dinod is restarted first, as it is
+    /// when dino stays closed.
     nonisolated static func afterQuit(pid: Int32, app: String, awaiting: String, daemon: String, opener: String,
-                                      inFront: Bool, tries: Int = 600) -> [String] {
+                                      inFront: Bool, leaving: Bool = false, tries: Int = 600) -> [String] {
         let script = """
         while /bin/kill -0 "$1" 2>/dev/null; do sleep 0.1; done
         \(installStaged)
@@ -590,12 +593,15 @@ final class Updates: ObservableObject {
             if [ -n "$v" ] && [ "$v" != "$3" ] && [ -x "$2/Contents/Helpers/dino" ]; then new=1; break; fi
             sleep 0.2; i=$((i+1))
         done
+        if [ -n "$8" ] && [ -n "$4" ] && { [ -z "$3" ] || [ -n "$new" ] || [ "$4" = stopped ]; }; then
+            "$2/Contents/Helpers/dino" restart
+        fi
         [ -z "$5" ] || exec "$5" $6 "$2"
         [ -n "$4" ] || exit 0
         [ -z "$3" ] || [ -n "$new" ] || [ "$4" = stopped ] || exit 0
         exec "$2/Contents/Helpers/dino" restart
         """
-        return ["-c", script, "dino-update", String(pid), app, awaiting, daemon, opener, inFront ? "" : "-g", String(tries)]
+        return ["-c", script, "dino-update", String(pid), app, awaiting, daemon, opener, inFront ? "" : "-g", String(tries), leaving ? "1" : ""]
     }
 
     /// What the dino at `bin` prints when run with `args`; nil when it can't be run.
