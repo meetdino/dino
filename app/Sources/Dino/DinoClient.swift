@@ -924,10 +924,9 @@ final class DinoConnection: @unchecked Sendable {
         let ok = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-        guard ok == 0 else {
-            close(fd)
-            throw DinoError.socket("Can't connect to dino's background service at \(path).")
-        }
+        // Not closed here: `deinit` runs for an init that throws once `fd` is set, and a second
+        // close could take another thread's file (a pipe just opened with the same number).
+        guard ok == 0 else { throw DinoError.socket("Can't connect to dino's background service at \(path).") }
     }
 
     deinit { close(fd) }

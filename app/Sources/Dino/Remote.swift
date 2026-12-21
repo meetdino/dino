@@ -238,6 +238,7 @@ final class Tunnel: ObservableObject {
         retry?.cancel()
         process?.terminate()
         try? input?.close()
+        input = nil
     }
 
     private func connect(_ remote: RemoteMac) {
@@ -300,7 +301,7 @@ final class Tunnel: ObservableObject {
         } catch {
             return failed("Couldn't run \(RemoteMac.ssh): \(error.localizedDescription)", remote)
         }
-        try? stdin.fileHandleForReading.close()
+        // (Its reading end, ssh's, Process has closed here already.)
         process = p
         input = stdin.fileHandleForWriting
         // Up once the socket here answers (ssh has signed in and is listening).
