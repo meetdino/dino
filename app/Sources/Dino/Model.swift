@@ -1023,7 +1023,7 @@ final class DinoModel: ObservableObject {
     func rememberLocalFolder(_ folder: String) { rememberFolder(folder, on: Self.thisMac) }
 
     /// The Mac whose folders "local" ones are: this one, or the one dino is connected to.
-    static let thisMac = DinoEnvironment.remote.map { "mac:\($0.host)" } ?? "local"
+    nonisolated static let thisMac = DinoEnvironment.remote.map { "mac:\($0.host)" } ?? "local"
 
     private func rememberFolder(_ folder: String, on host: String) {
         let list = [folder] + recentFolders(on: host).filter { $0 != folder }
