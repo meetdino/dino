@@ -90,9 +90,10 @@ struct DinoApp: App {
                 // Anywhere: where (here, recent, GitHub, a URL, a new project), then which agent.
                 Button("New Session Elsewhere…") { model.startSession() }
                     .disabled(model.launchers.isEmpty)
+                // It makes the folder (and a repo) on this Mac.
                 Button("New Project…") { model.showNewProject = true }
                     .keyboardShortcut("n", modifiers: [.command, .option, .shift])
-                    .disabled(model.launchers.isEmpty)
+                    .disabled(model.launchers.isEmpty || !Folders.here)
                 Button("New Automation…") { model.newTask() }
                 Divider()
                 Button("New Tab") { model.newShell() }
@@ -102,10 +103,15 @@ struct DinoApp: App {
                 Divider()
                 Button("Open Folder…") { model.openFolderToStart() }
                     .keyboardShortcut("o")
+                    .disabled(!Folders.here)
                 Button("Open File…") { model.chooseFile() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .disabled(!Folders.here)
                 Button(SessionSearch.title) { model.showSessionSearch = true }
                     .keyboardShortcut("k")
+                Divider()
+                RemoteMenuItems(connecting: $model.showConnectToMac)
+                Divider()
                 Button("Continue a Session…") {
                     model.loadFound()
                     model.showContinue = true
@@ -135,7 +141,7 @@ struct DinoApp: App {
                     .disabled(!model.showReview && model.selectedSession?.host != nil)
                 Button(model.sidePane == .preview ? "Hide Preview" : "Show Preview") { model.togglePreview() }
                     .keyboardShortcut("p", modifiers: [.command, .option])
-                    .disabled(model.sidePane != .preview && model.selectedSession?.host != nil)
+                    .disabled(model.sidePane != .preview && model.selectedSession?.previewReason != nil)
                 Button(model.sidePane == .tasks ? "Hide Tasks" : "Show Tasks") { model.toggleTasks() }
                     .keyboardShortcut("t", modifiers: [.command, .option])
                     .disabled(model.sidePane != .tasks && !(model.selectedSession?.reportsTasks ?? false))
@@ -288,7 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Run as a regular app with a Dock icon and menu bar even when launched from a binary, and
         // come forward then, as nothing else brings it. Opened by Launch Services (Finder, the Dock,
         // `open`; launchd is its parent), coming forward is Launch Services' call: `open -g`, and
-        // dino reopening after an update while you're elsewhere (`Updates.reopenAfterQuit`), stay
+        // dino reopening after an update while you're elsewhere (`Updates.afterQuit`), stay
         // behind your windows.
         NSApp.setActivationPolicy(.regular)
         if getppid() != 1 { NSApp.activate(ignoringOtherApps: true) }
@@ -350,7 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard model.shownSplit != nil || model.sidePane != nil else { return false }
             model.closeFocusedPane()
         case ([.command, .shift], "b"), ([.command, .shift], "B"):
-            guard model.sidePane == .preview || model.selectedSession?.host == nil else { return false }
+            guard model.sidePane == .preview || model.selectedSession?.previewReason == nil else { return false }
             model.togglePreview()
         case ([.command], ";"):
             guard let s = model.selectedSession else { return false }
@@ -407,7 +413,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let model, let quit = Updates.shared.quitForUpdate(model) {
             return quit ? .terminateNow : .terminateCancel
         }
-        guard let model, !model.daemonDown, !model.sessions.isEmpty, !QuitChoice.systemIsGoingDown else {
+        // Another Mac's sessions run on there whatever this app does: nothing to ask.
+        guard let model, !model.daemonDown, !model.sessions.isEmpty, !QuitChoice.systemIsGoingDown, !DinoEnvironment.isRemote else {
             return .terminateNow
         }
         let choice = QuitChoice(rawValue: UserDefaults.standard.string(forKey: QuitChoice.key) ?? "") ?? ask(model)
@@ -418,6 +425,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateNow
         case .cancel: return .terminateCancel
         }
+    }
+
+    func applicationWillTerminate(_: Notification) {
+        Tunnel.shared.stop()
+        SwitchMac.reopenAfterQuit()
     }
 
     private func ask(_ model: DinoModel) -> QuitChoice {
@@ -537,6 +549,7 @@ struct ContentView: View {
         .sheet(item: $model.startRequest) { StartSessionSheet(request: $0) }
         .sheet(item: $model.tmuxLook) { TmuxLook(session: $0) }
         .sheet(isPresented: $model.showNewProject) { NewProjectSheet() }
+        .sheet(isPresented: $model.showConnectToMac) { ConnectToMacSheet() }
         .sheet(isPresented: $model.showShortcuts) { ShortcutSheet() }
         .sheet(isPresented: $model.showPalette) { CommandPalette() }
         .sheet(isPresented: $model.showSessionSearch) { SessionSearch() }
@@ -701,7 +714,7 @@ struct Terminals: View {
             ToolbarItem(placement: .primaryAction) { SidePanePicker() }
         }
         .overlay(alignment: .bottomTrailing) {
-            if let s = model.selectedSession, let u = s.local_url, model.offered[s.id] != u, model.sidePane != .preview {
+            if let s = model.selectedSession, let u = s.local_url, s.previewReason == nil, model.offered[s.id] != u, model.sidePane != .preview {
                 PreviewOffer(session: s, url: u)
             } else if !model.leftovers.isEmpty {
                 LeftoversOffer(leftovers: model.leftovers)
@@ -734,6 +747,7 @@ struct SidePanePicker: View {
     var body: some View {
         let session = model.selectedSession
         let remote = session?.remoteReason
+        let noPreview = session?.previewReason
         let running = session.map { $0.exited ? 0 : $0.tasks?.running ?? 0 } ?? 0
         let preview = model.sidePane == .preview, tasks = model.sidePane == .tasks
         if session != nil || preview || tasks || model.showReview {
@@ -746,8 +760,8 @@ struct SidePanePicker: View {
                 Toggle(isOn: Binding(get: { preview }, set: { _ in model.togglePreview() })) {
                     Label("Preview", systemImage: "globe")
                 }
-                .help(remote ?? "Preview (⌥⌘P): view this session's dev server or any local page")
-                .disabled(remote != nil && !preview)
+                .help(noPreview ?? "Preview (⌥⌘P): view this session's dev server or any local page")
+                .disabled(noPreview != nil && !preview)
                 Toggle(isOn: Binding(get: { tasks }, set: { _ in model.toggleTasks() })) {
                     Label(running > 0 ? "Tasks, \(running) running" : "Tasks", systemImage: "checklist")
                 }
@@ -823,16 +837,18 @@ struct EmptyState: View {
     var body: some View {
         VStack(spacing: 18) {
             DinoMark(size: 34)
-            Text("One place for every agent on your Mac").foregroundStyle(.secondary)
+            Text(DinoEnvironment.remote.map { "Every agent on \($0.host)" } ?? "One place for every agent on your Mac").foregroundStyle(.secondary)
             if let error = model.error {
                 Text(error).foregroundStyle(SessionStatus.exited.color).font(.callout)
             }
-            if model.daemonDown {
+            if model.daemonDown || model.connectingRemote, DinoEnvironment.isRemote {
+                RemoteState()
+            } else if model.daemonDown {
                 Text("dino's background service isn't running. Your sessions are saved and resume when it starts.")
                     .foregroundStyle(.secondary).font(.callout)
                 Button("Start Background Service") { model.startDaemon() }.controlSize(.large)
             }
-            if !model.daemonDown {
+            if !model.daemonDown, !model.connectingRemote {
                 Button {
                     model.loadFound()
                     model.showContinue = true
@@ -844,7 +860,7 @@ struct EmptyState: View {
                 .tint(Brand.green)
                 Text("or start a new one").font(.caption).foregroundStyle(.tertiary)
             }
-            if !model.daemonDown {
+            if !model.daemonDown, !model.connectingRemote {
                 Button { model.startSession() } label: {
                     Label("New Session…", systemImage: "plus").frame(width: 240)
                 }
@@ -1159,6 +1175,7 @@ struct Sidebar: View {
                 } else {
                     HStack {
                         DinoMark(size: 15)
+                        RemoteChip()
                         Spacer()
                         if !model.sessions.isEmpty {
                             Button { model.findingSessions = true } label: { Image(systemName: "magnifyingglass") }
@@ -1811,7 +1828,7 @@ func whereText(_ f: FoundSession) -> String {
 }
 
 func shortPath(_ p: String) -> String {
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let home = Folders.home
     return p.hasPrefix(home) ? "~" + p.dropFirst(home.count) : p
 }
 

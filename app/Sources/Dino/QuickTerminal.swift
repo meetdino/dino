@@ -166,13 +166,16 @@ final class QuickTerminal: NSObject, NSWindowDelegate {
             // First use, or its shell ended: a new one in the home folder. Asked off the main
             // thread, like every other dinod call; it shows once dinod answers.
             starting = true
-            let home = NSHomeDirectory()
+            // The home folder of the Mac dino works with: another one's, when connected to it.
+            let home = Folders.home
             Task.detached {
                 let body: [String: Any] = ["type": "new", "launcher": "shell", "args": [], "cwd": home, "cols": 120, "rows": 30]
-                let id = try? conn.request(body).id
+                let id: String?, failed: String?
+                do { (id, failed) = (try conn.request(body).id, nil) } catch { (id, failed) = (nil, error.localizedDescription) }
                 if let id { try? conn.rename(id, to: "Quick terminal") }
                 await MainActor.run {
                     self.starting = false
+                    if let failed { model.error = failed }
                     guard let id else { return }
                     self.sessionID = id
                     self.sessionAlive = true

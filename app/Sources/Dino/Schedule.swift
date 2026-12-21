@@ -1167,7 +1167,7 @@ struct ScheduleSheet: View {
             Words {
                 Image(systemName: "folder").foregroundStyle(.secondary)
                 Text(shortPath(task.cwd)).lineLimit(1).truncationMode(.middle)
-                Button("Change…") { chooseFolder() }.buttonStyle(.link)
+                Button("Change…") { chooseFolder() }.buttonStyle(.link).choosesFolderHere()
                 Spacer(minLength: 8)
                 if task.usesAgent {
                     Toggle("Each run in its own worktree", isOn: $task.worktree)

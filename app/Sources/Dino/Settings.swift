@@ -835,11 +835,18 @@ private struct GeneralPane: View {
             Section {
                 LabeledContent {
                     HStack {
-                        Text(NSString(string: DinoEnvironment.home).abbreviatingWithTildeInPath)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                        Button("Show in Finder") {
-                            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: DinoEnvironment.home)
+                        if let remote = DinoEnvironment.remote {
+                            // The settings shown are that Mac's.
+                            Text("\(remote.dinoFolder) on \(remote.host)")
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        } else {
+                            Text(NSString(string: DinoEnvironment.home).abbreviatingWithTildeInPath)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            Button("Show in Finder") {
+                                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: DinoEnvironment.home)
+                            }
                         }
                     }
                 } label: {
@@ -1649,7 +1656,7 @@ private struct KeysPane: View {
                         row(key).settingAnchor(i == 0 ? "api-keys" : "key-\(key.name)")
                     }
                 } footer: {
-                    Footnote("Keys are stored on this Mac in \(NSString(string: DinoEnvironment.home).abbreviatingWithTildeInPath)/keys, readable only by you. dino never shows a key again and never syncs it. Changes take effect immediately.")
+                    Footnote("Keys are stored \(DinoEnvironment.remote.map { "on \($0.host) in \($0.dinoFolder)" } ?? "on this Mac in \(NSString(string: DinoEnvironment.home).abbreviatingWithTildeInPath)")/keys, readable only by you. dino never shows a key again and never syncs it. Changes take effect immediately.")
                 }
             }
             .formStyle(.grouped)
@@ -2089,6 +2096,7 @@ private struct ReposPane: View {
                     Button("Choose Folder…") {
                         if let url = FolderPanel.choose(in: nil, verb: "Add", canCreate: false) { adding = url.path }
                     }
+                    .choosesFolderHere()
                 }
                 .fixedSize()
             }

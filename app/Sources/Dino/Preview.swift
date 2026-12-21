@@ -263,6 +263,10 @@ extension DinoModel {
     /// The preview pane, for `session` (it's selected), at `url`; without one, at the session's
     /// running server or the address it last printed.
     func openPreview(session: String?, url: URL? = nil) {
+        // Its server, its files and localhost are that Mac's.
+        if DinoEnvironment.isRemote, url.map({ $0.isFileURL || LinkTarget.isLocal($0) }) ?? true {
+            return error = (session.flatMap { id in sessions.first { $0.id == id } } ?? selectedSession)?.previewReason ?? DinoEnvironment.remote?.filesElsewhere
+        }
         if let f = openFile {
             guard f.confirmClose() else { return }
             f.stop()

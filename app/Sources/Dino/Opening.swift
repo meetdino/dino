@@ -89,7 +89,10 @@ extension DinoModel {
             if url.scheme == "x-man-page" {
                 guard let args = Opening.manPage(url) else { continue }
                 // Quitting the pager closes the shell, as closing Terminal's man window would.
-                newSession(shell, in: NSHomeDirectory(), line: "man -- \(args.map(Opening.quoted).joined(separator: " ")); exit", label: "man \(args.last ?? "")")
+                newSession(shell, in: Folders.home, line: "man -- \(args.map(Opening.quoted).joined(separator: " ")); exit", label: "man \(args.last ?? "")")
+            } else if url.isFileURL, !Folders.here {
+                // A file or folder here means nothing to the Mac dino is connected to.
+                error = "\(url.lastPathComponent) is on this Mac; dino is connected to \(DinoEnvironment.remote?.host ?? "another Mac"), where sessions run."
             } else if url.isFileURL {
                 var dir: ObjCBool = false
                 guard FileManager.default.fileExists(atPath: url.path, isDirectory: &dir) else { continue }

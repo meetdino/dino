@@ -208,7 +208,7 @@ struct ReviewPanel: View {
     /// Opens the file in the file pane, at a line; nil for a file that's gone.
     private func opener(_ c: Changes, _ f: FileDiff) -> ((Int?) -> Void)? {
         let path = (c.root as NSString).appendingPathComponent(f.path)
-        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        guard Folders.here, FileManager.default.fileExists(atPath: path) else { return nil }
         return { [model, session] line in model.openFile(path, line: line, session: session.id) }
     }
 

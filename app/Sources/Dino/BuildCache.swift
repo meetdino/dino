@@ -237,7 +237,8 @@ final class BuildCacheOfferState: ObservableObject {
 
     func consider(_ session: SessionInfo?) {
         guard !UserDefaults.standard.bool(forKey: BuildCacheOffer.key) else { return }
-        let rust = session.flatMap { s in s.host == nil ? s.cwd : nil }.map(Self.isRust) ?? false
+        // Told from its files, which are here only for a session on this Mac.
+        let rust = session.flatMap { s in s.host == nil && Folders.here ? s.cwd : nil }.map(Self.isRust) ?? false
         if rustShown != rust { rustShown = rust }
         guard rust, !asked else { return }
         asked = true

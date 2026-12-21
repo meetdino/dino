@@ -108,7 +108,7 @@ extension DinoModel {
         if SplitChrome.shared.inheritDirectory {
             request["cwd"] = s.here ?? folder.path
         } else if s.host == nil {
-            request["cwd"] = FileManager.default.homeDirectoryForCurrentUser.path
+            request["cwd"] = Folders.home
         }
         // A shell beside a session on an SSH host runs on that host too.
         if let host = s.host { request["host"] = host }

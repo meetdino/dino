@@ -205,6 +205,8 @@ private struct SignedOut: View {
                     Button { sync.act("login") } label: {
                         Text("Sign in with GitHub").fontWeight(.semibold).frame(minWidth: 220)
                     }
+                    .disabled(DinoEnvironment.isRemote)
+                    .help(DinoEnvironment.remote?.signInThere ?? "")
                     .buttonStyle(.borderedProminent)
                     .tint(Brand.green)
                     .controlSize(.extraLarge)
