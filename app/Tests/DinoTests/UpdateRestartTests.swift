@@ -85,6 +85,20 @@ final class UpdateRestartTests: XCTestCase {
         XCTAssertNil(Updates.takes(dinoAt: dir.appendingPathComponent("none").path))
     }
 
+    /// dinod's `version` reply, as one under this app's agent sent it on a Mac where Restart to
+    /// Update asked and then stopped every session: the form it hands its sessions over in, and
+    /// whether it became the dino it is in place. The app read neither and took the form as none.
+    func testTheVersionReplySaysTheFormDinodHandsOverIn() throws {
+        let said = #"{"type":"version","dino":"0.1.14","installed":null,"launchd":"dev.dino.app.dinod-host","build":"69ea54d8a","exe":"/Applications/Dino.app/Contents/Helpers/dino","handover":1,"took_over":true}"#
+        let reply = try JSONDecoder().decode(Response.self, from: Data(said.utf8))
+        XCTAssertEqual(reply.handover, 1)
+        XCTAssertEqual(reply.took_over, true)
+        XCTAssertEqual(reply.launchd, "dev.dino.app.dinod-host")
+        // The restart that asked and stopped everything, decided from this reply: quiet, kept.
+        XCTAssertTrue(Updates.quiet(running: reply.handover, incoming: .known(1), working: true))
+        XCTAssertFalse(Updates.stopsAtQuit(running: reply.handover, incoming: .known(1)))
+    }
+
     // MARK: Once the app has quit
 
     /// A stand-in for the app on disk: its version, and a `dino` that writes down what it's asked.

@@ -369,7 +369,7 @@ final class DinoModel: ObservableObject {
                         self.claudeAccounts = accounts
                         ClaudeAccountInfo.ownShort = accounts.first(where: \.isOwn)?.short ?? "Claude account 1"
                     }
-                    let codex = resp.codex_accounts ?? []
+                    let codex = AccountsKind.codex.mark(resp.codex_accounts ?? [])
                     if codex != self.codexAccounts {
                         self.codexAccounts = codex
                         ClaudeAccountInfo.codexOwnShort = codex.first(where: \.isOwn)?.short ?? "ChatGPT account 1"

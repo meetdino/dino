@@ -772,33 +772,11 @@ private struct StatsResponse: Decodable {
     var report: StatsReport
 }
 
+/// Decoded as declared: a field added here is read, with no list of them to keep up as well.
 struct Response: Decodable {
     var type: String
+    /// A state reply's; `found` and `archived` replies have their own types.
     var sessions: [SessionInfo]?
-
-    enum CodingKeys: String, CodingKey { case type, sessions, quotas, power, limits, leftovers, claude_accounts, codex_accounts, launchers, id, message, version, dino, installed, launchd, build, exe }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        type = try c.decode(String.self, forKey: .type)
-        // `sessions` means SessionInfo only in a state reply.
-        sessions = type == "state" ? try c.decodeIfPresent([SessionInfo].self, forKey: .sessions) : nil
-        quotas = try c.decodeIfPresent([QuotaInfo].self, forKey: .quotas)
-        power = try c.decodeIfPresent(PowerInfo.self, forKey: .power)
-        limits = try c.decodeIfPresent([AgentLimit].self, forKey: .limits)
-        leftovers = try c.decodeIfPresent([Leftover].self, forKey: .leftovers)
-        claude_accounts = try c.decodeIfPresent([ClaudeAccountInfo].self, forKey: .claude_accounts)
-        codex_accounts = try c.decodeIfPresent([ClaudeAccountInfo].self, forKey: .codex_accounts).map(AccountsKind.codex.mark)
-        launchers = try c.decodeIfPresent([LauncherInfo].self, forKey: .launchers)
-        id = try c.decodeIfPresent(String.self, forKey: .id)
-        message = try c.decodeIfPresent(String.self, forKey: .message)
-        version = try c.decodeIfPresent(UInt64.self, forKey: .version)
-        dino = try c.decodeIfPresent(String.self, forKey: .dino)
-        installed = try c.decodeIfPresent(String.self, forKey: .installed)
-        launchd = try c.decodeIfPresent(String.self, forKey: .launchd)
-        build = try c.decodeIfPresent(String.self, forKey: .build)
-        exe = try c.decodeIfPresent(String.self, forKey: .exe)
-    }
     var quotas: [QuotaInfo]?
     var power: PowerInfo?
     /// Agents at their limit; nil when none is (and from an older dinod).
