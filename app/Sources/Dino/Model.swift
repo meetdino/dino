@@ -930,7 +930,7 @@ final class DinoModel: ObservableObject {
         ClipboardConfirmation.install(on: t, session: id)
         // ⌘-clicked paths and local URLs open in dino's side pane; dropped files paste as paths.
         t.makePlatformView = { [weak self] in
-            let view = LinkTerminalView(local: { self?.sessions.first { $0.id == id }?.host == nil }) { self?.openLink($0, from: id) }
+            let view = LinkTerminalView(local: { Folders.here && self?.sessions.first { $0.id == id }?.host == nil }) { self?.openLink($0, from: id) }
             view.pointerEntered = { self?.pointerEntered(id) }
             return view
         }
@@ -1020,7 +1020,10 @@ final class DinoModel: ObservableObject {
     }
 
     /// A folder on this Mac a session was started in, first among the picker's recent places.
-    func rememberLocalFolder(_ folder: String) { rememberFolder(folder, on: "local") }
+    func rememberLocalFolder(_ folder: String) { rememberFolder(folder, on: Self.thisMac) }
+
+    /// The Mac whose folders "local" ones are: this one, or the one dino is connected to.
+    static let thisMac = DinoEnvironment.remote.map { "mac:\($0.host)" } ?? "local"
 
     private func rememberFolder(_ folder: String, on host: String) {
         let list = [folder] + recentFolders(on: host).filter { $0 != folder }

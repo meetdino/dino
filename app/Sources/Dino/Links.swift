@@ -516,9 +516,12 @@ extension DinoModel {
     func openLink(_ link: String, from id: String) {
         let session = sessions.first { $0.id == id }
         switch LinkTarget.resolve(link, cwd: session?.cwd) {
-        case .file where session?.host != nil:
-            // The path is on the SSH host, not on this Mac.
+        case .file where session?.host != nil || !Folders.here:
+            // The path is on the SSH host, or the Mac dino is connected to, not on this one.
             NSSound.beep()
+        case .web where DinoEnvironment.isRemote:
+            // A page on that Mac's localhost: this Mac's is another.
+            error = session?.previewReason
         case let .file(path, line):
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {

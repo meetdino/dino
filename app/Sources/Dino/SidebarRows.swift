@@ -587,6 +587,7 @@ struct RepoMenuItems: View {
             NSPasteboard.general.setString(node.repo.path, forType: .string)
         }
         Button("Show in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: node.repo.path) }
+            .disabled(!Folders.here)
         if !node.others.isEmpty {
             Divider()
             CleanUpItems(others: node.others)
@@ -617,6 +618,7 @@ struct PlaceMenuItems: View {
     var body: some View {
         WorktreeClosingItems(place: place)
         Button("Show in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: place.path) }
+            .disabled(!Folders.here)
     }
 }
 

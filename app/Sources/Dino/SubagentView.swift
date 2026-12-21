@@ -182,7 +182,7 @@ struct SubagentPane: View {
                         startHere = true
                     } label: { Label("Start a Session Here…", systemImage: "plus") }
                         .help("Start a new session in this worktree")
-                    if let editor = ExternalEditor.preferred(for: path) {
+                    if Folders.here, let editor = ExternalEditor.preferred(for: path) {
                         Button("Open in \(editor.name)") { editor.openFolder(path) }
                     }
                     Menu {

@@ -176,6 +176,19 @@ struct PermissionsSection: View {
     @ObservedObject private var permissions = Permissions.shared
 
     var body: some View {
+        if let remote = DinoEnvironment.remote {
+            // What runs in the terminals has that Mac's permissions, given there.
+            Section {
+                Text("Programs in dino's terminals run on \(remote.host) and have the permissions dino has there. Set them on that Mac: dino → Settings → Permissions.")
+                    .foregroundStyle(.secondary)
+                    .settingAnchor("permissions")
+            }
+        } else {
+            local
+        }
+    }
+
+    private var local: some View {
         Section {
             ForEach(Permission.allCases) { permission in
                 row(permission).settingAnchor(permission == Permission.allCases.first ? "permissions" : "permission-\(permission.rawValue)")

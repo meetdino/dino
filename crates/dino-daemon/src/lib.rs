@@ -1516,6 +1516,10 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 let (models, loading, error) = providers::rows(&provider);
                 Response::Models { provider, models, loading, error }
             }
+            // A folder that isn't one here (typed in a window on another Mac, say) is said as such.
+            Request::New { cwd: Some(cwd), host: None, .. } if !cwd.is_empty() && !Path::new(&cwd).is_dir() => {
+                Response::Error { message: format!("There's no folder at {cwd}") }
+            }
             Request::New { launcher, args, cwd, cols, rows, worktree, controls, host, prompt, by, route, reveal, tmux, stay } => {
                 // A shell's "prompt" is a line typed at its prompt (a script opened with dino, a
                 // man page), not an argument; a tmux session to attach to takes its place.

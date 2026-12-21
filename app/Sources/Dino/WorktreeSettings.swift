@@ -234,6 +234,7 @@ private struct WorktreeStorageSection: View {
                 .help(w.size == nil ? "Measuring…" : "On disk")
             Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: w.path)]) } label: { Image(systemName: "magnifyingglass") }
                 .buttonStyle(.borderless)
+                .disabled(!Folders.here)
                 .help("Show in Finder")
                 .accessibilityLabel("Show \(w.branch) in Finder")
             if removing.contains(w.path) {

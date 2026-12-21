@@ -52,6 +52,8 @@ struct TemplateContext {
     }
 
     static func testCommand(in folder: String) -> String? {
+        // On the Mac dino is connected to: its files aren't here to read.
+        guard Folders.here else { return nil }
         let has = { (f: String) in FileManager.default.fileExists(atPath: (folder as NSString).appendingPathComponent(f)) }
         if has("Cargo.toml") { return "cargo test" }
         if has("Package.swift") { return "swift test" }
@@ -250,7 +252,8 @@ extension DinoModel {
 
 /// The GitHub repo (owner/name) a folder is a clone of, from its origin; nil when it isn't one.
 func githubRepo(of folder: String) async -> String? {
-    await Task.detached {
+    guard Folders.here else { return nil }
+    return await Task.detached {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         p.arguments = ["git", "-C", folder, "remote", "get-url", "origin"]

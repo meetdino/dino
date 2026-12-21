@@ -26,7 +26,7 @@ extension DinoModel {
     func newSessionHere(_ launcher: LauncherInfo? = nil, route: ProviderRoute? = nil) {
         guard let l = launcher ?? launchers.first(where: { $0.agent_id != "shell" }) ?? launchers.first else { return }
         let here = hereFolder
-        guard let dir = Self.startFolder(here, agent: l.agent_id != "shell", home: FileManager.default.homeDirectoryForCurrentUser.path) else {
+        guard let dir = Self.startFolder(here, agent: l.agent_id != "shell", home: Folders.home) else {
             // Your home folder you didn't choose: the picker asks where.
             startRequest = StartRequest(agent: l.short, route: route)
             return
@@ -54,15 +54,12 @@ extension DinoModel {
     /// an agent's session is, rather than a shell or nothing. A session on another host says
     /// nothing about this Mac's folders.
     var hereFolder: (path: String, chosen: Bool) {
-        func isDir(_ path: String) -> Bool {
-            var dir: ObjCBool = false
-            return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue
-        }
+        let isDir = Folders.isDir
         if let path = clickedFolder, isDir(path) { return (path, true) }
         if let s = selectedSession, s.host == nil, let here = s.here, isDir(here) { return (here, s.agent_id != "shell") }
         if let path = Self.folderPath(selected), isDir(path) { return (path, true) }
         if isDir(folder.path) { return (folder.path, false) }
-        return (FileManager.default.homeDirectoryForCurrentUser.path, false)
+        return (Folders.home, false)
     }
 
     /// ⌘O: a folder from the Finder's panel, then the agent to run there.
@@ -77,19 +74,18 @@ extension DinoModel {
         func key(_ path: String) -> String { URL(fileURLWithPath: path).resolvingSymlinksInPath().path }
         var seen = Set<String>([key(folder.path)])
         var out: [String] = []
-        let candidates = recentFolders(on: "local")
+        let candidates = recentFolders(on: Self.thisMac)
             + sessions.filter { $0.host == nil }.compactMap(\.here)
             + repos.map(\.path)
             + found.sorted { $0.updated_at > $1.updated_at }.compactMap(\.cwd)
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = Folders.home
         let gitRepos = repos.filter { !$0.worktrees.isEmpty }.map(\.path)
         for path in candidates {
             // A session's folder deep in a git repo is offered as the repo it's in (a plain folder
             // in the sidebar, like your home, doesn't swallow the folders under it).
             let place = gitRepos.filter { SessionTree.contains($0, path) }.max { $0.count < $1.count } ?? path
             guard place != home, place != "/", !place.hasPrefix(NSTemporaryDirectory()), seen.insert(key(place)).inserted else { continue }
-            var dir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: place, isDirectory: &dir), dir.boolValue else { continue }
+            guard Folders.isDir(place) else { continue }
             out.append(place)
             if out.count == 12 { break }
         }
@@ -216,6 +212,8 @@ struct StartSessionSheet: View {
     @State private var problem: String?
     /// Repositories already cloned on this Mac, by normalized origin URL: read once when it opens.
     @State private var clones: [String: String] = [:]
+    /// Folders on another Mac its dinod says are repositories.
+    @State private var remoteRepos: Set<String> = []
     @FocusState private var searching: Bool
 
     private var places: [Place] {
@@ -225,11 +223,25 @@ struct StartSessionSheet: View {
         out += (github ?? []).map(Place.github)
         out = out.filter(matches)
         let q = query.trimmingCharacters(in: .whitespaces)
+        // A folder typed out (on the Mac dino is connected to, its dinod says if it isn't one).
+        if let typed = Self.typedFolder(q), !out.contains(.folder(typed, current: false)), !out.contains(.folder(typed, current: true)) {
+            out.insert(.folder(typed, current: false), at: 0)
+        }
+        // Cloning, choosing in the Finder and making a project happen on this Mac.
+        guard Folders.here else { return out }
         if Clone.source(q) != nil, !out.contains(where: { if case .github(let r) = $0 { return r.nameWithOwner.lowercased() == q.lowercased() } else { return false } }) {
             out.insert(.clone(q), at: 0)
         }
         out += [Place.openFolder, .newProject].filter { words.isEmpty || matches($0) }
         return out
+    }
+
+    /// `/path` or `~/path` typed in the search: that folder, if it is one.
+    static func typedFolder(_ text: String) -> String? {
+        guard text.hasPrefix("/") || text == "~" || text.hasPrefix("~/") else { return nil }
+        let path = text.hasPrefix("~") ? Folders.home + text.dropFirst() : text
+        let clean = (path as NSString).standardizingPath
+        return Folders.isDir(clean) ? clean : nil
     }
 
     private var agents: [LauncherInfo] {
@@ -240,7 +252,7 @@ struct StartSessionSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
-            TextField(folder == nil ? "Search folders, repositories, or paste a URL to clone" : "Search agents", text: $query)
+            TextField(folder == nil ? (Folders.here ? "Search folders, repositories, or paste a URL to clone" : "Search folders, or type a folder's path on \(DinoEnvironment.remote?.host ?? "that Mac")") : "Search agents", text: $query)
                 .textFieldStyle(.roundedBorder)
                 .focused($searching)
                 .onKeyPress(.downArrow) { move(1); return .handled }
@@ -263,6 +275,7 @@ struct StartSessionSheet: View {
         .onAppear {
             worktree = request.worktree
             folder = request.folder
+            if let f = request.folder { lookUp(f) }
             agent = request.agent ?? model.launchers.first { $0.agent_id != "shell" }?.short ?? model.launchers.first?.short
             // ⌘N asking where (you're in your home folder, not by choice): the project used last
             // is first to Return, your home folder a row above.
@@ -272,6 +285,7 @@ struct StartSessionSheet: View {
         }
         .task { await loadGitHub() }
         .task {
+            guard Folders.here else { return }
             let places = [model.folder.path] + model.recentPlaces
             let parent = NewProjectSheet.lastParent
             clones = await Task.detached { Clone.known(in: places, parent: parent) }.value
@@ -310,7 +324,9 @@ struct StartSessionSheet: View {
                             .id(p.id)
                     }
                     Group {
-                        if !githubLoaded {
+                        if !Folders.here {
+                            EmptyView()
+                        } else if !githubLoaded {
                             Label("Looking for your GitHub repositories…", systemImage: "hourglass").foregroundStyle(.secondary).font(.callout)
                         } else if github == nil {
                             Text(GitHubCLI.path == nil
@@ -452,6 +468,7 @@ struct StartSessionSheet: View {
 
     private func choose(_ path: String) {
         if let agent = request.agent { return startAgent(agent, in: path) }
+        lookUp(path)
         folder = path
         query = ""
         highlighted = agent
@@ -473,6 +490,8 @@ struct StartSessionSheet: View {
     }
 
     private func loadGitHub() async {
+        // Its repositories are cloned on this Mac: not offered for another.
+        guard Folders.here else { return githubLoaded = true }
         let repos = await GitHubCLI.repos()
         github = repos
         githubLoaded = true
@@ -507,8 +526,23 @@ struct StartSessionSheet: View {
         clones[Clone.normalized(url)]
     }
 
+    /// On another Mac, as its dinod says (`lookUp`).
     private func isRepo(_ path: String) -> Bool {
-        FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent(".git"))
+        guard Folders.here else { return remoteRepos.contains(path) || Self.repo(path, in: model.repos) }
+        return FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent(".git"))
+    }
+
+    static func repo(_ path: String, in repos: [RepoInfo]) -> Bool {
+        repos.contains { r in r.defaultBranch != nil && (r.path == path || r.worktrees.contains { $0.path == path }) }
+    }
+
+    /// Whether a folder on the Mac dino is connected to is a repository, asked of its dinod.
+    private func lookUp(_ path: String) {
+        guard !Folders.here, !isRepo(path) else { return }
+        Task {
+            let repos = await Task.detached { (try? DinoConnection(path: DinoEnvironment.socketPath).tree(folders: [path]))??.repos }.value ?? []
+            if Self.repo(path, in: repos) { remoteRepos.insert(path) }
+        }
     }
 }
 

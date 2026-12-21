@@ -734,7 +734,8 @@ private struct AddCodexAccountSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { close() }.keyboardShortcut(.cancelAction)
-                Button("Sign in with ChatGPT") { signIn() }.keyboardShortcut(.defaultAction).disabled(busy || info == nil)
+                Button("Sign in with ChatGPT") { signIn() }.keyboardShortcut(.defaultAction).disabled(busy || info == nil || DinoEnvironment.isRemote)
+                    .help(DinoEnvironment.remote?.signInThere ?? "")
             }
         }
     }

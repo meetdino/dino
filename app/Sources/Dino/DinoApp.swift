@@ -90,9 +90,10 @@ struct DinoApp: App {
                 // Anywhere: where (here, recent, GitHub, a URL, a new project), then which agent.
                 Button("New Session Elsewhere…") { model.startSession() }
                     .disabled(model.launchers.isEmpty)
+                // It makes the folder (and a repo) on this Mac.
                 Button("New Project…") { model.showNewProject = true }
                     .keyboardShortcut("n", modifiers: [.command, .option, .shift])
-                    .disabled(model.launchers.isEmpty)
+                    .disabled(model.launchers.isEmpty || !Folders.here)
                 Button("New Automation…") { model.newTask() }
                 Divider()
                 Button("New Tab") { model.newShell() }
@@ -102,6 +103,7 @@ struct DinoApp: App {
                 Divider()
                 Button("Open Folder…") { model.openFolderToStart() }
                     .keyboardShortcut("o")
+                    .disabled(!Folders.here)
                 Button("Open File…") { model.chooseFile() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
                     .disabled(!Folders.here)
@@ -139,7 +141,7 @@ struct DinoApp: App {
                     .disabled(!model.showReview && model.selectedSession?.host != nil)
                 Button(model.sidePane == .preview ? "Hide Preview" : "Show Preview") { model.togglePreview() }
                     .keyboardShortcut("p", modifiers: [.command, .option])
-                    .disabled(model.sidePane != .preview && model.selectedSession?.host != nil)
+                    .disabled(model.sidePane != .preview && model.selectedSession?.previewReason != nil)
                 Button(model.sidePane == .tasks ? "Hide Tasks" : "Show Tasks") { model.toggleTasks() }
                     .keyboardShortcut("t", modifiers: [.command, .option])
                     .disabled(model.sidePane != .tasks && !(model.selectedSession?.reportsTasks ?? false))
@@ -354,7 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard model.shownSplit != nil || model.sidePane != nil else { return false }
             model.closeFocusedPane()
         case ([.command, .shift], "b"), ([.command, .shift], "B"):
-            guard model.sidePane == .preview || model.selectedSession?.host == nil else { return false }
+            guard model.sidePane == .preview || model.selectedSession?.previewReason == nil else { return false }
             model.togglePreview()
         case ([.command], ";"):
             guard let s = model.selectedSession else { return false }
@@ -745,6 +747,7 @@ struct SidePanePicker: View {
     var body: some View {
         let session = model.selectedSession
         let remote = session?.remoteReason
+        let noPreview = session?.previewReason
         let running = session.map { $0.exited ? 0 : $0.tasks?.running ?? 0 } ?? 0
         let preview = model.sidePane == .preview, tasks = model.sidePane == .tasks
         if session != nil || preview || tasks || model.showReview {
@@ -757,8 +760,8 @@ struct SidePanePicker: View {
                 Toggle(isOn: Binding(get: { preview }, set: { _ in model.togglePreview() })) {
                     Label("Preview", systemImage: "globe")
                 }
-                .help(remote ?? "Preview (⌥⌘P): view this session's dev server or any local page")
-                .disabled(remote != nil && !preview)
+                .help(noPreview ?? "Preview (⌥⌘P): view this session's dev server or any local page")
+                .disabled(noPreview != nil && !preview)
                 Toggle(isOn: Binding(get: { tasks }, set: { _ in model.toggleTasks() })) {
                     Label(running > 0 ? "Tasks, \(running) running" : "Tasks", systemImage: "checklist")
                 }
@@ -1825,7 +1828,7 @@ func whereText(_ f: FoundSession) -> String {
 }
 
 func shortPath(_ p: String) -> String {
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let home = Folders.home
     return p.hasPrefix(home) ? "~" + p.dropFirst(home.count) : p
 }
 

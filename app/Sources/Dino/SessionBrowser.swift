@@ -457,7 +457,7 @@ private struct SessionDetail: View {
                 .keyboardShortcut(.defaultAction)
                 .help("Continues this conversation as a dino session in \(session.cwd.map(shortPath) ?? "your home folder")")
         }
-        if let path {
+        if let path, Folders.here {
             Button {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
             } label: {

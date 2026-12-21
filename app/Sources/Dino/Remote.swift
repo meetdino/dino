@@ -151,7 +151,21 @@ struct RemoteMac: Equatable {
     /// The other Mac's home folder, as it said last; this Mac's until it has.
     var home: String { UserDefaults.standard.string(forKey: "remoteHome.\(folder)") ?? NSHomeDirectory() }
     var knowsHome: Bool { UserDefaults.standard.string(forKey: "remoteHome.\(folder)") != nil }
-    func noteHome(_ home: String) { UserDefaults.standard.set(home, forKey: "remoteHome.\(folder)") }
+
+    /// dino's folder there (its `$DINO_HOME`), as said last, "~/…" in its home.
+    var dinoFolder: String {
+        let there = UserDefaults.standard.string(forKey: "remoteDino.\(folder)") ?? "~/.config/dino"
+        return there.hasPrefix(home + "/") ? "~" + there.dropFirst(home.count) : there
+    }
+
+    func note(_ probe: Probe) {
+        UserDefaults.standard.set(probe.home, forKey: "remoteHome.\(folder)")
+        UserDefaults.standard.set((probe.socket as NSString).deletingLastPathComponent, forKey: "remoteDino.\(folder)")
+    }
+
+    /// A sign-in whose page comes back to that Mac's own address (127.0.0.1), which a browser
+    /// here can't reach.
+    var signInThere: String { "Sign in on \(host): the sign-in page comes back to that Mac's browser, which this one can't stand in for." }
 
     /// "Not available while connected to mini: the files are on that Mac, not this one."
     var filesElsewhere: String { "Not available while connected to \(host): the files are on that Mac, not this one" }
@@ -237,7 +251,7 @@ final class Tunnel: ObservableObject {
                 guard status == 0, let probe = RemoteMac.parseProbe(out) else {
                     return self.failed(status == 0 ? "\(remote.host) answered, but not as dino expected: \(out.prefix(200))" : RemoteMac.reason(err, host: remote.host), remote)
                 }
-                remote.noteHome(probe.home)
+                remote.note(probe)
                 guard probe.running else {
                     return self.failed("dino isn't running on \(remote.host). Open dino there, or run `dino ping` there.", remote)
                 }
