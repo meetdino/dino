@@ -151,8 +151,9 @@ final class Updates: ObservableObject {
 
     /// dinod is from another build than this app's, or runs outside its launch agent
     /// (`checkDaemonVersion`). `replaced`: it runs this app's own dino, as that was before;
-    /// `outdated`: from another build. What the app does then, once a launch, is `opening`'s.
-    func daemonMismatch(_ mismatch: Bool, replaced: Bool, outdated: Bool, version: String) {
+    /// `outdated`: from another build; `handsOver`: what its reply just said (`Updates.handsOver`).
+    /// What the app does then, once a launch, is `opening`'s.
+    func daemonMismatch(_ mismatch: Bool, replaced: Bool, outdated: Bool, handsOver: Int?, version: String) {
         guard mismatch else {
             if pending?.local == .daemon { pending = nil }
             restartOnceSessionsKnown = false
@@ -160,7 +161,10 @@ final class Updates: ObservableObject {
         }
         if pending == nil { pending = Pending(version: version, whenIdle: false, install: nil, local: .daemon) }
         guard !tookDaemonAlong, let model, !model.restartingDaemon else { return }
-        switch Updates.opening(replaced: replaced, outdated: outdated, running: model.daemonHandsOver, incoming: .known(Updates.bundledHandover)) {
+        let opening = Updates.opening(replaced: replaced, outdated: outdated, running: handsOver, incoming: .known(Updates.bundledHandover))
+        Updates.note("opening on dinod from another build (replaced: \(replaced), outdated: \(outdated))", running: .handsOver(handsOver),
+                     incoming: .known(Updates.bundledHandover), working: model.sessionsKnown ? !model.nothingWorking : nil, outcome: "\(opening)")
+        switch opening {
         case .along:
             tookDaemonAlong = true
             if pending?.local == .daemon { pending = nil }
@@ -189,7 +193,7 @@ final class Updates: ObservableObject {
 
     private func restart(_ local: Local, ask: Bool) {
         guard let model else { return }
-        if ask, !model.daemonDown, !model.restartIsQuiet(into: incoming(local, model)) {
+        if ask, !model.daemonDown, !quiet("Restart to Update (\(local))", model, said: Updates.ask(), local: local) {
             switch askToRestart("Restart dino to update?", impact: RestartImpact(model)) {
             case .now: break
             case .whenIdle:
@@ -217,6 +221,69 @@ final class Updates: ObservableObject {
         case known(Int?)
         /// It isn't on this Mac to ask: an update Sparkle puts in place once dino has quit.
         case unknown
+
+        var description: String {
+            switch self {
+            case .known(let form): form.map(String.init) ?? "none"
+            case .unknown: "unknown (not on this Mac yet)"
+            }
+        }
+    }
+
+    /// What dinod says about handing its sessions over, asked the moment a restart or a stop is
+    /// decided (`ask`).
+    enum Said: Equatable {
+        /// The form it hands them over in; nil when it can't, or runs outside this app's agent and
+        /// has to stop to start under it (`handsOver`).
+        case handsOver(Int?)
+        /// No answer in time: hung, busy or gone. Nothing it would keep is taken as kept (dino
+        /// asks first), nor is it stopped for it (`stopsAtQuit`).
+        case nothing
+
+        var form: Int? { if case .handsOver(let form) = self { form } else { nil } }
+
+        var description: String {
+            switch self {
+            case .handsOver(let form): form.map(String.init) ?? "none"
+            case .nothing: "no answer"
+            }
+        }
+    }
+
+    /// The form dinod hands its sessions over in, from its `version` reply, as far as this app can
+    /// have it become another dino in place: none for one outside this app's agent as launchd has
+    /// it (`DinodAgent.keeps`), which has to stop to start under it.
+    nonisolated static func handsOver(_ reply: Response) -> Int? {
+        DinodAgent.keeps(runningUnder: reply.launchd) ? reply.handover : nil
+    }
+
+    /// dinod asked now, on a connection of its own, rather than what it said when the app
+    /// connected, which can be hours old (or missing, where that answer didn't come). Two seconds
+    /// at most: a dinod that's hung or busy can't hang quitting, and has said nothing.
+    nonisolated static func ask(dinodAt path: String = DinoEnvironment.socketPath, within seconds: Double = 2) -> Said {
+        guard let conn = try? DinoConnection(path: path) else { return .nothing }
+        conn.timeout(seconds)
+        guard let reply = try? conn.request(["type": "version"]), reply.type == "version" else { return .nothing }
+        return .handsOver(handsOver(reply))
+    }
+
+    /// One line in the app's log for each decision about restarting or stopping dinod, with what
+    /// it was decided from (`log show --predicate 'process == "Dino"'`). `running`: nil where
+    /// dinod wasn't asked, as nothing it says changes the outcome; `working`: nil until dinod has
+    /// said what runs.
+    nonisolated static func note(_ decision: String, running: Said?, incoming: Incoming, working: Bool?, outcome: String) {
+        let line = "dino update: \(decision): dinod hands over \(running?.description ?? "(not asked)"), "
+            + "incoming dino takes \(incoming.description), working: \(working.map { $0 ? "yes" : "no" } ?? "not known yet") -> \(outcome)"
+        NSLog("%@", line as NSString)
+    }
+
+    /// Whether restarting dinod into the dino `local` names cuts nothing off, from what dinod says
+    /// (`said`), and the line in the log that says so.
+    private func quiet(_ decision: String, _ model: DinoModel, said: Said, local: Local?) -> Bool {
+        let into = incoming(local, said)
+        let quiet = model.restartIsQuiet(running: said.form, into: into)
+        Updates.note(decision, running: said, incoming: into, working: !model.nothingWorking, outcome: quiet ? "quiet, not asked" : "asks")
+        return quiet
     }
 
     /// The sessions run on through dinod's restart into the incoming dino: dinod hands them over
@@ -259,15 +326,17 @@ final class Updates: ObservableObject {
     /// dinod is stopped as dino quits for the update, and the new dino starts it: one that hands
     /// nothing over, and one whose sessions the incoming dino is known not to take. One left
     /// running becomes the new dino, or is stopped and started by it then (it wasn't known).
-    nonisolated static func stopsAtQuit(running: Int?, incoming: Incoming) -> Bool {
-        running == nil || (incoming != .unknown && !keepsSessions(running: running, incoming: incoming))
+    /// One that didn't answer is left too: the new dino asks it again, and decides then.
+    nonisolated static func stopsAtQuit(running: Said, incoming: Incoming) -> Bool {
+        guard case .handsOver(let form) = running else { return false }
+        return form == nil || (incoming != .unknown && !keepsSessions(running: form, incoming: incoming))
     }
 
     /// What dinod is to become: this app's dino, the dino of the build waiting beside this app
     /// (or in its place already), or what Sparkle has downloaded. Asked only of a dinod that
     /// hands its sessions over: for another the answer changes nothing.
-    private func incoming(_ local: Local?, _ model: DinoModel) -> Incoming {
-        guard model.daemonHandsOver != nil, let local else { return .unknown }
+    private func incoming(_ local: Local?, _ running: Said) -> Incoming {
+        guard running.form != nil, let local else { return .unknown }
         switch local {
         case .daemon:
             return .known(Updates.bundledHandover)
@@ -347,7 +416,12 @@ final class Updates: ObservableObject {
     /// "Install and Relaunch" was clicked: with nothing to cut off, go ahead; otherwise say what
     /// restarting would interrupt, and install now, once it's quiet, or when dino quits.
     fileprivate func shouldPostpone(_ item: SUAppcastItem, install: @escaping () -> Void) -> Bool {
-        guard let model, !model.daemonDown, !model.restartIsQuiet(into: .unknown) else { return false }
+        // What Sparkle installs isn't here to ask what it takes: dinod's answer changes nothing.
+        guard let model, !model.daemonDown else { return false }
+        let quiet = model.restartIsQuiet(running: nil, into: .unknown)
+        Updates.note("Sparkle's Install and Relaunch", running: nil, incoming: .unknown, working: !model.nothingWorking,
+                     outcome: quiet ? "quiet, not asked" : "asks")
+        guard !quiet else { return false }
         switch askToRestart("Restart dino to install \(item.displayVersionString)?", impact: RestartImpact(model)) {
         case .now:
             return false
@@ -426,10 +500,12 @@ final class Updates: ObservableObject {
     func quitForUpdate(_ model: DinoModel) -> Bool? {
         // dinod from another build stays as it is: quitting doesn't stop it otherwise either.
         guard relaunching || (pending != nil && pending?.local != .daemon) else { return nil }
-        let incoming = incoming(relaunching ? (reopens ? .rebuilt : nil) : pending?.local, model)
         let running = !model.daemonDown
+        let said = running ? Updates.ask() : .nothing
+        let local = relaunching ? (reopens ? .rebuilt : nil) : pending?.local
+        let incoming = incoming(local, said)
         // A relaunch was confirmed already (or nothing was working).
-        if !relaunching, running, !QuitChoice.systemIsGoingDown, !model.restartIsQuiet(into: incoming) {
+        if !relaunching, running, !QuitChoice.systemIsGoingDown, !quiet("quitting with an update waiting", model, said: said, local: local) {
             let alert = NSAlert()
             alert.messageText = "Quit and install dino \(pending?.version ?? "")?"
             alert.informativeText = RestartImpact(model).sentence
@@ -437,7 +513,9 @@ final class Updates: ObservableObject {
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return false }
         }
-        let stops = running && Updates.stopsAtQuit(running: model.daemonHandsOver, incoming: incoming)
+        let stops = running && Updates.stopsAtQuit(running: said, incoming: incoming)
+        Updates.note("quitting for the update", running: running ? said : nil, incoming: incoming, working: !model.nothingWorking,
+                     outcome: !running ? "dinod not running" : stops ? "stops dinod" : "leaves dinod running for the new dino")
         if stops { Self.stopDaemon(model) }
         // Sparkle's relaunch needs nothing more: it puts the new app in place and opens it.
         if reopens || !relaunching {
@@ -707,7 +785,7 @@ extension DinoModel {
             let unmanaged = DinodAgent.needsRestart(runningUnder: reply?.launchd, thisBuild: !outdated, tookOver: reply?.took_over == true)
             // Under this app's agent as launchd has it: all it can lack is being this build, which
             // it becomes in place. (Asked here, off the main thread, what this app's dino takes.)
-            let inPlace = DinodAgent.keeps(runningUnder: reply?.launchd)
+            let handsOver = reply.flatMap(Updates.handsOver)
             let own = DinoEnvironment.bundledDino.map(Updates.realPath)
             let replaced = reply?.exe.map(Updates.realPath) == own
             _ = Updates.bundledHandover
@@ -716,8 +794,7 @@ extension DinoModel {
                 self.daemonVersion = running.map { v in reply?.build.map { "\(v) (\($0))" } ?? v } ?? "an older version"
                 self.daemonOutdated = outdated
                 self.daemonUnmanaged = unmanaged
-                self.daemonHandsOver = inPlace ? reply?.handover : nil
-                Updates.shared.daemonMismatch(outdated || unmanaged, replaced: replaced, outdated: outdated, version: Updates.bundledBuild ?? Updates.bundledVersion ?? "")
+                Updates.shared.daemonMismatch(outdated || unmanaged, replaced: replaced, outdated: outdated, handsOver: handsOver, version: Updates.bundledBuild ?? Updates.bundledVersion ?? "")
             }
         }
     }
@@ -732,9 +809,10 @@ extension DinoModel {
         }
     }
 
-    /// Restarting dinod into the `incoming` dino cuts nothing off (`Updates.quiet`).
-    func restartIsQuiet(into incoming: Updates.Incoming) -> Bool {
-        Updates.quiet(running: daemonHandsOver, incoming: incoming, working: !nothingWorking)
+    /// Restarting dinod, which hands its sessions over in the form `running`, into the `incoming`
+    /// dino cuts nothing off (`Updates.quiet`).
+    func restartIsQuiet(running: Int?, into incoming: Updates.Incoming) -> Bool {
+        Updates.quiet(running: running, incoming: incoming, working: !nothingWorking)
     }
 
     /// Restart dinod into the dino this app carries: it becomes that dino in place, its sessions
@@ -743,8 +821,14 @@ extension DinoModel {
     func restartDaemon() {
         guard !restartingDaemon else { return }
         restartingDaemon = true
-        let keeps = Updates.keepsSessions(running: daemonHandsOver, incoming: .known(Updates.bundledHandover))
+        let working = !nothingWorking
         Task.detached {
+            // What dinod says now. One that doesn't answer is asked to become this dino all the
+            // same, which it decides itself: never stopped where it might have kept its sessions.
+            let said = Updates.ask()
+            let keeps = said == .nothing || Updates.keepsSessions(running: said.form, incoming: .known(Updates.bundledHandover))
+            Updates.note("restarting dinod into this app's dino", running: said, incoming: .known(Updates.bundledHandover), working: working,
+                         outcome: keeps ? "dino restart (in place where it can)" : "stops it, then starts it")
             var stopped = true
             if keeps {
                 // `dino restart --or-stop`: left stopped where it couldn't become this dino.
@@ -769,7 +853,7 @@ extension DinoModel {
                 self.daemonOutdated = still
                 self.daemonUnmanaged = false
                 if still {
-                    Updates.shared.daemonMismatch(true, replaced: false, outdated: true, version: Updates.bundledBuild ?? Updates.bundledVersion ?? "")
+                    Updates.shared.daemonMismatch(true, replaced: false, outdated: true, handsOver: nil, version: Updates.bundledBuild ?? Updates.bundledVersion ?? "")
                 }
             }
         }

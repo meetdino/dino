@@ -42,12 +42,21 @@ final class UpdateRestartTests: XCTestCase {
     /// its sessions run on, and when the new dino isn't there to ask (it decides: `dino restart`
     /// keeps them or stops and starts). Stopped, as before dinod could hand over, otherwise.
     func testDinodIsStoppedAtQuitUnlessTheNewDinoMayTakeItAlong() {
-        XCTAssertFalse(Updates.stopsAtQuit(running: 1, incoming: .known(1)))
-        XCTAssertFalse(Updates.stopsAtQuit(running: 1, incoming: .unknown))
-        XCTAssertTrue(Updates.stopsAtQuit(running: 1, incoming: .known(2)))
-        XCTAssertTrue(Updates.stopsAtQuit(running: 1, incoming: .known(nil)))
-        XCTAssertTrue(Updates.stopsAtQuit(running: nil, incoming: .known(1)))
-        XCTAssertTrue(Updates.stopsAtQuit(running: nil, incoming: .unknown))
+        XCTAssertFalse(Updates.stopsAtQuit(running: .handsOver(1), incoming: .known(1)))
+        XCTAssertFalse(Updates.stopsAtQuit(running: .handsOver(1), incoming: .unknown))
+        XCTAssertTrue(Updates.stopsAtQuit(running: .handsOver(1), incoming: .known(2)))
+        XCTAssertTrue(Updates.stopsAtQuit(running: .handsOver(1), incoming: .known(nil)))
+        XCTAssertTrue(Updates.stopsAtQuit(running: .handsOver(nil), incoming: .known(1)))
+        XCTAssertTrue(Updates.stopsAtQuit(running: .handsOver(nil), incoming: .unknown))
+    }
+
+    /// A dinod that didn't answer as dino quit is never stopped for it, whatever the incoming dino
+    /// takes: the new dino asks it again. Asking first, it counts as one that can't hand over.
+    func testADinodThatDidNotAnswerIsLeftRunningAndAskedAbout() {
+        for incoming in [.known(1), .known(2), .known(nil), .unknown] as [Updates.Incoming] {
+            XCTAssertFalse(Updates.stopsAtQuit(running: .nothing, incoming: incoming))
+            XCTAssertFalse(Updates.quiet(running: Updates.Said.nothing.form, incoming: incoming, working: true))
+        }
     }
 
     /// The app, opening, takes dinod along unasked only when dinod is its own from before the
@@ -96,7 +105,82 @@ final class UpdateRestartTests: XCTestCase {
         XCTAssertEqual(reply.launchd, "dev.dino.app.dinod-host")
         // The restart that asked and stopped everything, decided from this reply: quiet, kept.
         XCTAssertTrue(Updates.quiet(running: reply.handover, incoming: .known(1), working: true))
-        XCTAssertFalse(Updates.stopsAtQuit(running: reply.handover, incoming: .known(1)))
+        XCTAssertFalse(Updates.stopsAtQuit(running: .handsOver(reply.handover), incoming: .known(1)))
+    }
+
+    /// dinod is asked the moment a restart or a stop is decided, on a connection of its own: what
+    /// it says then, and nothing, within the time given, from one that doesn't answer or isn't there.
+    func testDinodIsAskedNowAndOneThatDoesNotAnswerSaysNothing() throws {
+        let dir = URL(fileURLWithPath: "/tmp").appendingPathComponent("dino-ask-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let reply = #"{"type":"version","dino":"0.1.14","installed":null,"launchd":"dev.dino.app.dinod-host","build":"69ea54d8a","exe":"/x","handover":1}"#
+        let answers = try FakeDinod(at: dir.appendingPathComponent("a.sock").path, reply: reply)
+        defer { answers.stop() }
+        XCTAssertEqual(Updates.ask(dinodAt: answers.path, within: 2), .handsOver(1))
+        // An older dinod, which doesn't say: it can't hand over.
+        let older = try FakeDinod(at: dir.appendingPathComponent("o.sock").path, reply: #"{"type":"version","dino":"0.1.9","installed":null}"#)
+        defer { older.stop() }
+        XCTAssertEqual(Updates.ask(dinodAt: older.path, within: 2), .handsOver(nil))
+        // Hung: it takes the connection and never answers.
+        let hung = try FakeDinod(at: dir.appendingPathComponent("h.sock").path, reply: nil)
+        defer { hung.stop() }
+        let asked = Date()
+        XCTAssertEqual(Updates.ask(dinodAt: hung.path, within: 0.5), .nothing)
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 3)
+        XCTAssertEqual(Updates.ask(dinodAt: dir.appendingPathComponent("none.sock").path, within: 0.5), .nothing)
+    }
+
+    /// A socket that answers each request with `reply` as dinod frames it, or, with none, takes
+    /// the connection and says nothing.
+    private final class FakeDinod: @unchecked Sendable {
+        let path: String
+        private let fd: Int32
+        private var held: [Int32] = []
+        private let lock = NSLock()
+
+        init(at path: String, reply: String?) throws {
+            self.path = path
+            fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            withUnsafeMutableBytes(of: &addr.sun_path) { dst in
+                Array(path.utf8CString).withUnsafeBytes { dst.copyMemory(from: $0) }
+            }
+            let bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            }
+            guard bound == 0, Darwin.listen(fd, 4) == 0 else { throw DinoError.socket("can't listen at \(path)") }
+            let fd = fd
+            Thread.detachNewThread { [self] in
+                while true {
+                    let c = Darwin.accept(fd, nil, nil)
+                    guard c >= 0 else { return }
+                    lock.lock(); held.append(c); lock.unlock()
+                    guard let reply else { continue }
+                    var head = [UInt8](repeating: 0, count: 5)
+                    guard read(c, &head, 5) == 5 else { continue }
+                    let n = Int(head[1]) << 24 | Int(head[2]) << 16 | Int(head[3]) << 8 | Int(head[4])
+                    var body = [UInt8](repeating: 0, count: n)
+                    var got = 0
+                    while got < n {
+                        let r = body.withUnsafeMutableBytes { read(c, $0.baseAddress! + got, n - got) }
+                        guard r > 0 else { break }
+                        got += r
+                    }
+                    let payload = Array(reply.utf8)
+                    let len = UInt32(payload.count)
+                    let frame = [0, UInt8(len >> 24), UInt8(len >> 16 & 0xff), UInt8(len >> 8 & 0xff), UInt8(len & 0xff)] + payload
+                    _ = frame.withUnsafeBytes { write(c, $0.baseAddress!, frame.count) }
+                }
+            }
+        }
+
+        func stop() {
+            close(fd)
+            lock.lock(); held.forEach { close($0) }; lock.unlock()
+            unlink(path)
+        }
     }
 
     // MARK: Once the app has quit
