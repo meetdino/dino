@@ -111,6 +111,45 @@ NATIVE = [
      "MIT AND BSD-2-Clause AND Zlib", [("Sparkle's license", "native/sparkle.txt")], None),
 ]
 
+# dino-whatsapp, dino's WhatsApp bridge (whatsapp/, docs/whatsapp.md), a program of its own that
+# dino doesn't link: the Go modules `go list -deps .` in whatsapp/ finds linked into it, at the
+# versions whatsapp/go.mod requires, each with the license files it carries (copied to
+# packaging/licenses/go/). When go.mod changes, the check fails until GO says the same modules and
+# versions. go.mau.fi/libsignal is GPL-3.0, so dino-whatsapp as a whole is under the GPL-3.0 too.
+GO_LICENSE = [("BSD 3-Clause License (The Go Authors)", "go/go.txt"), ("Go's patent grant", "go/go-patents.txt")]
+GO = [
+    ("filippo.io/edwards25519", "v1.2.0", "BSD-3-Clause", [("BSD 3-Clause License", "go/edwards25519.txt")]),
+    ("github.com/beeper/argo-go", "v1.1.2", "MIT", [("MIT License", "go/argo-go.txt")]),
+    ("github.com/coder/websocket", "v1.8.16", "ISC", [("ISC License", "go/websocket.txt")]),
+    ("github.com/elliotchance/orderedmap/v3", "v3.1.0", "MIT", [("MIT License", "go/orderedmap.txt")]),
+    ("github.com/google/uuid", "v1.6.0", "BSD-3-Clause", [("BSD 3-Clause License", "go/uuid.txt")]),
+    ("github.com/mattn/go-colorable", "v0.1.14", "MIT", [("MIT License", "go/go-colorable.txt")]),
+    ("github.com/mattn/go-isatty", "v0.0.20", "MIT", [("MIT License", "go/go-isatty.txt")]),
+    ("github.com/mattn/go-sqlite3", "v1.14.55", "MIT", [("MIT License", "go/go-sqlite3.txt")]),
+    ("github.com/mdp/qrterminal/v3", "v3.2.1", "MIT", [("MIT License", "go/qrterminal.txt")]),
+    ("github.com/petermattis/goid", "v0.0.0-20261216001037-62aa10022a66", "Apache-2.0",
+     [("Apache License 2.0", "go/goid.txt")]),
+    ("github.com/rs/zerolog", "v1.35.1", "MIT", [("MIT License", "go/zerolog.txt")]),
+    ("github.com/vektah/gqlparser/v2", "v2.5.27", "MIT", [("MIT License", "go/gqlparser.txt")]),
+    ("go.mau.fi/libsignal", "v0.2.3", "GPL-3.0", [("GNU General Public License 3.0", "go/libsignal.txt")]),
+    ("go.mau.fi/util", "v0.12.0", "MPL-2.0", [("Mozilla Public License 2.0", "go/mau-util.txt")]),
+    ("go.mau.fi/whatsmeow", "v0.0.0-20261222190848-64f7de68a738", "MPL-2.0",
+     [("Mozilla Public License 2.0", "go/whatsmeow.txt")]),
+    ("golang.org/x/crypto", "v0.62.0", "BSD-3-Clause", GO_LICENSE),
+    ("golang.org/x/exp", "v0.0.0-20261214193729-c46b427933ef", "BSD-3-Clause", GO_LICENSE),
+    ("golang.org/x/net", "v0.65.0", "BSD-3-Clause", GO_LICENSE),
+    ("golang.org/x/sync", "v0.25.0", "BSD-3-Clause", GO_LICENSE),
+    ("golang.org/x/sys", "v0.51.0", "BSD-3-Clause", GO_LICENSE),
+    ("golang.org/x/term", "v0.49.0", "BSD-3-Clause", GO_LICENSE),
+    ("golang.org/x/text", "v0.45.0", "BSD-3-Clause", GO_LICENSE),
+    ("google.golang.org/protobuf", "v1.36.12", "BSD-3-Clause",
+     [("BSD 3-Clause License", "go/protobuf.txt"), ("Go's patent grant", "go/go-patents.txt")]),
+    ("rsc.io/qr", "v0.2.0", "BSD-3-Clause", [("BSD 3-Clause License", "go/qr.txt")]),
+]
+# The SQLite go-sqlite3 compiles in (its sqlite3-binding.c says the version).
+GO_SQLITE = "3.55.0"
+
+
 # Libraries libghostty.a carries, or Ghostty can build in, that the app doesn't link today: if one
 # of these shows up in the app, it needs an entry in NATIVE first (--binary fails until it has one).
 UNLISTED = {
@@ -143,6 +182,17 @@ def check_packages():
     if locked != [LIBSQLITE3_SYS[0]]:
         fail(f"Cargo.lock has libsqlite3-sys {locked}, but NATIVE's SQLite is {LIBSQLITE3_SYS[0]}'s: "
              "update LIBSQLITE3_SYS with the SQLite version its sqlite3/sqlite3.h says")
+
+
+def check_go():
+    text = read(os.path.join(ROOT, "whatsapp", "go.mod"))
+    required = dict(re.findall(r"^\s*(?:require\s+)?([a-z0-9.-]+\.[a-z]+/\S*)\s+(v\S+)", text, re.M))
+    listed = {m: v for m, v, *_ in GO}
+    if required != listed:
+        fail(f"whatsapp/go.mod requires {sorted(set(required.items()) - set(listed.items()))} and not "
+             f"{sorted(set(listed.items()) - set(required.items()))}, as GO lists: check what "
+             "`go list -deps .` in whatsapp/ links and each module's license, then update GO and "
+             "packaging/licenses/go/")
 
 
 def cargo_about():
@@ -222,6 +272,21 @@ def render(about):
                 continue
             use(lic["name"], lic["text"], f"{u['crate']['name']} {u['crate']['version']}")
 
+    out += ["", f"## Go modules in dino-whatsapp ({len(GO)})", "",
+            "dino-whatsapp is dino's WhatsApp bridge, a program of its own built from whatsapp/ in this",
+            "repository (docs/whatsapp.md). go.mau.fi/libsignal is under the GPL-3.0, so dino-whatsapp as a",
+            "whole is too; its source is whatsapp/, at the address above.", "",
+            "- Go's standard library and runtime, BSD-3-Clause. https://go.dev",
+            f"- SQLite {GO_SQLITE}, blessing (public domain). https://sqlite.org",
+            "  Compiled in by go-sqlite3."]
+    for text_name, path in GO_LICENSE:
+        use(text_name, read(os.path.join(LICENSES, path)), "Go's standard library and runtime")
+    use("SQLite's public domain dedication", read(os.path.join(LICENSES, "native/sqlite.txt")), f"SQLite {GO_SQLITE}")
+    for module, version, spdx, files in GO:
+        out.append(f"- {module} {version}, {spdx}. https://pkg.go.dev/{module}")
+        for text_name, path in files:
+            use(text_name, read(os.path.join(LICENSES, path)), f"{module} {version}")
+
     out += ["", "## License texts", ""]
     for name, text, users in sorted(texts.values(), key=lambda e: (e[0].lower(), e[1])):
         out += [f"### {name}", "", "Used by " + ", ".join(sorted(users, key=str.lower)) + ".", "",
@@ -257,6 +322,7 @@ def main():
         check_binary(args.binary)
         return
     check_packages()
+    check_go()
     about = cargo_about()
     text = render(about)
     if args.check:

@@ -54,6 +54,7 @@ Developer ID, `git config dino.signingIdentity "Developer ID Application: Name (
 | `app/` | Dino.app (Swift, SwiftUI, libghostty) |
 | `scripts/` | Checks, the performance budget, releases |
 | `cloud/` | The account server: sign-in, devices and settings sync (its own workspace, below) |
+| `whatsapp/` | dino-whatsapp, dino on WhatsApp (Go; [docs/whatsapp.md](docs/whatsapp.md)), a client of `dino mcp` |
 
 [ARCHITECTURE.md](ARCHITECTURE.md) explains how they fit, which crate may use which, and which
 interfaces are public contracts (the IPC protocol, the settings schema, the sync protocol): change
@@ -106,6 +107,7 @@ maintainer to approve the run). Each of these has to pass before it merges:
 | `msrv` | `cargo check` of the workspace with the oldest Rust it supports (`rust-version` in `Cargo.toml`), on macOS |
 | `app` | the app's `swift build -c release`, on macOS |
 | `cloud` | `cloud/`'s build, clippy and tests, against Postgres |
+| `whatsapp` | `whatsapp/`'s gofmt, `go vet` and `go test`, its end-to-end test against a dinod built from the tree among them |
 | `dco` | every commit is signed off (below) |
 | `deny` | `cargo deny`: dependencies' licenses and sources, per `deny.toml` |
 

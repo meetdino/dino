@@ -9,6 +9,7 @@ on the machine. This repository holds all of it, the account service included.
 | **dinod** | The daemon that owns sessions and agents, the local proxy, settings, the dino login and sync. | `crates/dino-daemon` |
 | **`dino`** | The command line, a client of dinod. The same binary runs dinod (`dino daemon`). | `crates/dino` |
 | **dino-cloud** | Account, sign-in, settings sync and the account page. Self-hostable. | `cloud/` |
+| **dino-whatsapp** | dino on WhatsApp: a linked WhatsApp device that answers the numbers allowed, through `dino mcp` alone. A program of its own, in Go, not in the app yet. | `whatsapp/` |
 
 ## Crates
 
