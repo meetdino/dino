@@ -129,6 +129,10 @@ starts when a dino command needs it.
 - **Usage across every agent.** Tokens, models, streaks and speed per provider, from dino's proxy
   and each agent's own records, and, on hover in the sidebar, what each session costs your Mac in
   CPU and memory.
+- **From your phone, over WhatsApp.** Message dino on WhatsApp to see your sessions, read an
+  answer or send one a message, and get a message when one finishes or waits on you: it works
+  where only messaging apps get through, like a plane's free Wi‑Fi. It needs a spare number and an
+  unofficial WhatsApp client; see [dino on WhatsApp](docs/whatsapp.md).
 - **Shows when an agent uses your Mac.** When an agent drives your apps or your browser through
   computer use, its session says so, with a Stop button.
 

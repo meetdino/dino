@@ -32,6 +32,7 @@ jobs:
       rust: ${{ steps.paths.outputs.rust }}
       app: ${{ steps.paths.outputs.app }}
       cloud: ${{ steps.paths.outputs.cloud }}
+      whatsapp: ${{ steps.paths.outputs.whatsapp }}
     steps:
       # A pull request checks out its merge with the base, whose first parent is the base.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,6 +62,8 @@ jobs:
           changed "^app/$ci" app
           # cloud/ builds crates/dino-sync, which takes its version from the root Cargo.toml.
           changed "^cloud/|^crates/dino-sync/|^Cargo\.toml\$$ci" cloud
+          # dino-whatsapp reads what `dino mcp` says: a change to dino runs its tests against it too.
+          changed "^whatsapp/|^crates/|^Cargo\.(toml|lock)\$|^rust-toolchain(\.toml)?\$$ci" whatsapp
       # lint.sh checks the Rust formatting too, cloud/'s included, with rust-toolchain.toml's
       # rustfmt (cloud/rust-toolchain.toml names the same version).
       - run: rustup toolchain install --no-self-update
@@ -190,6 +193,42 @@ jobs:
       - name: swift test
         working-directory: app
         run: swift test
+
+  # dino-whatsapp, whatsapp/: gofmt, go vet and its tests, the end-to-end one among them against a
+  # dinod of its own built from this tree.
+  whatsapp:
+    needs: changes
+    if: needs.changes.outputs.whatsapp == 'true'
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: whatsapp/go.mod
+          cache-dependency-path: whatsapp/go.sum
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p dino --bin dino --locked
+      - name: gofmt, go vet, go test
+        working-directory: whatsapp
+        env:
+          DINO_E2E_BIN: ${{ github.workspace }}/target/debug/dino
+          DINO_E2E_DIR: /tmp
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt would change: $unformatted" >&2
+            exit 1
+          fi
+          go vet ./...
+          go test -count=1 -v ./...
 
   cloud:
     needs: changes
