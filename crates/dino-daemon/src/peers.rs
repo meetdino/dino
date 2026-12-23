@@ -600,7 +600,9 @@ pub(crate) fn receiver(d: &Daemon, new: bool) -> anyhow::Result<String> {
     }
     // Opus, Claude's strongest, by its alias, so it follows Claude's newest Opus.
     let controls = dino_core::controls::Controls { mode: Some("ask".into()), model: Some("opus".into()), ..Default::default() };
-    let args = ["--strict-mcp-config", "--tools", ""].map(String::from).to_vec();
+    // Without Claude in Chrome: nobody is at the Mac to answer Claude's first-run question about
+    // it, and its tools are only dino's.
+    let args = ["--strict-mcp-config", "--tools", "", "--no-chrome"].map(String::from).to_vec();
     let id = match spawn(d, Launch { receiver: true, controls, ..Launch::new(&l.short, args, Some(dir.display().to_string())) }) {
         Ok(id) => id,
         Err(e) => {

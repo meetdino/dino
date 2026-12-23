@@ -2982,9 +2982,20 @@ fn setup_prompt(screen: &str) -> Option<&'static str> {
         Some("Finish setting up Claude Code")
     } else if bypass_prompt(screen) {
         Some(BYPASS_PROMPT)
+    } else if chrome_prompt(screen) {
+        Some(CHROME_PROMPT)
     } else {
         None
     }
+}
+
+const CHROME_PROMPT: &str = "Let Claude use your browser?";
+
+/// Claude's question when it finds the Claude in Chrome extension and hasn't been told yet whether
+/// to use it, a session started without `--chrome` or `--no-chrome` (Claude Code 2.1.357): until
+/// it's answered, Claude does nothing.
+fn chrome_prompt(screen: &str) -> bool {
+    screen.to_lowercase().contains("esc to keep browser tools off") && screen.lines().any(|l| l.trim_start_matches(['❯', ' ']).trim_end() == "Yes, use my browser")
 }
 
 const BYPASS_PROMPT: &str = "Accept Bypass Permissions mode?";
@@ -2996,14 +3007,20 @@ fn bypass_prompt(screen: &str) -> bool {
 }
 
 /// What Claude's own screen asks before it can go on (see `setup_prompt`): before its first
-/// hook, or after a finished turn when it was restarted into bypass.
-fn claude_setup(s: &Session, activity: Option<&Activity>) -> Option<&'static str> {
+/// hook, after its SessionStart before any turn (Claude in Chrome), or after a finished turn when
+/// it was restarted into bypass.
+fn claude_setup(s: &Session, st: &SessionStats) -> Option<&'static str> {
     if s.agent_now() != "claude" || s.pane.is_exited() {
         return None;
     }
-    match activity {
+    let bypass = s.launched_controls().mode.as_deref() == Some("bypass");
+    match st.activity {
         None => setup_prompt(&s.pane.text(0)),
-        Some(Activity::Done) if s.launched_controls().mode.as_deref() == Some("bypass") => bypass_prompt(&s.pane.text(0)).then_some(BYPASS_PROMPT),
+        // Its question about Claude in Chrome may come after its SessionStart hook, before any turn.
+        Some(Activity::Done) if bypass || st.turns == 0 => {
+            let screen = s.pane.text(0);
+            if bypass && bypass_prompt(&screen) { Some(BYPASS_PROMPT) } else { (st.turns == 0 && chrome_prompt(&screen)).then_some(CHROME_PROMPT) }
+        }
         Some(_) => None,
     }
 }
@@ -3204,7 +3221,7 @@ fn activity(s: &Session, st: &SessionStats, serving: &[servers::Server]) -> Opti
     // login, its first-run setup, its bypass warning. Shown, so it isn't "idle".
     on_screen(
         s,
-        claude_setup(s, st.activity.as_ref())
+        claude_setup(s, st)
             .map(|what| format!("needs:{what}"))
             .or_else(|| {
                 st.activity.clone().map(|a| match a {
@@ -5395,6 +5412,10 @@ mod tests {
         let bypass = "  WARNING: Claude Code running in Bypass Permissions mode\n\n In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous\n commands.\n\n  ❯ No, exit\n    Yes, I accept\n\n   Enter to confirm · Esc to cancel";
         assert_eq!(setup_prompt(bypass), Some("Accept Bypass Permissions mode?"));
         assert_eq!(setup_prompt("● Claude Code running in Bypass Permissions mode asks \"Yes, I accept\" first"), None);
+        // Its question on finding Claude in Chrome, when started without --chrome or --no-chrome.
+        let chrome = " Claude in Chrome extension detected\n\n Browser actions still go through Claude's regular permission prompts before they run.\n\n ❯ No, keep browser tools off\n   Yes, use my browser\n\n enter to confirm · esc to keep browser tools off";
+        assert_eq!(setup_prompt(chrome), Some("Let Claude use your browser?"));
+        assert_eq!(setup_prompt("⏺ It asks \"Yes, use my browser\" or \"esc to keep browser tools off\"."), None);
         // Pi without a provider, its sign-in, and after it.
         let warned = " Warning: No models available. Use /login to log into a provider via OAuth or API key. See:\n   /x/docs/providers.md\n   /x/docs/models.md\n\n────\n\n────\n/tmp";
         assert_eq!(pi_setup_prompt(warned), Some("Connect a provider: type /login in Pi"));

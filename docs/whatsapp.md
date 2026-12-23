@@ -117,7 +117,8 @@ Mac was asleep) isn't passed to the receiver or carried out: you're told, and ca
   you leave the Mac; dino can't clear it from WhatsApp. Keys that answer a question on its screen
   (a permission prompt, Claude's folder trust) don't count.
 - It can't answer an agent's questions: a permission prompt, or one only on its screen (Claude's
-  folder trust, sign-in or bypass warning, Codex's approvals). A message to an agent asking one
+  folder trust, sign-in, bypass warning or question about Claude in Chrome, Codex's approvals; the
+  receiver is started without Claude in Chrome, so it isn't asked that). A message to an agent asking one
   waits until someone answers it at the Mac: typed in, its Enter would answer with the default.
   An agent in bypass mode never asks for permission.
 - It reads text only: a picture or file with a caption isn't passed on.

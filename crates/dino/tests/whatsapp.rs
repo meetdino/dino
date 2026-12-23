@@ -410,7 +410,7 @@ fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
     assert!(claude_json.contains(&format!("{wa_dir}/receiver")), "{claude_json}");
     let args = std::fs::read_to_string(dir.root.join("home/claude-args.log")).unwrap();
     let mine = args.lines().find(|l| l.contains(&format!("\"DINO_SESSION\":\"{r}\""))).expect("the receiver's arguments");
-    assert!(mine.contains(" --strict-mcp-config --tools '' ") && mine.contains("\"mcp__dino\""), "{mine}");
+    assert!(mine.contains(" --strict-mcp-config --tools '' --no-chrome ") && mine.contains("\"mcp__dino\""), "{mine}");
     dir.wait_idle(&r);
 
     // Another session's agent can't message the one in bypass mode.
