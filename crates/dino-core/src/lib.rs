@@ -34,6 +34,7 @@ pub mod transcript;
 pub mod triggers;
 pub mod trust;
 pub mod usage;
+pub mod whatsapp;
 pub mod worktree;
 
 /// A coding agent (or plain program) dino knows how to launch.

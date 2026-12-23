@@ -1,0 +1,307 @@
+//! dinod keeps `dino whatsapp run` running while a WhatsApp account is linked and it isn't turned
+//! off (`dino whatsapp off`): started with dinod, after a reboot or a crash too, started again a
+//! little later each time it ends by itself, and stopped with dinod. dinod is up whenever the Mac
+//! is (its launch agent starts it at login), so nobody has to start the bot by hand and leave a
+//! shell open for it.
+//!
+//! The bot is dinod's child, in a process group of its own with the whatspipe it runs. Becoming
+//! another dino in place (`handover`), dinod stays its parent: the next dinod is told its id and
+//! waits for it in turn, rather than start a second. One whose dinod crashed sees its parent gone
+//! and ends (`dino_core::whatsapp::OWNER`), so the next dinod's is the only one.
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use dino_core::whatsapp as wa;
+
+/// The bot's process id, 0 for none: what a signal stopping dinod stops too.
+pub(crate) static PID: AtomicI32 = AtomicI32::new(0);
+
+static KEPT: Mutex<Kept> = Mutex::new(Kept { pid: None, since: None, stopping: false, ended: None, backoff: FIRST, next: None, held: None, frozen: false });
+
+/// How long after it ends by itself it's started again: twice as long each time it ends within
+/// `STEADY`, up to `LAST`.
+const FIRST: Duration = Duration::from_secs(1);
+const LAST: Duration = Duration::from_secs(60);
+const STEADY: Duration = Duration::from_secs(60);
+/// The bot's log is kept under this, the part before it in `bot.log.1`.
+const LOG_CAP: u64 = 1 << 20;
+
+struct Kept {
+    pid: Option<u32>,
+    since: Option<Instant>,
+    /// Asked to stop: its end isn't a reason to start it again.
+    stopping: bool,
+    /// How its last run ended, if that's why it isn't running.
+    ended: Option<String>,
+    backoff: Duration,
+    /// Not started again before this.
+    next: Option<Instant>,
+    /// It said no account is linked, when the device store was as this says: not started again
+    /// until that changes (linked again) or it's turned on.
+    held: Option<Option<SystemTime>>,
+    /// dinod is ending or becoming another dino: nothing more started.
+    frozen: bool,
+}
+
+/// From dinod's start: the bot the dinod before it in this process ran, waited for as this one's,
+/// and a look every second at whether it should run.
+pub(crate) fn keep(handed: Option<u32>) {
+    if let Some(pid) = handed {
+        let mut k = KEPT.lock().unwrap();
+        k.pid = Some(pid);
+        k.since = Some(Instant::now());
+        PID.store(pid as i32, Ordering::SeqCst);
+        drop(k);
+        wait(pid);
+    }
+    std::thread::spawn(|| {
+        loop {
+            look();
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+/// Start it if it should run and doesn't, stop it if it runs and shouldn't.
+pub(crate) fn look() {
+    let dir = wa::dir();
+    let want = wa::linked(&dir) && !wa::off_mark(&dir).exists();
+    let mut k = KEPT.lock().unwrap();
+    if k.frozen {
+        return;
+    }
+    cap_log(&dir);
+    if let Some(pid) = k.pid {
+        if !want && !k.stopping {
+            k.stopping = true;
+            stop(pid);
+        }
+        return;
+    }
+    if !want {
+        return;
+    }
+    if let Some(stamp) = k.held {
+        if wa::store_changed(&dir) == stamp {
+            return;
+        }
+        k.held = None;
+    }
+    if k.next.is_some_and(|t| Instant::now() < t) {
+        return;
+    }
+    start(&dir, &mut k);
+}
+
+fn start(dir: &Path, k: &mut Kept) {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+    let exe = crate::EXE.get().cloned().flatten().map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok());
+    let log = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(wa::log(dir));
+    let started = match (exe, log) {
+        (Some(exe), Ok(mut log)) => {
+            let _ = std::io::Write::write_all(&mut log, format!("{} dinod starting dino whatsapp run\n", crate::stamp()).as_bytes());
+            let err = log.try_clone();
+            err.and_then(|err| {
+                std::process::Command::new(exe)
+                    .args(["whatsapp", "run"])
+                    .env(wa::OWNER, std::process::id().to_string())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(log)
+                    .stderr(err)
+                    // Its whatspipe with it: stopped together.
+                    .process_group(0)
+                    .spawn()
+            })
+        }
+        (None, _) => Err(std::io::Error::other("dinod doesn't know where its dino is")),
+        (_, Err(e)) => Err(e),
+    };
+    match started {
+        Ok(child) => {
+            let pid = child.id();
+            k.pid = Some(pid);
+            k.since = Some(Instant::now());
+            k.ended = None;
+            PID.store(pid as i32, Ordering::SeqCst);
+            wait(pid);
+        }
+        Err(e) => {
+            k.ended = Some(format!("it couldn't be started: {e}"));
+            again(k);
+        }
+    }
+}
+
+/// Once it ends: why, and when it's started again, if it is.
+fn wait(pid: u32) {
+    std::thread::spawn(move || {
+        let mut status = 0;
+        // SAFETY: a child of this process that only this waits for.
+        let code = loop {
+            let r = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+            if r == pid as libc::pid_t {
+                break if libc::WIFEXITED(status) { Some(libc::WEXITSTATUS(status)) } else { None };
+            }
+            if r < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break Some(-1);
+            }
+        };
+        let mut k = KEPT.lock().unwrap();
+        if k.pid != Some(pid) {
+            return;
+        }
+        k.pid = None;
+        PID.store(0, Ordering::SeqCst);
+        if std::mem::take(&mut k.stopping) {
+            return;
+        }
+        let ran = k.since.map(|t| t.elapsed()).unwrap_or_default();
+        match code {
+            Some(wa::NOT_LINKED | wa::UNLINKED) => {
+                k.ended =
+                    Some(if code == Some(wa::UNLINKED) { "WhatsApp unlinked it; `dino whatsapp link` links it again" } else { "no WhatsApp account is linked; `dino whatsapp link` links one" }.into());
+                k.held = Some(wa::store_changed(&wa::dir()));
+                k.backoff = FIRST;
+                return;
+            }
+            Some(wa::ANOTHER) => k.ended = Some("another `dino whatsapp run` is running; dino takes over once it stops".into()),
+            Some(c) => k.ended = Some(format!("it exited (code {c}); see the log")),
+            None => k.ended = Some(format!("it was stopped by signal {}", if libc::WIFSIGNALED(status) { libc::WTERMSIG(status) } else { 0 })),
+        }
+        if ran > STEADY {
+            k.backoff = FIRST;
+        }
+        again(&mut k);
+    });
+}
+
+fn again(k: &mut Kept) {
+    k.next = Some(Instant::now() + k.backoff);
+    k.backoff = (k.backoff * 2).min(LAST);
+}
+
+/// SIGTERM to it and its whatspipe, SIGKILL if they're still there a few seconds later.
+fn stop(pid: u32) {
+    // SAFETY: signals to the process group the bot leads.
+    unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        if KEPT.lock().unwrap().pid == Some(pid) {
+            // SAFETY: as above; it's still this process's child, so the id is still its.
+            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+        }
+    });
+}
+
+/// dinod stops: so does the bot, waited for a few seconds.
+pub(crate) fn stop_for_good() {
+    let pid = {
+        let mut k = KEPT.lock().unwrap();
+        k.frozen = true;
+        k.stopping = true;
+        k.pid
+    };
+    let Some(pid) = pid else { return };
+    stop(pid);
+    let until = Instant::now() + Duration::from_secs(4);
+    while KEPT.lock().unwrap().pid == Some(pid) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// dinod is about to become another dino: the bot that one is to wait for, nothing started meanwhile.
+pub(crate) fn hand_over() -> Option<u32> {
+    let mut k = KEPT.lock().unwrap();
+    k.frozen = true;
+    k.pid
+}
+
+/// It didn't: this dinod goes on keeping it.
+pub(crate) fn kept_on() {
+    KEPT.lock().unwrap().frozen = false;
+}
+
+/// `dino whatsapp on`/`off` (`on`), else only how it is: on or off, running or why not.
+pub(crate) fn status(on: Option<bool>) -> anyhow::Result<String> {
+    let dir = wa::dir();
+    if let Some(on) = on {
+        std::fs::create_dir_all(&dir)?;
+        let mark = wa::off_mark(&dir);
+        if on {
+            match std::fs::remove_file(&mark) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            let mut k = KEPT.lock().unwrap();
+            // Tried again now, whatever it said last.
+            (k.held, k.next, k.backoff) = (None, None, FIRST);
+        } else {
+            std::fs::write(&mark, b"")?;
+        }
+        look();
+        if !on {
+            let until = Instant::now() + Duration::from_secs(5);
+            while KEPT.lock().unwrap().pid.is_some() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let k = KEPT.lock().unwrap();
+    let log = wa::log(&dir);
+    Ok(if !wa::linked(&dir) {
+        "WhatsApp isn't linked: `dino whatsapp link` links it, and dino keeps it running from then on.".into()
+    } else if wa::off_mark(&dir).exists() {
+        match k.pid {
+            Some(pid) => format!("Off, stopping (process {pid})."),
+            None => "Off: dino doesn't run it. `dino whatsapp on` keeps it running.".into(),
+        }
+    } else if let Some(pid) = k.pid {
+        let mins = k.since.map_or(0, |t| t.elapsed().as_secs() / 60);
+        format!("On: running (process {pid}, for {mins} min), kept running by dino. Its log: {}", log.display())
+    } else {
+        let why = k.ended.clone().unwrap_or_else(|| "it's starting".into());
+        let when = match k.next {
+            Some(t) if k.held.is_none() && t > Instant::now() => format!(" Starting it again in {} s.", (t - Instant::now()).as_secs().max(1)),
+            _ => String::new(),
+        };
+        format!("On, not running: {why}.{when} Its log: {}", log.display())
+    })
+}
+
+/// The log kept under `LOG_CAP`: what's before goes to `bot.log.1`. The bot writes on at the end
+/// (it appends), so it's cut where it is rather than moved.
+fn cap_log(dir: &Path) {
+    let log = wa::log(dir);
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > LOG_CAP) {
+        let _ = std::fs::copy(&log, log.with_extension("log.1"));
+        let _ = std::fs::OpenOptions::new().write(true).open(&log).and_then(|f| f.set_len(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_is_kept_under_its_cap() {
+        let dir = std::env::temp_dir().join(format!("dino-wa-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = wa::log(&dir);
+        std::fs::write(&log, "small\n").unwrap();
+        cap_log(&dir);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "small\n");
+        // The bot appends, as it does through the descriptor it was given.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut f, &vec![b'x'; LOG_CAP as usize]).unwrap();
+        cap_log(&dir);
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(log.with_extension("log.1")).unwrap().len(), LOG_CAP + 6);
+        std::io::Write::write_all(&mut f, b"after\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "after\n", "written at its new end");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

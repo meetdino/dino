@@ -37,9 +37,17 @@ dino itself tells you when another session is done or needs you.
 2. On the Mac, `dino whatsapp link`, and on the spare number's phone, open WhatsApp → Settings →
    Linked devices → Link a device, and scan the code it shows.
 3. `dino whatsapp allow +4712345678`, with your own number, in international form.
-4. `dino whatsapp run`, and leave it running (Ctrl-C stops it). It doesn't start dino: dino has
-   to be running too, as it is while the app is open or a dino command has started it. One runs at
-   a time: a second says the first is running and stops.
+4. That's all: once WhatsApp is linked, dino runs `dino whatsapp run` itself and keeps it
+   running for as long as dino runs (it starts at login): after the Mac restarts, after dino
+   crashes or updates, and a little later each time it stops by itself (up to a minute). Nothing
+   needs a shell left open, and dino adds nothing to launchd for it.
+
+`dino whatsapp` (or `dino whatsapp status`) says whether dino keeps it running and how it is.
+`dino whatsapp off` stops it and keeps it stopped, across restarts too, until `dino whatsapp on`.
+It isn't started again after WhatsApp unlinks it, until it's linked again. What it says, its
+errors included, goes to `whatsapp/bot.log` in dino's folder, kept under a megabyte (the part
+before in `bot.log.1`). You can still run `dino whatsapp run` yourself, in a shell, with dino's
+turned off; one runs at a time, and dino's waits while yours runs. `/status` says which it is.
 
 What whatspipe keeps (the linked account's keys and the numbers allowed) is in `whatsapp/` in dino's
 folder (`~/.config/dino`, or `DINO_HOME`), private to you. `dino whatsapp allowed` lists the

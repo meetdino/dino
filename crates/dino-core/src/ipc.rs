@@ -613,6 +613,12 @@ pub enum Request {
         #[serde(default)]
         from: Option<String>,
     },
+    /// Whether dinod keeps `dino whatsapp run` running, and how it is (`Text`); with `on`, turned
+    /// on or off first (kept, across restarts).
+    WhatsApp {
+        #[serde(default)]
+        on: Option<bool>,
+    },
     /// Drop the messages queued for session `id` (`Cancelled`).
     CancelQueued {
         id: String,

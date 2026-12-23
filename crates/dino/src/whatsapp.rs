@@ -24,11 +24,15 @@ use serde_json::{Value, json};
 
 use crate::client::Control;
 use crate::mcp::{self, Match};
+use dino_core::whatsapp as wa;
 
-pub const USAGE: &str = "Usage: dino whatsapp link | allow <number> | disallow <number> | allowed | unlink | run
+pub const USAGE: &str = "Usage: dino whatsapp [status] | on | off | link | allow <number> | disallow <number> | allowed | unlink | run
 
-Talk to your agents from WhatsApp, through a spare number linked to dino.
+Talk to your agents from WhatsApp, through a spare number linked to dino. While it's linked, dino
+keeps it running (`dino whatsapp run`), after a restart of the Mac or dino too, until turned off.
 
+  status             whether dino keeps it running, and how it is (also with no command)
+  on, off            keep it running, or stop it and don't (kept across restarts)
   link               link the spare number: scan the code with its phone (WhatsApp → Linked devices)
   allow <number>     let that number use it, in international form (+4712345678): your own
   disallow <number>  stop letting it
@@ -36,7 +40,7 @@ Talk to your agents from WhatsApp, through a spare number linked to dino.
   unlink             unlink the spare number from dino
   run                pass the allowed numbers' messages to the receiver, a Claude session that
                      checks on and messages your other sessions, and tell them when one is done
-                     or needs them, until stopped (Ctrl-C)
+                     or needs them, until stopped (Ctrl-C); what dino runs while it's on
 
 On WhatsApp, send `/help` for what it answers. It needs whatspipe (`go install
 github.com/larstalian/whatspipe@latest`, or DINO_WHATSPIPE set to where it is). What to know before
@@ -68,6 +72,9 @@ const LIST_MAX: usize = 40;
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("run") => serve(),
+        None | Some("status") => keeping(None),
+        Some("on") => keeping(Some(true)),
+        Some("off") => keeping(Some(false)),
         Some("link" | "allow" | "disallow" | "allowed" | "unlink") => {
             let status = Command::new(whatspipe()?).arg("--dir").arg(dir()).args(args).status()?;
             // Unlinked: the receiver speaks for nobody any more (if dinod is running; it's told
@@ -83,7 +90,70 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
 
 /// whatspipe's folder for dino: the linked account's keys and the numbers allowed.
 fn dir() -> PathBuf {
-    dino_core::config_dir().join("whatsapp")
+    wa::dir()
+}
+
+/// `dino whatsapp on`/`off`/`status`: dinod keeps the bot running; with dinod not running, only
+/// what it'll do once it is.
+fn keeping(on: Option<bool>) -> anyhow::Result<()> {
+    match Dinod::default().ask(&Request::WhatsApp { on }) {
+        Ok(Response::Text { text }) => println!("{text}"),
+        Ok(_) => anyhow::bail!("dinod gave an answer this dino doesn't know"),
+        Err(Error::Said(why)) => anyhow::bail!("{why}"),
+        Err(Error::Down) => {
+            let dir = dir();
+            let mark = wa::off_mark(&dir);
+            match on {
+                Some(true) => {
+                    if let Err(e) = std::fs::remove_file(&mark)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(e.into());
+                    }
+                }
+                Some(false) => {
+                    std::fs::create_dir_all(&dir)?;
+                    std::fs::write(&mark, b"")?;
+                }
+                None => {}
+            }
+            let how = if !wa::linked(&dir) {
+                "WhatsApp isn't linked: `dino whatsapp link` links it"
+            } else if mark.exists() {
+                "Off: dino won't run it"
+            } else {
+                "On: dino runs it once it's running"
+            };
+            println!("{how}. dino isn't running now.");
+        }
+    }
+    Ok(())
+}
+
+/// The end of `dino whatsapp run` when starting it again won't help, as dinod tells it apart.
+fn end(code: i32, why: &str) -> ! {
+    eprintln!("dino whatsapp: {why}");
+    std::process::exit(code)
+}
+
+/// Run by dinod: once dinod isn't its parent any more (it crashed), it ends, whatspipe with it,
+/// rather than run on beside the bot the next dinod starts.
+fn ends_with_dinod() {
+    let Some(owner) = std::env::var(wa::OWNER).ok().and_then(|p| p.parse::<libc::pid_t>().ok()) else { return };
+    std::thread::spawn(move || {
+        loop {
+            // SAFETY: plain queries of this process.
+            if unsafe { libc::getppid() } != owner {
+                eprintln!("dino whatsapp: the dinod that ran it is gone; it ends, and the next dinod starts it again");
+                // Its process group, whatspipe in it, when dinod made it one's leader.
+                if unsafe { libc::getpgrp() == libc::getpid() } {
+                    unsafe { libc::kill(0, libc::SIGTERM) };
+                }
+                std::process::exit(0);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
 }
 
 /// `$DINO_WHATSPIPE`, else `whatspipe` on the PATH, else where `go install` puts it (which needn't be on
@@ -231,6 +301,8 @@ pub(crate) struct Bot {
     /// The receiver's turn last answered, by its id and turn number: a turn's end seen twice
     /// (back to work after a permission) isn't answered twice.
     answered: Option<(String, u64)>,
+    /// Who keeps this running, said first in `/status`.
+    kept: Option<&'static str>,
 }
 
 impl Bot {
@@ -258,7 +330,10 @@ impl Bot {
                 self.muted = false;
                 reply("Unmuted: I'll message you when a session is done or needs you.".into())
             }
-            Ask::Status => reply(dino.sessions().map_or_else(said, |s| list(&s))),
+            Ask::Status => reply(match (dino.sessions().map_or_else(said, |s| list(&s)), self.kept) {
+                (list, Some(kept)) => format!("{kept}\n\n{list}"),
+                (list, None) => list,
+            }),
             Ask::Say(..) | Ask::Cancel(..) | Ask::NewReceiver if late.is_some() => {
                 reply(format!("That arrived {} minutes after you sent it, so it wasn't carried out. Send it again if you still want it.", late.unwrap_or_default() / 60_000))
             }
@@ -726,7 +801,7 @@ fn only_one(dir: &Path) -> anyhow::Result<std::fs::File> {
         let pid = std::fs::read_to_string(&path).unwrap_or_default();
         let pid = pid.trim();
         let by = if pid.is_empty() { String::new() } else { format!(" (process {pid})") };
-        anyhow::bail!("dino whatsapp run is running already{by}: one at a time answers WhatsApp.");
+        end(wa::ANOTHER, &format!("dino whatsapp run is running already{by}: one at a time answers WhatsApp."));
     }
     lock.set_len(0)?;
     writeln!(lock, "{}", std::process::id())?;
@@ -734,6 +809,7 @@ fn only_one(dir: &Path) -> anyhow::Result<std::fs::File> {
 }
 
 fn serve() -> anyhow::Result<()> {
+    ends_with_dinod();
     let whatspipe = whatspipe()?;
     let dir = dir();
     let _lock = only_one(&dir)?;
@@ -742,7 +818,12 @@ fn serve() -> anyhow::Result<()> {
         let tx = tx.clone();
         std::thread::spawn(move || watch(tx));
     }
-    let mut bot = Bot::default();
+    let kept = if std::env::var_os(wa::OWNER).is_some() {
+        "dino keeps this running; `dino whatsapp off` on the Mac stops it."
+    } else {
+        "This runs by hand on the Mac and stops with it; `dino whatsapp on` there has dino keep it running."
+    };
+    let mut bot = Bot { kept: Some(kept), ..Bot::default() };
     let mut dino = Dinod::default();
     // Ready before the first message, if dinod is running; else the first message starts it.
     match dino.receiver(false) {
@@ -861,10 +942,10 @@ fn serve() -> anyhow::Result<()> {
         if unlinked || code == Some(3) {
             // Its messages are an agent's again: nobody's at the phone end to speak for.
             let _ = dino.ask(&Request::ReceiverOff);
-            anyhow::bail!("WhatsApp unlinked dino (from the phone, or it logged dino out). `dino whatsapp link` links it again.");
+            end(wa::UNLINKED, "WhatsApp unlinked dino (from the phone, or it logged dino out). `dino whatsapp link` links it again.");
         }
         if code == Some(2) {
-            anyhow::bail!("No WhatsApp account is linked yet: `dino whatsapp link` links one.");
+            end(wa::NOT_LINKED, "No WhatsApp account is linked yet: `dino whatsapp link` links one.");
         }
         if started.elapsed() > Duration::from_secs(60) {
             backoff = Duration::from_secs(1);

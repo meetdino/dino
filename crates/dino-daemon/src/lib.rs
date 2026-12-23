@@ -70,6 +70,7 @@ mod tmux_mirror;
 mod triggers;
 mod typed;
 mod update;
+mod whatsapp;
 
 /// The line between a resumed session's screen from before dinod restarted and what follows. The
 /// program starting now gets the terminal as a new one is: back on the normal screen, and none of
@@ -640,6 +641,9 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
     let build = BUILD.get().cloned().flatten().map(|b| format!(" ({b})")).unwrap_or_default();
     eprintln!("{} dinod {}{build} listening on {} (pid {}{by})", stamp(), env!("CARGO_PKG_VERSION"), path.display(), std::process::id());
     handover::serving();
+    // `dino whatsapp run`, while WhatsApp is linked and it isn't turned off: the one the dinod
+    // before in this process ran, else one of its own.
+    whatsapp::keep(handover::whatsapp());
     for stream in listener.incoming().flatten() {
         // Another user's process is hung up on, whatever the socket's permissions let through.
         if !same_user(&stream) {
@@ -762,10 +766,14 @@ fn log_exits() {
         // mark's path was made before any signal could come.
         unsafe {
             libc::write(2, msg.as_ptr().cast(), msg.len());
-            // The build cache's server stops with dinod.
+            // The build cache's server stops with dinod, and the WhatsApp bot (its process group).
             let server = build_cache::SERVER_PID.load(Ordering::Relaxed);
             if server > 0 {
                 libc::kill(server, libc::SIGTERM);
+            }
+            let bot = whatsapp::PID.load(Ordering::Relaxed);
+            if bot > 0 {
+                libc::kill(-bot, libc::SIGTERM);
             }
             if let Some(mark) = STOPPED_MARK.get() {
                 let fd = libc::open(mark.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o600);
@@ -1740,6 +1748,10 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 peers::receiver_off(d);
                 Response::Ok
             }
+            Request::WhatsApp { on } => match whatsapp::status(on) {
+                Ok(text) => Response::Text { text },
+                Err(e) => Response::Error { message: e.to_string() },
+            },
             Request::CancelQueued { id } => {
                 let (count, upto) = peers::cancel(d, &id);
                 Response::Cancelled { count, upto }
@@ -3397,6 +3409,7 @@ fn stop_all(d: &Daemon) {
     lid::stop(d);
     awake::stop(d);
     build_cache::stop();
+    whatsapp::stop_for_good();
     // Each stopped for sure (see `Pane::kill`), all at once, outside the lock; dinod exits next,
     // and an agent that outlived it would be left running unowned.
     // Closed ones end with them: they weren't saved.

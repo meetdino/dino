@@ -119,7 +119,9 @@ struct Dir {
 impl Dir {
     fn new() -> Self {
         let base = std::env::var_os("DINO_E2E_DIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-        let root = base.join(format!("dino-wa-{}", std::process::id()));
+        // Each test its own, the tests in this file running side by side.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let root = base.join(format!("dino-wa-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&root);
         for d in ["home/Library", "dino", "bin", "work"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
@@ -542,9 +544,151 @@ fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
     let mut phone = Phone::accept(&listener);
     assert!(dir.dino(&["stop"]).status.success());
     let until = Instant::now() + Duration::from_secs(10);
-    while phone.say("/status") != "dino isn't running." {
+    while !phone.say("/status").ends_with("\n\ndino isn't running.") {
         assert!(Instant::now() < until, "dinod stopped, still answered");
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(phone.say("hello?"), "Not sent. dino isn't running.");
+}
+
+/// Process `pid` is there (a zombie isn't: dinod waits for its children).
+fn alive(pid: u32) -> bool {
+    // SAFETY: a signal 0 only asks.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+/// Until `f`, within `secs`.
+fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+    let t = Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(Instant::now() < t, "{what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// No whatspipe run connects within `secs`: no bot was started.
+fn none_connects(listener: &UnixListener, secs: u64) {
+    listener.set_nonblocking(true).unwrap();
+    let t = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < t {
+        assert!(listener.accept().is_err(), "a bot was started");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+impl Phone {
+    /// `/status`'s answer: who keeps the bot running is said first.
+    fn kept(&mut self) -> String {
+        self.send_at("/status", Duration::ZERO);
+        self.next(Duration::from_secs(20), |t| t.contains("keeps this running") || t.contains("runs by hand"))
+    }
+}
+
+impl Dir {
+    fn status(&self) -> String {
+        let out = self.dino(&["whatsapp"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The bot dinod runs, by its status.
+    fn bot_pid(&self) -> u32 {
+        let s = self.status();
+        let pid = s.strip_prefix("On: running (process ").and_then(|r| r.split_once(',')).unwrap_or_else(|| panic!("not running: {s}")).0;
+        pid.parse().unwrap()
+    }
+
+    /// How many times dinod has started the bot, by its log.
+    fn starts(&self) -> usize {
+        std::fs::read_to_string(self.root.join("dino/whatsapp/bot.log")).unwrap_or_default().matches("dinod starting dino whatsapp run").count()
+    }
+}
+
+#[test]
+fn dino_keeps_the_bot_running_while_whatsapp_is_linked() {
+    let dir = Dir::new();
+    let wa = dir.root.join("dino/whatsapp");
+    std::fs::create_dir_all(&wa).unwrap();
+    let listener = UnixListener::bind(dir.root.join("wa.sock")).unwrap();
+    assert!(dir.dino(&["ping"]).status.success());
+    // Not linked: nothing runs.
+    assert!(dir.status().starts_with("WhatsApp isn't linked"), "{}", dir.status());
+    none_connects(&listener, 3);
+
+    // Linked: dinod starts it, its whatspipe connects, and it says who keeps it running.
+    std::fs::write(wa.join("device.db"), "").unwrap();
+    let mut phone = Phone::accept(&listener);
+    let first = dir.bot_pid();
+    assert!(phone.kept().starts_with("dino keeps this running; `dino whatsapp off` on the Mac stops it.\n\nwhatsapp · "));
+
+    // Killed: started again.
+    // SAFETY: a signal to the bot this test's dinod runs.
+    unsafe { libc::kill(first as libc::pid_t, libc::SIGKILL) };
+    drop(phone);
+    let mut phone = Phone::accept(&listener);
+    let second = dir.bot_pid();
+    assert!(second != first && !alive(first));
+    assert!(phone.kept().contains("dino keeps this running"));
+    assert_eq!(dir.starts(), 2);
+
+    // dinod becoming another dino in place: the same bot goes on, none started beside it.
+    let out = dir.dino(&["restart"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    until("dinod back", 20, || dir.dino(&["ping"]).status.success());
+    assert_eq!(dir.bot_pid(), second);
+    none_connects(&listener, 4);
+    assert_eq!(dir.starts(), 2);
+    assert!(phone.kept().contains("dino keeps this running"));
+    // And the new dinod waits for it as its own: killed, started again.
+    // SAFETY: as above.
+    unsafe { libc::kill(second as libc::pid_t, libc::SIGKILL) };
+    drop(phone);
+    let phone = Phone::accept(&listener);
+    let third = dir.bot_pid();
+    assert!(third != second);
+
+    // Off: stopped, and stays so, a restart too.
+    let off = dir.dino(&["whatsapp", "off"]);
+    assert_eq!(String::from_utf8_lossy(&off.stdout).trim(), "Off: dino doesn't run it. `dino whatsapp on` keeps it running.");
+    until("the bot stopped", 5, || !alive(third));
+    drop(phone);
+    let out = dir.dino(&["restart"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    until("dinod back", 20, || dir.dino(&["ping"]).status.success());
+    none_connects(&listener, 3);
+    assert_eq!(dir.starts(), 3);
+    // On: running again.
+    let on = dir.dino(&["whatsapp", "on"]);
+    assert!(String::from_utf8_lossy(&on.stdout).starts_with("On: running"), "{}", String::from_utf8_lossy(&on.stdout));
+    let mut phone = Phone::accept(&listener);
+    let fourth = dir.bot_pid();
+
+    // WhatsApp unlinking it: not started again until it's linked again.
+    phone.line(serde_json::json!({ "type": "unlinked" }));
+    drop(phone);
+    until("the bot ended", 10, || !alive(fourth));
+    none_connects(&listener, 3);
+    assert!(dir.status().contains("WhatsApp unlinked it"), "{}", dir.status());
+    std::thread::sleep(Duration::from_millis(1100));
+    std::fs::write(wa.join("device.db"), "linked again").unwrap();
+    let phone = Phone::accept(&listener);
+    let fifth = dir.bot_pid();
+
+    // dinod crashing: its bot ends by itself, and the next dinod's is the only one.
+    let dinod = std::process::Command::new("ps").args(["-o", "ppid=", "-p", &fifth.to_string()]).output().unwrap();
+    let dinod: i32 = String::from_utf8_lossy(&dinod.stdout).trim().parse().unwrap();
+    // SAFETY: the test's own dinod.
+    unsafe { libc::kill(dinod, libc::SIGKILL) };
+    until("the bot ended with dinod", 10, || !alive(fifth));
+    drop(phone);
+    assert!(dir.dino(&["ping"]).status.success());
+    let _phone = Phone::accept(&listener);
+    let sixth = dir.bot_pid();
+    none_connects(&listener, 3);
+
+    // dinod stopping stops it.
+    assert!(dir.dino(&["stop"]).status.success());
+    until("the bot stopped with dinod", 5, || !alive(sixth));
+    let log = std::fs::read_to_string(wa.join("bot.log")).unwrap();
+    assert!(log.contains("WhatsApp unlinked dino") && log.contains("the dinod that ran it is gone"), "{log}");
 }

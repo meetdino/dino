@@ -58,6 +58,9 @@ struct Record {
     /// Builds found running for no session when dinod started, still offered to be stopped.
     #[serde(default)]
     leftovers: Vec<(dino_core::ipc::Leftover, u64)>,
+    /// The `dino whatsapp run` dinod keeps running (see `whatsapp`), its process id.
+    #[serde(default)]
+    whatsapp: Option<u32>,
 }
 
 /// A session's terminal, its program running, and what the session knew of it that only starting
@@ -107,6 +110,7 @@ struct Taken {
     terminals: HashMap<String, (Terminal, std::thread::JoinHandle<Arc<Pane>>)>,
     closed: Vec<Closed>,
     leftovers: Vec<(dino_core::ipc::Leftover, u64)>,
+    whatsapp: Option<u32>,
 }
 
 /// dinod ends one way at a time: becoming another dino (held through `go`), or stopping (held
@@ -280,11 +284,14 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         terminals,
         closed: record_closed,
         leftovers: d.leftovers.lock().unwrap().clone(),
+        // Nothing more started from here: the next dinod waits for this one, or none.
+        whatsapp: crate::whatsapp::hand_over(),
     };
     // Private: it holds the proxy's secret, until the next dinod has read it.
     let path = dir(home).join("record.json");
     if let Err(e) = crate::write_private(&path, &serde_json::to_vec(&record).unwrap_or_default()) {
         let _ = std::fs::remove_dir_all(dir(home));
+        crate::whatsapp::kept_on();
         return anyhow::anyhow!("couldn't write the record: {e}");
     }
     let keep: Vec<RawFd> = [record.socket, record.lock, record.proxy, record.remote].into_iter().chain(record.terminals.iter().map(|t| t.master)).collect();
@@ -309,6 +316,7 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
     };
     let _ = std::fs::remove_dir_all(dir(home));
     drop(gate);
+    crate::whatsapp::kept_on();
     anyhow::anyhow!("couldn't start {}: {e}", exe.display())
 }
 
@@ -351,8 +359,8 @@ pub(crate) fn begin() -> Option<Carried> {
     }
     eprintln!("{} dinod taking over {} terminals from {}", crate::stamp(), record.terminals.len(), record.from);
     // What the dinod before started besides: nothing waits for those, so each is waited for here
-    // as it ends, rather than left a zombie.
-    for pid in dino_core::procinfo::children_of(std::process::id()).into_iter().filter(|p| !record.terminals.iter().any(|t| t.pid == *p)) {
+    // as it ends, rather than left a zombie. Its WhatsApp bot is waited for as this one's.
+    for pid in dino_core::procinfo::children_of(std::process::id()).into_iter().filter(|p| !record.terminals.iter().any(|t| t.pid == *p) && record.whatsapp != Some(*p)) {
         std::thread::spawn(move || {
             // SAFETY: a child of this process that nothing else waits for.
             unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
@@ -369,7 +377,7 @@ pub(crate) fn begin() -> Option<Carried> {
         })
     };
     let terminals: HashMap<_, _> = record.terminals.into_iter().map(|t| (t.id.clone(), (showing(&t), t))).map(|(id, (pane, t))| (id, (t, pane))).collect();
-    *TAKEN.lock().unwrap() = Some(Taken { since, unread_since: record.unread_since, count: terminals.len(), terminals, closed: record.closed, leftovers: record.leftovers });
+    *TAKEN.lock().unwrap() = Some(Taken { since, unread_since: record.unread_since, count: terminals.len(), terminals, closed: record.closed, leftovers: record.leftovers, whatsapp: record.whatsapp });
     // SAFETY: descriptors the dinod before left open for this one, named in its record; each is
     // owned once, here.
     unsafe {
@@ -402,6 +410,11 @@ pub(crate) fn take(id: &str) -> Option<(Terminal, OwnedFd, Arc<Pane>)> {
 /// The builds the dinod before found running for no session, once.
 pub(crate) fn leftovers() -> Vec<(dino_core::ipc::Leftover, u64)> {
     TAKEN.lock().unwrap().as_mut().map(|t| std::mem::take(&mut t.leftovers)).unwrap_or_default()
+}
+
+/// The `dino whatsapp run` the dinod before ran, once.
+pub(crate) fn whatsapp() -> Option<u32> {
+    TAKEN.lock().unwrap().as_mut().and_then(|t| t.whatsapp.take())
 }
 
 /// The sessions that were closed with time left to undo it, once.
@@ -466,7 +479,7 @@ mod tests {
         let closed = serde_json::to_value(Closed { session: SavedSession::default(), at: 0, left_ms: 0 }).unwrap();
         let now = [fields(&record), fields(&record["terminals"][0]), fields(&record["kept"]), fields(&closed)];
         let known = [
-            "format from unread_since socket lock proxy remote kept launchd terminals closed leftovers",
+            "format from unread_since socket lock proxy remote kept launchd terminals closed leftovers whatsapp",
             "id master pid cols rows cwd server reach shell_cwd draft",
             "secret tokens sessions limited quotas",
             "session at left_ms",
