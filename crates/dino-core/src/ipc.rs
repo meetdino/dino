@@ -1350,6 +1350,9 @@ pub struct Asked {
     pub n: u64,
     pub from: String,
     pub at: u64,
+    /// The conversation it went into (`SessionInfo::conversation` may not say yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
 }
 
 /// A message from the user waiting for its session's turn to end (`Request::UserMessage`).

@@ -6129,20 +6129,36 @@ while (sysread(STDIN, my $c, 1)) {
             assert!(matches!(&r2, Response::Error { message } if message.contains("WhatsApp's receiver")), "{by:?}: {r2:?}");
         }
         // Typed in for a number once it's ready: its answer is owed to them (`asked`), from where
-        // its conversation ended then, until it's sent, and only in that conversation.
+        // its conversation ended then, until it's sent, and only in that conversation: the one
+        // Claude's live session file names (`/clear` changes it there first).
         let asked = || match state(&d) {
             Response::State { sessions, .. } => sessions.into_iter().find(|s| s.id == r).map(|s| s.asked).unwrap_or_default(),
             _ => vec![],
         };
+        let ready = || {
+            d.proxy.stats.report(&r, Activity::Working);
+            d.proxy.stats.end_turn(&r);
+            wait("it's quiet", &|| idle(&d, &rs));
+        };
         d.proxy.stats.reports_turns(&r);
+        let live = |conversation: &str| {
+            let pid = rs.agent_pid().unwrap();
+            std::fs::create_dir_all(test_home().join("sessions")).unwrap();
+            std::fs::write(test_home().join(format!("sessions/{pid}.json")), format!("{{\"pid\":{pid},\"sessionId\":\"{conversation}\"}}")).unwrap();
+        };
+        // Not while the bot is another build's: it answers that itself.
+        whatsapp::set_stale(true);
         wait("it's quiet", &|| idle(&d, &rs));
+        assert!(peers::user_message(&d, &r, "to the old bot", Some("+4711111111".into())).unwrap().is_none());
+        whatsapp::set_stale(false);
+        assert!(asked().is_empty(), "the old bot's");
+        ready();
+        live("after-clear");
         assert!(peers::user_message(&d, &r, "from the phone", Some("+4711111111".into())).unwrap().is_none());
-        let transcript = rs.adapter().and_then(|a| a.transcript(rs.agent_session.lock().unwrap().as_deref()?));
-        let end = transcript.and_then(|t| std::fs::metadata(t).ok()).map_or(0, |m| m.len());
-        assert_eq!(asked(), [ipc::Asked { n: 1, from: "+4711111111".into(), at: end }]);
-        let was = rs.agent_session.lock().unwrap().replace("after-clear".into());
+        assert_eq!(asked(), [ipc::Asked { n: 1, from: "+4711111111".into(), at: 0, conversation: Some("after-clear".into()) }]);
+        live("another");
         assert!(asked().is_empty(), "another conversation");
-        *rs.agent_session.lock().unwrap() = was;
+        live("after-clear");
         let owed = peers::load_queues(&d.home)[&r].owed.clone();
         assert_eq!(owed.len(), 1, "kept for the next dinod");
         peers::answered(&d, &r, 0);

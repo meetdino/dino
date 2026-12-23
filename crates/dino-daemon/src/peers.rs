@@ -191,19 +191,10 @@ pub(crate) struct Queue {
     handed: Option<Handed>,
     /// WhatsApp's receiver's: what was typed into it for someone, its answer not sent yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) owed: Vec<Owed>,
+    pub(crate) owed: Vec<ipc::Asked>,
     /// The `n` of the last of `owed`.
     #[serde(default)]
     owed_last: u64,
-}
-
-/// A message typed into WhatsApp's receiver for someone (see `ipc::Asked`), in the conversation it
-/// had then: one gone from it (`/clear`) is no longer owed.
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Owed {
-    #[serde(flatten)]
-    asked: ipc::Asked,
-    conversation: Option<String>,
 }
 
 /// At most this many are owed: an answer older than all those is given up on.
@@ -241,19 +232,20 @@ fn save_queues(home: &Path, queues: &HashMap<String, Queue>) {
 
 /// Type `text` into `s` and submit it, for the user, and wait for it to be taken. Into WhatsApp's
 /// receiver for someone (`from`), its answer is owed to them: its prompt comes after where its
-/// conversation ends now.
+/// conversation ends now. Not while the bot running is another build's, which answers what it
+/// types in itself and doesn't say so (the next bot would answer it again).
 fn hand(d: &Daemon, s: &Session, q: &mut Queue, text: &str, from: Option<String>) {
     *s.messaged_by.lock().unwrap() = None;
     forget(d, s, q);
-    if let Some(from) = from.filter(|_| is_receiver(d, &s.id)) {
-        let conversation = super::network::conversation(s);
+    if let Some(from) = from.filter(|_| is_receiver(d, &s.id) && !super::whatsapp::stale()) {
+        let conversation = conversation_now(s);
         let file = conversation.as_ref().and_then(|c| s.adapter()?.transcript(c));
         let at = file.and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len());
         q.owed_last += 1;
-        q.owed.push(Owed { asked: ipc::Asked { n: q.owed_last, from, at }, conversation });
+        q.owed.push(ipc::Asked { n: q.owed_last, from, at, conversation });
         if q.owed.len() > OWED_KEPT {
             let gone = q.owed.remove(0);
-            eprintln!("{} dinod: the answer to message {} to WhatsApp's receiver isn't sent: {OWED_KEPT} came after it", super::stamp(), gone.asked.n);
+            eprintln!("{} dinod: the answer to message {} to WhatsApp's receiver isn't sent: {OWED_KEPT} came after it", super::stamp(), gone.n);
         }
     }
     send_input(s, text, true);
@@ -340,8 +332,14 @@ pub(crate) fn deliver(d: &Daemon) {
 /// conversation it's left.
 pub(crate) fn asked(d: &Daemon, s: &Session, q: Option<&Queue>) -> Vec<ipc::Asked> {
     let Some(q) = q.filter(|_| is_receiver(d, &s.id)) else { return vec![] };
-    let now = super::network::conversation(s);
-    q.owed.iter().filter(|o| o.conversation == now).map(|o| o.asked.clone()).collect()
+    let now = conversation_now(s);
+    q.owed.iter().filter(|o| o.conversation == now).cloned().collect()
+}
+
+/// The conversation `s`'s agent is on: as its live session file says, which `/clear` changes at
+/// once, else as dino knows it.
+fn conversation_now(s: &Session) -> Option<String> {
+    super::conversation_of(s).or_else(|| super::network::conversation(s))
 }
 
 /// Those owed by session `id` up to `n` were sent.
@@ -350,7 +348,7 @@ pub(crate) fn answered(d: &Daemon, id: &str, n: u64) {
     let mut queues = d.queues.lock().unwrap();
     let Some(q) = queues.get_mut(id) else { return };
     forget(d, &s, q);
-    q.owed.retain(|o| o.asked.n > n);
+    q.owed.retain(|o| o.n > n);
     save_queues(&d.home, &queues);
 }
 
@@ -358,9 +356,9 @@ pub(crate) fn answered(d: &Daemon, id: &str, n: u64) {
 fn forget(d: &Daemon, s: &Session, q: &mut Queue) {
     let owed: Vec<u64> = asked(d, s, Some(q)).iter().map(|a| a.n).collect();
     q.owed.retain(|o| {
-        let kept = owed.contains(&o.asked.n);
+        let kept = owed.contains(&o.n);
         if !kept {
-            eprintln!("{} dinod: the answer to message {} to WhatsApp's receiver isn't sent: that's another conversation or receiver now", super::stamp(), o.asked.n);
+            eprintln!("{} dinod: the answer to message {} to WhatsApp's receiver isn't sent: that's another conversation or receiver now", super::stamp(), o.n);
         }
         kept
     });

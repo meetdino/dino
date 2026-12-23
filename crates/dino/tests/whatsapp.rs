@@ -258,11 +258,14 @@ impl Drop for Dir {
     }
 }
 
-/// The phone's side of one whatspipe run: what's sent to WhatsApp, and messages from it.
+/// The phone's side of one whatspipe run: what's sent to WhatsApp, and messages from it. Each send
+/// is said to have gone (`sent`, with its `ref`), as whatspipe says, unless `held`: then once it's
+/// let go.
 struct Phone {
     to_whatspipe: UnixStream,
     sent: mpsc::Receiver<serde_json::Value>,
     n: u32,
+    held: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
 }
 
 impl Phone {
@@ -279,16 +282,40 @@ impl Phone {
         stream.set_nonblocking(false).unwrap();
         let (tx, sent) = mpsc::channel();
         let reader = stream.try_clone().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<String>>));
+        let holding = held.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(reader).lines().map_while(Result::ok) {
-                if tx.send(serde_json::from_str(&line).unwrap()).is_err() {
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if let Some(r) = v["ref"].as_str().filter(|_| v["type"] == "send") {
+                    match &mut *holding.lock().unwrap() {
+                        Some(held) => held.push(r.to_string()),
+                        None => {
+                            let _ = writeln!(writer, "{}", serde_json::json!({ "type": "sent", "ref": r, "id": "x" }));
+                        }
+                    }
+                }
+                if tx.send(v).is_err() {
                     return;
                 }
             }
         });
-        let mut phone = Phone { to_whatspipe: stream, sent, n: 0 };
+        let mut phone = Phone { to_whatspipe: stream, sent, n: 0, held };
         phone.line(serde_json::json!({ "type": "ready", "me": "+4799999999" }));
         phone
+    }
+
+    /// What's sent from now on isn't said to have gone, until `let_go`.
+    fn hold(&self) {
+        *self.held.lock().unwrap() = Some(vec![]);
+    }
+
+    fn let_go(&mut self) {
+        let held = self.held.lock().unwrap().take().unwrap_or_default();
+        for r in held {
+            self.line(serde_json::json!({ "type": "sent", "ref": r, "id": "x" }));
+        }
     }
 
     fn line(&mut self, v: serde_json::Value) {
@@ -448,11 +475,17 @@ fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
     });
     assert!(!said.iter().any(|t| t.starts_with("quick · ") || t.starts_with("whatsapp · ")), "{said:?}");
 
-    // The same answer to a new turn is a new answer: sent again.
+    // The same answer to a new turn is a new answer: sent again. dinod is told each was sent
+    // only once whatspipe says it went (a bot killed before that sends it again).
+    phone.hold();
     for _ in 0..2 {
         dir.wait_idle(&r);
         assert_eq!(phone.say("same"), "You said: same");
     }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(dir.session(&r).asked.len(), 2, "not said to have gone yet");
+    phone.let_go();
+    self::until("dinod told", 10, || dir.session(&r).asked.is_empty());
 
     // Something half typed into it at the Mac: what the receiver sends waits rather than joining
     // it (not refused), and /cancel drops it.
