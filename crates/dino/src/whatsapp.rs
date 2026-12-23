@@ -620,8 +620,8 @@ impl Bot {
             let parts = parts(&r.text);
             log(&format!("the receiver's answer to message {}: {} characters in {} messages to {}", a.n, r.text.chars().count(), parts.len(), number_end(&a.from)));
             // A bot before this one may have sent some of it.
-            let sent = (0..parts.len()).map(|i| a.sent.contains(&(i as u32))).collect();
-            let sending = Sending { to: a.from.clone(), parts, sent, asked: r.asked, ..Sending::default() };
+            let state = (0..parts.len()).map(|i| if a.sent.contains(&(i as u32)) { Went::Sent } else { Went::Owed }).collect();
+            let mut sending = Sending { to: a.from.clone(), parts, state, asked: r.asked, ..Sending::default() };
             self.pending = None;
             self.waits = "";
             // What of the answers before it hasn't gone yet goes after it, if at all: said which
@@ -642,10 +642,10 @@ impl Bot {
     pub(crate) fn on_sent(&mut self, r: &str, dino: &mut dyn Dino) {
         let Some((id, n, i)) = part_ref(r) else { return };
         let Some(w) = self.sending.get_mut(&(id.clone(), n)) else { return };
-        if w.sent.get(i).is_none_or(|s| *s) {
-            return;
+        match w.state.get_mut(i) {
+            Some(p) if *p != Went::Sent => *p = Went::Sent,
+            _ => return,
         }
-        w.sent[i] = true;
         if let Err(e) = dino.answered(&id, n, Some(i as u32)) {
             log(&format!("couldn't tell dino part {} of message {n}'s answer was sent: {}", i + 1, why(&e)));
         }
@@ -667,12 +667,16 @@ impl Bot {
     pub(crate) fn on_failed(&mut self, r: &str, why: &str, now: Instant, dino: &mut dyn Dino) {
         let Some((id, n, i)) = part_ref(r) else { return };
         let Some(w) = self.sending.get_mut(&(id.clone(), n)) else { return };
-        if w.sent.get(i).is_none_or(|s| *s) || w.again.is_some() || w.tries > RETRY.len() {
-            return;
+        match w.state.get_mut(i) {
+            Some(p) if *p != Went::Sent => *p = Went::Owed,
+            _ => return,
         }
         if hopeless(why) {
             log(&format!("the receiver's answer to message {n} can't be sent ({why}): given up"));
             return self.finish(&id, n, dino);
+        }
+        if w.again.is_some() || w.tries > RETRY.len() {
+            return;
         }
         w.tries += 1;
         w.failed.get_or_insert(now);
@@ -698,10 +702,11 @@ impl Bot {
         out
     }
 
-    /// Every part of the receiver's answers not said to have gone, as not sent (`why`).
+    /// Every part of the receiver's answers given to whatspipe and not said to have gone, as not
+    /// sent (`why`): its run ended.
     pub(crate) fn on_failed_all(&mut self, why: &str, now: Instant, dino: &mut dyn Dino) {
-        let unsent: Vec<String> = self.sending.iter().filter_map(|((id, n), w)| w.sent.iter().position(|s| !*s).map(|i| format!("{id}/{n}/{i}"))).collect();
-        for r in unsent {
+        let written = self.sending.iter().flat_map(|((id, n), w)| w.state.iter().enumerate().filter(|(_, p)| **p == Went::Written).map(move |(i, _)| format!("{id}/{n}/{i}")));
+        for r in written.collect::<Vec<_>>() {
             self.on_failed(&r, why, now, dino);
         }
     }
@@ -812,14 +817,24 @@ const RETRY: [Duration; 3] = [Duration::from_secs(30), Duration::from_secs(120),
 /// Why the receiver's answer waits while one before it hasn't all gone.
 const HELD: &str = "what of the answer before it didn't go is tried again first";
 
-/// The receiver's answer being sent: to whom, its parts, which whatspipe said went, and what
+/// Where a part of the receiver's answer is: to send (not yet, or whatspipe said it didn't go or
+/// stopped before saying), given to this whatspipe run and not said to have gone yet (not sent
+/// again: it may yet go), or gone.
+#[derive(Clone, Copy, PartialEq)]
+enum Went {
+    Owed,
+    Written,
+    Sent,
+}
+
+/// The receiver's answer being sent: to whom, its parts, where each is (`Went`), and what
 /// was asked; how often sending what hasn't failed, when it first did, and when that's tried
 /// again; and whether a later answer went before what of it hadn't.
 #[derive(Default)]
 struct Sending {
     to: String,
     parts: Vec<String>,
-    sent: Vec<bool>,
+    state: Vec<Went>,
     asked: String,
     tries: usize,
     failed: Option<Instant>,
@@ -828,17 +843,19 @@ struct Sending {
 }
 
 impl Sending {
-    /// What of the receiver `id`'s answer to message `n` hasn't gone, sent; after a later answer,
+    /// What of the receiver `id`'s answer to message `n` is to send, sent; after a later answer,
     /// with what it answers.
-    fn send(&self, id: &str, n: u64, out: &mut Vec<Out>) {
-        let unsent = self.parts.iter().enumerate().filter(|(i, _)| !self.sent[*i]);
-        let text = |part: &String| if self.late { format!("Late, to {}:\n{part}", snippet(&self.asked)) } else { part.clone() };
-        out.extend(unsent.map(|(i, part)| Out::Part(self.to.clone(), text(part), format!("{id}/{n}/{i}"))));
+    fn send(&mut self, id: &str, n: u64, out: &mut Vec<Out>) {
+        for (i, (part, p)) in self.parts.iter().zip(&mut self.state).enumerate().filter(|(_, (_, p))| **p == Went::Owed) {
+            let text = if self.late { format!("Late, to {}:\n{part}", snippet(&self.asked)) } else { part.clone() };
+            out.push(Out::Part(self.to.clone(), text, format!("{id}/{n}/{i}")));
+            *p = Went::Written;
+        }
     }
 
     /// Every part has gone.
     fn done(&self) -> bool {
-        self.sent.iter().all(|s| *s)
+        self.state.iter().all(|p| *p == Went::Sent)
     }
 }
 
@@ -2220,6 +2237,35 @@ mod tests {
         assert_eq!(bot.next_due(), None, "not tried again");
         assert!(bot.on_ready().is_empty());
         assert!(LOGGED.with(|l| l.borrow().iter().any(|l| l.contains("message 2 can't be sent (+4712345678 isn't on the allowlist): given up"))));
+    }
+
+    /// Parts given to whatspipe behind one that didn't go may still go: only the one whatspipe said
+    /// didn't, and those its run ended with, are sent again, so none arrives twice.
+    #[test]
+    fn parts_still_with_whatspipe_arent_sent_again() {
+        let mut fake = Fake::default();
+        let mut bot = Bot::default();
+        let t0 = Instant::now();
+        let refs = |out: &[Out]| parts_of(out).into_iter().map(|(_, r)| r).collect::<Vec<_>>();
+        state(&mut bot, &mut fake, t0);
+        let long = format!("{}\n\n{}\n\n{}", "a".repeat(1000), "b".repeat(1000), "c".repeat(1000));
+        asks(&mut bot, &mut fake, "hi", &long, t0);
+        assert_eq!(refs(&bot.on_state(fake.sessions.clone(), t0 + SETTLE, NOW_MS, &mut fake)), ["r1/1/0", "r1/1/1", "r1/1/2"]);
+        let at = t0 + SETTLE;
+        bot.on_failed("r1/1/0", "websocket not connected", at, &mut fake);
+        assert_eq!(refs(&bot.on_ready()), ["r1/1/0"], "connected again: only what didn't go");
+        bot.on_failed("r1/1/0", "websocket not connected", at, &mut fake);
+        bot.on_failed("r1/1/2", "websocket not connected", at, &mut fake);
+        assert_eq!(refs(&bot.on_ready()), ["r1/1/0", "r1/1/2"], "each that didn't go");
+        bot.on_failed("r1/1/0", "websocket not connected", at, &mut fake);
+        assert_eq!(refs(&bot.on_tick(at + RETRY[0], &mut fake)), ["r1/1/0"], "its retry: the same");
+        bot.on_sent("r1/1/1", &mut fake);
+        // whatspipe stopped: what it had and didn't say went goes again with the next.
+        bot.on_failed_all("whatspipe stopped", at + RETRY[0], &mut fake);
+        assert_eq!(refs(&bot.on_ready()), ["r1/1/0", "r1/1/2"]);
+        bot.on_sent("r1/1/0", &mut fake);
+        bot.on_sent("r1/1/2", &mut fake);
+        assert!(fake.sessions[0].asked.is_empty());
     }
 
     /// An answer dinod stops owing that the bot didn't send (the receiver in another conversation,
