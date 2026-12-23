@@ -1,10 +1,10 @@
 //! `dino whatsapp`: check on your agents and message them from WhatsApp, where a plane's free
 //! Wi-Fi lets nothing else through.
 //!
-//! WhatsApp itself is `renraku`, a program of its own (GPL, so never linked into dino): it links a
+//! WhatsApp itself is `whatspipe`, a program of its own (GPL, so never linked into dino): it links a
 //! WhatsApp account, a spare number kept for this, and turns it into JSON lines on its stdin and
 //! stdout, passing on only messages from the numbers it allows. `dino whatsapp run` runs it and
-//! answers those messages from dinod's sessions; the other commands are renraku's own, run on
+//! answers those messages from dinod's sessions; the other commands are whatspipe's own, run on
 //! dino's folder for it (`$DINO_HOME/whatsapp`). Messages that wait for an agent's turn to end
 //! wait in dinod (`Request::UserMessage`), so they outlive this.
 
@@ -34,13 +34,13 @@ Check on your agents and message them from WhatsApp, through a spare number link
   run                answer the allowed numbers, and tell them when an agent is done or needs
                      them, until stopped (Ctrl-C)
 
-On WhatsApp, send `help` for what it answers. It needs renraku (`go install
-github.com/larstalian/renraku@latest`, or DINO_RENRAKU set to where it is). What to know before
+On WhatsApp, send `help` for what it answers. It needs whatspipe (`go install
+github.com/larstalian/whatspipe@latest`, or DINO_WHATSPIPE set to where it is). What to know before
 using it: https://github.com/meetdino/dino/blob/main/docs/whatsapp.md";
 
-const INSTALL: &str = "dino whatsapp needs renraku, a separate program that connects to WhatsApp. Install it with Go:
-  go install github.com/larstalian/renraku@latest
-or set DINO_RENRAKU to where it is.";
+const INSTALL: &str = "dino whatsapp needs whatspipe, a separate program that connects to WhatsApp. Install it with Go:
+  go install github.com/larstalian/whatspipe@latest
+or set DINO_WHATSPIPE to where it is.";
 
 /// What the bot answers `help` with.
 const HELP: &str = "dino, on WhatsApp:
@@ -69,31 +69,31 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("run") => serve(),
         Some("link" | "allow" | "disallow" | "allowed" | "unlink") => {
-            let status = Command::new(renraku()?).arg("--dir").arg(dir()).args(args).status()?;
+            let status = Command::new(whatspipe()?).arg("--dir").arg(dir()).args(args).status()?;
             std::process::exit(status.code().unwrap_or(1));
         }
         _ => anyhow::bail!("{USAGE}"),
     }
 }
 
-/// renraku's folder for dino: the linked account's keys and the numbers allowed.
+/// whatspipe's folder for dino: the linked account's keys and the numbers allowed.
 fn dir() -> PathBuf {
     dino_core::config_dir().join("whatsapp")
 }
 
-/// `$DINO_RENRAKU`, else `renraku` on the PATH, else where `go install` puts it (which needn't be on
+/// `$DINO_WHATSPIPE`, else `whatspipe` on the PATH, else where `go install` puts it (which needn't be on
 /// the PATH).
-fn renraku() -> anyhow::Result<PathBuf> {
-    if let Some(p) = std::env::var_os("DINO_RENRAKU").filter(|p| !p.is_empty()) {
+fn whatspipe() -> anyhow::Result<PathBuf> {
+    if let Some(p) = std::env::var_os("DINO_WHATSPIPE").filter(|p| !p.is_empty()) {
         let p = PathBuf::from(p);
-        anyhow::ensure!(p.is_file(), "DINO_RENRAKU is {}, which isn't there.\n{INSTALL}", p.display());
+        anyhow::ensure!(p.is_file(), "DINO_WHATSPIPE is {}, which isn't there.\n{INSTALL}", p.display());
         return Ok(p);
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let go = |var: &str| std::env::var_os(var).filter(|p| !p.is_empty()).map(PathBuf::from);
     let dirs = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
     let more = [go("GOBIN"), go("GOPATH").map(|p| p.join("bin")), home.map(|h| h.join("go/bin"))];
-    dirs.into_iter().chain(more.into_iter().flatten()).map(|d| d.join("renraku")).find(|p| is_executable(p)).ok_or_else(|| anyhow::anyhow!("{INSTALL}"))
+    dirs.into_iter().chain(more.into_iter().flatten()).map(|d| d.join("whatspipe")).find(|p| is_executable(p)).ok_or_else(|| anyhow::anyhow!("{INSTALL}"))
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -150,7 +150,7 @@ fn parse(text: &str) -> Ask<'_> {
     if body.is_empty() { Ask::Read(head) } else { Ask::Send(head, body) }
 }
 
-/// A message from WhatsApp, as renraku passes it on.
+/// A message from WhatsApp, as whatspipe passes it on.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Incoming {
     pub id: String,
@@ -383,7 +383,7 @@ impl Bot {
         self.turned.clear();
     }
 
-    /// renraku stopped passing on `number`'s messages: its WhatsApp identity changed (reinstalled,
+    /// whatspipe stopped passing on `number`'s messages: its WhatsApp identity changed (reinstalled,
     /// or a new phone), so it may not be who it was. The other numbers are told.
     pub(crate) fn on_identity_changed(&self, number: &str) -> Vec<Out> {
         vec![Out::Others(
@@ -538,7 +538,7 @@ fn expand(folder: &str) -> String {
     }
 }
 
-/// The numbers in what `renraku allowed` prints.
+/// The numbers in what `whatspipe allowed` prints.
 fn numbers(text: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for word in text.split(|c: char| c.is_whitespace() || c == ',') {
@@ -635,7 +635,7 @@ impl Dino for Dinod {
 // ---- Running it. ----
 
 enum Event {
-    /// A line renraku wrote, from its `n`th run.
+    /// A line whatspipe wrote, from its `n`th run.
     Line(u64, String),
     /// Its `n`th run's output ended.
     Ended(u64),
@@ -663,7 +663,7 @@ fn watch(tx: mpsc::Sender<Event>) {
     }
 }
 
-/// One `dino whatsapp run` at a time: two would each run renraku on the one linked account, and
+/// One `dino whatsapp run` at a time: two would each run whatspipe on the one linked account, and
 /// WhatsApp would keep taking it from one for the other. Held for as long as the file is open.
 fn only_one(dir: &Path) -> anyhow::Result<std::fs::File> {
     use std::os::fd::AsRawFd;
@@ -684,7 +684,7 @@ fn only_one(dir: &Path) -> anyhow::Result<std::fs::File> {
 }
 
 fn serve() -> anyhow::Result<()> {
-    let renraku = renraku()?;
+    let whatspipe = whatspipe()?;
     let dir = dir();
     let _lock = only_one(&dir)?;
     let (tx, rx) = mpsc::channel();
@@ -698,7 +698,7 @@ fn serve() -> anyhow::Result<()> {
     let mut sent = 0u64;
     let now_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     for run in 1u64.. {
-        let mut child = Command::new(&renraku)
+        let mut child = Command::new(&whatspipe)
             .arg("--dir")
             .arg(&dir)
             .arg("run")
@@ -706,7 +706,7 @@ fn serve() -> anyhow::Result<()> {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| anyhow::anyhow!("couldn't run {}: {e}\n{INSTALL}", renraku.display()))?;
+            .map_err(|e| anyhow::anyhow!("couldn't run {}: {e}\n{INSTALL}", whatspipe.display()))?;
         let (mut stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         {
             let tx = tx.clone();
@@ -744,7 +744,7 @@ fn serve() -> anyhow::Result<()> {
                 Some(Event::Ended(n)) if n == run => break,
                 Some(Event::Line(n, line)) if n == run => {
                     let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                        eprintln!("dino whatsapp: renraku said something that isn't JSON: {line}");
+                        eprintln!("dino whatsapp: whatspipe said something that isn't JSON: {line}");
                         continue;
                     };
                     match v["type"].as_str().unwrap_or_default() {
@@ -757,7 +757,7 @@ fn serve() -> anyhow::Result<()> {
                             vec![]
                         }
                         "disconnected" => {
-                            println!("Disconnected from WhatsApp; renraku connects again by itself.");
+                            println!("Disconnected from WhatsApp; whatspipe connects again by itself.");
                             vec![]
                         }
                         "unlinked" => {
@@ -779,7 +779,7 @@ fn serve() -> anyhow::Result<()> {
                             let _ = writeln!(stdin, "{}", json!({ "type": "read", "id": m.id, "from": m.from }));
                             outs
                         }
-                        // What a newer renraku says that this doesn't know.
+                        // What a newer whatspipe says that this doesn't know.
                         _ => vec![],
                     }
                 }
@@ -790,8 +790,8 @@ fn serve() -> anyhow::Result<()> {
             for out in outs {
                 let (to, text) = match out {
                     Out::To(to, text) => (vec![to], text),
-                    Out::Ping(text) => (everyone.get_or_insert_with(|| allowed(&renraku, &dir)).clone(), text),
-                    Out::Others(but, text) => (everyone.get_or_insert_with(|| allowed(&renraku, &dir)).iter().filter(|n| **n != but).cloned().collect(), text),
+                    Out::Ping(text) => (everyone.get_or_insert_with(|| allowed(&whatspipe, &dir)).clone(), text),
+                    Out::Others(but, text) => (everyone.get_or_insert_with(|| allowed(&whatspipe, &dir)).iter().filter(|n| **n != but).cloned().collect(), text),
                 };
                 for to in to {
                     sent += 1;
@@ -811,16 +811,16 @@ fn serve() -> anyhow::Result<()> {
         if started.elapsed() > Duration::from_secs(60) {
             backoff = Duration::from_secs(1);
         }
-        eprintln!("dino whatsapp: renraku stopped ({}); starting it again in {}s.", code.map_or("killed".into(), |c| format!("exit {c}")), backoff.as_secs());
+        eprintln!("dino whatsapp: whatspipe stopped ({}); starting it again in {}s.", code.map_or("killed".into(), |c| format!("exit {c}")), backoff.as_secs());
         std::thread::sleep(backoff);
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
     Ok(())
 }
 
-/// Who pings go to: the numbers renraku allows, as it says now.
-fn allowed(renraku: &Path, dir: &Path) -> Vec<String> {
-    let out = Command::new(renraku).arg("--dir").arg(dir).arg("allowed").stdin(Stdio::null()).stderr(Stdio::null()).output();
+/// Who pings go to: the numbers whatspipe allows, as it says now.
+fn allowed(whatspipe: &Path, dir: &Path) -> Vec<String> {
+    let out = Command::new(whatspipe).arg("--dir").arg(dir).arg("allowed").stdin(Stdio::null()).stderr(Stdio::null()).output();
     out.map(|o| numbers(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
 }
 

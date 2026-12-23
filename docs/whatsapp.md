@@ -8,7 +8,7 @@ done or needs you.
 ## Before you use it
 
 - **It isn't an official WhatsApp client.** WhatsApp connects through
-  [renraku](https://github.com/larstalian/renraku), which links to WhatsApp the way WhatsApp Web
+  [whatspipe](https://github.com/larstalian/whatspipe), which links to WhatsApp the way WhatsApp Web
   does, without WhatsApp's say. That's against WhatsApp's terms, and WhatsApp can ban the number
   it uses. Use a spare number kept only for this, never your own.
 - **Whoever can message from an allowed number can run things on your Mac.** Messages from an
@@ -18,13 +18,13 @@ done or needs you.
 - **The spare number's phone has to come online now and then.** WhatsApp unlinks a linked device
   when its phone hasn't been online for about 14 days. If it does, `dino whatsapp run` stops and
   says so; `dino whatsapp link` links it again.
-- renraku is a separate program, under the GPL. dino runs it and talks to it in JSON lines over its
+- whatspipe is a separate program, under the GPL. dino runs it and talks to it in JSON lines over its
   input and output; nothing of it is in dino.
 
 ## Set it up
 
-1. Install renraku, with Go: `go install github.com/larstalian/renraku@latest`. dino finds it on
-   your `PATH`, or where `go install` puts it (`~/go/bin`), or wherever `DINO_RENRAKU` says.
+1. Install whatspipe, with Go: `go install github.com/larstalian/whatspipe@latest`. dino finds it on
+   your `PATH`, or where `go install` puts it (`~/go/bin`), or wherever `DINO_WHATSPIPE` says.
 2. On the Mac, `dino whatsapp link`, and on the spare number's phone, open WhatsApp → Settings →
    Linked devices → Link a device, and scan the code it shows.
 3. `dino whatsapp allow +4712345678`, with your own number, in international form.
@@ -32,13 +32,13 @@ done or needs you.
    to be running too, as it is while the app is open or a dino command has started it. One runs at
    a time: a second says the first is running and stops.
 
-What renraku keeps (the linked account's keys and the numbers allowed) is in `whatsapp/` in dino's
+What whatspipe keeps (the linked account's keys and the numbers allowed) is in `whatsapp/` in dino's
 folder (`~/.config/dino`, or `DINO_HOME`), private to you. `dino whatsapp allowed` lists the
 numbers, `dino whatsapp disallow <number>` takes one off, and `dino whatsapp unlink` unlinks the
 spare number.
 
 When you reinstall WhatsApp on your phone, move it to a new phone, or change number, WhatsApp
-gives that number a new identity, and renraku stops taking its messages: it may be someone else.
+gives that number a new identity, and whatspipe stops taking its messages: it may be someone else.
 `dino whatsapp run` says so, and tells the other allowed numbers if there are any. Run
 `dino whatsapp allow <number>` again on the Mac to take it back.
 
@@ -91,5 +91,5 @@ can send it again. `?` and `<name>` are still answered.
   waits until someone answers it at the Mac: typed in, its Enter would answer with the default.
   An agent in bypass mode never asks for permission.
 - It reads text only: a picture or file with a caption isn't passed on.
-- When renraku stops by itself, dino starts it again, waiting longer each time it stops quickly
+- When whatspipe stops by itself, dino starts it again, waiting longer each time it stops quickly
   (up to a minute). When dino isn't running, it says so.
