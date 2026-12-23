@@ -232,17 +232,16 @@ fn save_queues(home: &Path, queues: &HashMap<String, Queue>) {
 
 /// Type `text` into `s` and submit it, for the user, and wait for it to be taken. Into WhatsApp's
 /// receiver for someone (`from`), its answer is owed to them: its prompt comes after where its
-/// conversation ends now. Not while the bot running is another build's, which answers what it
-/// types in itself and doesn't say so (the next bot would answer it again).
+/// conversation ends now.
 fn hand(d: &Daemon, s: &Session, q: &mut Queue, text: &str, from: Option<String>) {
     *s.messaged_by.lock().unwrap() = None;
     forget(d, s, q);
-    if let Some(from) = from.filter(|_| is_receiver(d, &s.id) && !super::whatsapp::stale()) {
+    if let Some(from) = from.filter(|_| is_receiver(d, &s.id)) {
         let conversation = conversation_now(s);
         let file = conversation.as_ref().and_then(|c| s.adapter()?.transcript(c));
         let at = file.and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len());
         q.owed_last += 1;
-        q.owed.push(ipc::Asked { n: q.owed_last, from, at, conversation });
+        q.owed.push(ipc::Asked { n: q.owed_last, from, at, conversation, sent: vec![] });
         if q.owed.len() > OWED_KEPT {
             let gone = q.owed.remove(0);
             eprintln!("{} dinod: the answer to message {} to WhatsApp's receiver isn't sent: {OWED_KEPT} came after it", super::stamp(), gone.n);
@@ -342,13 +341,16 @@ fn conversation_now(s: &Session) -> Option<String> {
     super::conversation_of(s).or_else(|| super::network::conversation(s))
 }
 
-/// Those owed by session `id` up to `n` were sent.
-pub(crate) fn answered(d: &Daemon, id: &str, n: u64) {
+/// Session `id`'s answer to its message `n` was sent: its `part` (counted from 0), else all of it.
+pub(crate) fn answered(d: &Daemon, id: &str, n: u64, part: Option<u32>) {
     let Ok(s) = find(d, id) else { return };
     let mut queues = d.queues.lock().unwrap();
     let Some(q) = queues.get_mut(id) else { return };
     forget(d, &s, q);
-    q.owed.retain(|o| o.n > n);
+    match part {
+        Some(p) => q.owed.iter_mut().filter(|o| o.n == n && !o.sent.contains(&p)).for_each(|o| o.sent.push(p)),
+        None => q.owed.retain(|o| o.n != n),
+    }
     save_queues(&d.home, &queues);
 }
 

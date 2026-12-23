@@ -90,8 +90,9 @@ receiver's turn on it is over, its reply goes back to that number, whole: a long
 messages, split between paragraphs or sentences, at most four (the last says it was cut). What's
 typed into the receiver at the Mac is answered there only, and a message whose conversation the
 receiver left (`/clear`, `/receiver new`) before answering isn't answered on WhatsApp; each
-answer not sent, and why, is in `bot.log`. An answer counts as sent once WhatsApp has taken it: if
-the bot stops before then, it's sent again when the bot starts. Other sessions' agents can't
+answer not sent, and why, is in `bot.log`. An answer counts as sent once WhatsApp has taken each
+of its parts: a part WhatsApp didn't take is sent again after 30 seconds, 2 minutes and 10
+minutes, and if the bot stops before then, what hadn't gone is sent when it starts again. Other sessions' agents can't
 message the receiver: only you, from WhatsApp or at the Mac, tell it things.
 
 What the receiver sends another session counts as yours: it reaches agents in bypass mode, which

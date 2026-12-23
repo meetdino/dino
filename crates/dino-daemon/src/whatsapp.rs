@@ -306,17 +306,6 @@ pub(crate) fn hand_over() -> Option<Handed> {
     k.pid.map(|pid| (pid, since, k.build.clone()))
 }
 
-/// Whether the bot running is another build's than this dinod (see `Kept::stale`).
-pub(crate) fn stale() -> bool {
-    KEPT.lock().unwrap().stale
-}
-
-/// For a test: as if it were.
-#[cfg(test)]
-pub(crate) fn set_stale(on: bool) {
-    KEPT.lock().unwrap().stale = on;
-}
-
 /// It didn't: this dinod goes on keeping it.
 pub(crate) fn kept_on() {
     KEPT.lock().unwrap().frozen = false;

@@ -11,7 +11,7 @@
 //! run on dino's folder for it (`$DINO_HOME/whatsapp`). Messages that wait for an agent's turn to
 //! end wait in dinod (`Request::UserMessage`), so they outlive this.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -282,15 +282,15 @@ impl Incoming {
     }
 }
 
-/// What the bot sends: to one number, to everyone allowed, or to everyone allowed but one. And
-/// that the receiver `id`'s answer to its message `n` is done with: once what was sent before it
-/// (`true`; else nothing was) has gone, dinod is told.
+/// What the bot sends: to one number, to everyone allowed, or to everyone allowed but one; and a
+/// part of the receiver's answer to one number, by the `ref` whatspipe says it went (or didn't) by
+/// (`Bot::on_sent`, `Bot::on_failed`).
 #[derive(Debug, PartialEq)]
 pub(crate) enum Out {
     To(String, String),
     Ping(String),
     Others(String, String),
-    Answered(String, u64, bool),
+    Part(String, String, String),
 }
 
 /// A prompt in the receiver's conversation and what its agent said to it.
@@ -321,6 +321,8 @@ pub(crate) trait Dino {
     /// into) and what its agent said to it, whole: the receiver's answer. `None` when there's no
     /// such prompt (yet).
     fn reply(&mut self, s: &SessionInfo, a: &Asked) -> Result<Option<Reply>, Error>;
+    /// The receiver `id`'s answer to its message `n` was sent: its `part`, else all of it.
+    fn answered(&mut self, id: &str, n: u64, part: Option<u32>) -> Result<(), Error>;
     /// Type `text` into it and submit it, from the user `from`: `None` when it went in now, else
     /// queued in dinod, and why it waits.
     fn message(&mut self, id: &str, text: &str, from: &str) -> Result<Option<(Queued, String)>, Error>;
@@ -355,9 +357,10 @@ pub(crate) struct Bot {
     receiver: Option<String>,
     /// Who last wrote to the receiver: what it queued for another session is told to them.
     asker: Option<String>,
-    /// The last of the receiver's `asked` answered, by its id: not sent again while dinod's state
-    /// still lists it.
-    answered: Option<(String, u64)>,
+    /// The receiver's answers being sent, by its id and message (see `Sending`).
+    sending: HashMap<(String, u64), Sending>,
+    /// Its answers sent or given up on that dinod's state may still list: not sent again.
+    finished: HashSet<(String, u64)>,
     /// The receiver's `asked` as last seen, by its id: one gone that it didn't answer, dinod
     /// dropped (another conversation or receiver), said in the log.
     owed: Option<(String, Vec<u64>)>,
@@ -547,7 +550,7 @@ impl Bot {
     /// its last model call is done and its last words are written. A prompt typed at the Mac
     /// isn't one dinod typed in: its answer stays there.
     fn answer(&mut self, s: &SessionInfo, now: Instant, out: &mut Vec<Out>, dino: &mut dyn Dino) {
-        let done = |b: &Self, n: u64| b.answered.as_ref().is_some_and(|(id, upto)| *id == s.id && n <= *upto);
+        let done = |b: &Self, n: u64| b.finished.contains(&(s.id.clone(), n)) || b.sending.contains_key(&(s.id.clone(), n));
         loop {
             let Some(a) = s.asked.iter().find(|a| !done(self, a.n)).cloned() else {
                 self.pending = None;
@@ -574,7 +577,7 @@ impl Bot {
             };
             let Some(r) = r else {
                 log(&format!("the receiver's answer to message {} isn't sent: its prompt isn't in its conversation", a.n));
-                self.done(s, a.n, false, out);
+                self.finish(&s.id, a.n, dino);
                 continue;
             };
             if !r.next && later.is_none() {
@@ -600,12 +603,77 @@ impl Bot {
             }
             if r.text.is_empty() {
                 log(&format!("the receiver said nothing to message {}: no answer sent", a.n));
-            } else {
-                let parts = parts(&r.text);
-                log(&format!("the receiver's answer to message {}: {} characters in {} messages to {}", a.n, r.text.chars().count(), parts.len(), number_end(&a.from)));
-                out.extend(parts.into_iter().map(|part| Out::To(a.from.clone(), part)));
+                self.finish(&s.id, a.n, dino);
+                continue;
             }
-            self.done(s, a.n, !r.text.is_empty(), out);
+            let parts = parts(&r.text);
+            log(&format!("the receiver's answer to message {}: {} characters in {} messages to {}", a.n, r.text.chars().count(), parts.len(), number_end(&a.from)));
+            // A bot before this one may have sent some of it.
+            let sent = (0..parts.len()).map(|i| a.sent.contains(&(i as u32))).collect();
+            let sending = Sending { to: a.from.clone(), parts, sent, tries: 0, again: None };
+            self.pending = None;
+            self.waits = "";
+            sending.send(&s.id, a.n, out);
+            self.sending.insert((s.id.clone(), a.n), sending);
+            if self.sending.get(&(s.id.clone(), a.n)).is_some_and(|w| w.sent.iter().all(|s| *s)) {
+                self.finish(&s.id, a.n, dino);
+            }
+        }
+    }
+
+    /// whatspipe sent the part of the receiver's answer `r` names: dinod is told, so a bot started
+    /// again doesn't send it again; and once every part has gone, that it's answered.
+    pub(crate) fn on_sent(&mut self, r: &str, dino: &mut dyn Dino) {
+        let Some((id, n, i)) = part_ref(r) else { return };
+        let Some(w) = self.sending.get_mut(&(id.clone(), n)) else { return };
+        if w.sent.get(i).is_none_or(|s| *s) {
+            return;
+        }
+        w.sent[i] = true;
+        if let Err(e) = dino.answered(&id, n, Some(i as u32)) {
+            log(&format!("couldn't tell dino part {} of message {n}'s answer was sent: {}", i + 1, why(&e)));
+        }
+        if w.sent.iter().all(|s| *s) {
+            self.finish(&id, n, dino);
+        }
+    }
+
+    /// whatspipe didn't send the part of the receiver's answer `r` names (`why`): what of it hasn't
+    /// gone is sent again after `RETRY`, then given up on (still owed: a bot started again sends
+    /// it).
+    pub(crate) fn on_failed(&mut self, r: &str, why: &str, now: Instant) {
+        let Some((id, n, i)) = part_ref(r) else { return };
+        let Some(w) = self.sending.get_mut(&(id, n)) else { return };
+        if w.sent.get(i).is_none_or(|s| *s) || w.again.is_some() {
+            return;
+        }
+        w.tries += 1;
+        match RETRY.get(w.tries - 1) {
+            Some(after) => {
+                w.again = Some(now + *after);
+                log(&format!("part {} of the receiver's answer to message {n} wasn't sent ({why}): tried again in {}s", i + 1, after.as_secs()));
+            }
+            None => log(&format!("the receiver's answer to message {n} isn't sent ({why}) after {} tries: it's still owed, and sent when the bot starts again", w.tries)),
+        }
+    }
+
+    /// Every part of the receiver's answers not said to have gone, as not sent (`why`).
+    pub(crate) fn on_failed_all(&mut self, why: &str, now: Instant) {
+        let unsent: Vec<String> = self.sending.iter().filter_map(|((id, n), w)| w.sent.iter().position(|s| !*s).map(|i| format!("{id}/{n}/{i}"))).collect();
+        for r in unsent {
+            self.on_failed(&r, why, now);
+        }
+    }
+
+    /// The answer to the receiver `id`'s message `n` sent, or given up on: dinod is told.
+    fn finish(&mut self, id: &str, n: u64, dino: &mut dyn Dino) {
+        if self.pending.as_ref().is_some_and(|p| p.n == n) {
+            (self.pending, self.waits) = (None, "");
+        }
+        self.sending.remove(&(id.to_string(), n));
+        self.finished.insert((id.to_string(), n));
+        if let Err(e) = dino.answered(id, n, None) {
+            log(&format!("couldn't tell dino message {n}'s answer was sent: {}", why(&e)));
         }
     }
 
@@ -614,22 +682,15 @@ impl Bot {
     fn dropped(&mut self, sessions: &[SessionInfo]) {
         if let Some((id, owed)) = self.owed.take() {
             let now = sessions.iter().find(|s| s.id == id).map_or(&[][..], |s| &s.asked[..]);
-            let answered = self.answered.as_ref().filter(|(by, _)| *by == id).map_or(0, |(_, n)| *n);
-            for n in owed.into_iter().filter(|n| *n > answered && !now.iter().any(|a| a.n == *n)) {
-                log(&format!("the receiver's answer to message {n} isn't sent: dino dropped it (the receiver is in another conversation, or another receiver)"));
+            for n in owed.into_iter().filter(|n| !now.iter().any(|a| a.n == *n)) {
+                self.sending.remove(&(id.clone(), n));
+                if !self.finished.remove(&(id.clone(), n)) {
+                    log(&format!("the receiver's answer to message {n} isn't sent: dino dropped it (the receiver is in another conversation, or another receiver)"));
+                }
             }
         }
         let r = self.receiver.as_ref().and_then(|r| sessions.iter().find(|s| &s.id == r));
         self.owed = r.map(|r| (r.id.clone(), r.asked.iter().map(|a| a.n).collect()));
-    }
-
-    /// The answer to the receiver's message `n` done with: `sent`, or given up on. dinod is told
-    /// once it's gone (`Out::Answered`); not sent again meanwhile.
-    fn done(&mut self, s: &SessionInfo, n: u64, sent: bool, out: &mut Vec<Out>) {
-        self.pending = None;
-        self.waits = "";
-        self.answered = Some((s.id.clone(), n));
-        out.push(Out::Answered(s.id.clone(), n, sent));
     }
 
     /// Whether the receiver's answer to message `n` has waited `GIVE_UP` with nothing to read.
@@ -669,6 +730,11 @@ impl Bot {
     pub(crate) fn on_tick(&mut self, now: Instant, dino: &mut dyn Dino) -> Vec<Out> {
         let due: Vec<String> = self.held.iter().filter(|(_, t)| **t <= now).map(|(id, _)| id.clone()).collect();
         let mut out = vec![];
+        // Parts of the receiver's answers not sent, tried again.
+        for ((id, n), w) in self.sending.iter_mut().filter(|(_, w)| w.again.is_some_and(|t| t <= now)) {
+            w.again = None;
+            w.send(id, *n, &mut out);
+        }
         // The receiver's answer, looked at again.
         if self.pending.as_ref().is_some_and(|p| p.due() <= now) {
             match self.receiver.clone().and_then(|r| self.sessions.iter().find(|s| s.id == r).cloned()) {
@@ -690,13 +756,41 @@ impl Bot {
 
     /// When the next held ping may go.
     pub(crate) fn next_due(&self) -> Option<Instant> {
-        self.held.values().copied().chain(self.pending.as_ref().map(Pending::due)).min()
+        self.held.values().copied().chain(self.pending.as_ref().map(Pending::due)).chain(self.sending.values().filter_map(|w| w.again)).min()
     }
 }
 
 /// Whether a session's turn is over: done or idle, and nothing out to its model.
 fn over(s: &SessionInfo) -> bool {
     matches!(Status::of(s), Status::Done | Status::Idle) && s.in_flight == 0
+}
+
+/// A part of the receiver's answer not sent is tried again after each of these, then given up on.
+const RETRY: [Duration; 3] = [Duration::from_secs(30), Duration::from_secs(120), Duration::from_secs(600)];
+
+/// The receiver's answer being sent: to whom, its parts, which whatspipe said went, how often
+/// sending what hasn't failed, and when that's tried again.
+struct Sending {
+    to: String,
+    parts: Vec<String>,
+    sent: Vec<bool>,
+    tries: usize,
+    again: Option<Instant>,
+}
+
+impl Sending {
+    /// What of the receiver `id`'s answer to message `n` hasn't gone, sent.
+    fn send(&self, id: &str, n: u64, out: &mut Vec<Out>) {
+        let unsent = self.parts.iter().enumerate().filter(|(i, _)| !self.sent[*i]);
+        out.extend(unsent.map(|(i, part)| Out::Part(self.to.clone(), part.clone(), format!("{id}/{n}/{i}"))));
+    }
+}
+
+/// The receiver's id, message and part a part's `ref` names.
+fn part_ref(r: &str) -> Option<(String, u64, usize)> {
+    let mut it = r.rsplitn(3, '/');
+    let (i, n, id) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?);
+    Some((id.to_string(), n, i))
 }
 
 /// The receiver's answer not sent yet (see `Bot::answer`).
@@ -925,6 +1019,13 @@ impl Dino for Dinod {
         Ok(self.conversation(s, a.conversation.as_deref())?.and_then(|turns| reply_in(&turns, a.at)))
     }
 
+    fn answered(&mut self, id: &str, n: u64, part: Option<u32>) -> Result<(), Error> {
+        match self.ask(&Request::Answered { id: id.into(), n, part })? {
+            Response::Ok => Ok(()),
+            _ => Err(unexpected()),
+        }
+    }
+
     fn message(&mut self, id: &str, text: &str, from: &str) -> Result<Option<(Queued, String)>, Error> {
         match self.ask(&Request::UserMessage { id: id.into(), text: text.into(), from: Some(from.into()) })? {
             Response::Ok => Ok(None),
@@ -955,14 +1056,6 @@ impl Dinod {
         let conversation = s.conversation.clone().filter(|c| !c.is_empty() && s.host.is_none())?;
         let Ok(Response::Conversation { page }) = self.ask(&Request::Conversation { agent, session_id: conversation, before: None }) else { return None };
         page.turns.iter().rev().find(|t| t.role == "assistant" && !t.text.trim().is_empty()).map(|t| t.text.trim().to_string())
-    }
-
-    /// The answers to the receiver `id`'s `asked` up to `n` were sent.
-    fn answered(&mut self, id: &str, n: u64) -> Result<(), Error> {
-        match self.ask(&Request::Answered { id: id.into(), n })? {
-            Response::Ok => Ok(()),
-            _ => Err(unexpected()),
-        }
     }
 
     /// The latest part of its conversation `id` (else the one it's on), Claude's each turn with
@@ -1073,13 +1166,6 @@ fn serve() -> anyhow::Result<()> {
     }
     let mut backoff = Duration::from_secs(1);
     let mut sent = 0u64;
-    // The receiver's answers whose last part was sent as each `ref`: dinod's told once it's gone.
-    let mut answers: HashMap<String, (String, u64)> = HashMap::new();
-    let told = |dino: &mut Dinod, id: &str, n: u64| {
-        if let Err(e) = dino.answered(id, n) {
-            log(&format!("couldn't tell dino message {n}'s answer was sent: {}", why(&e)));
-        }
-    };
     let now_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     for run in 1u64.. {
         let mut child = Command::new(&whatspipe)
@@ -1125,7 +1211,11 @@ fn serve() -> anyhow::Result<()> {
                     bot.on_down();
                     vec![]
                 }
-                Some(Event::Ended(n)) if n == run => break,
+                Some(Event::Ended(n)) if n == run => {
+                    // What it hadn't said went by then never will.
+                    bot.on_failed_all("whatspipe stopped", now);
+                    break;
+                }
                 Some(Event::Line(n, line)) if n == run => {
                     let Ok(v) = serde_json::from_str::<Value>(&line) else {
                         eprintln!("dino whatsapp: whatspipe said something that isn't JSON: {line}");
@@ -1149,15 +1239,13 @@ fn serve() -> anyhow::Result<()> {
                             vec![]
                         }
                         "sent" => {
-                            if let Some((id, n)) = v["ref"].as_str().and_then(|r| answers.remove(r)) {
-                                told(&mut dino, &id, n);
-                            }
+                            bot.on_sent(v["ref"].as_str().unwrap_or_default(), &mut dino);
                             vec![]
                         }
                         "error" => {
                             let why = v["message"].as_str().unwrap_or("no reason given");
-                            match v["ref"].as_str().and_then(|r| answers.remove(r)) {
-                                Some((_, n)) => log(&format!("the receiver's answer to message {n} wasn't sent ({why}): it's still owed, and sent when the bot starts again")),
+                            match v["ref"].as_str().filter(|r| part_ref(r).is_some()) {
+                                Some(r) => bot.on_failed(r, why, now),
                                 None => eprintln!("dino whatsapp: a message wasn't sent: {why}"),
                             }
                             vec![]
@@ -1183,12 +1271,9 @@ fn serve() -> anyhow::Result<()> {
             let mut everyone: Option<Vec<String>> = None;
             for out in outs {
                 let (to, text) = match out {
-                    Out::Answered(id, n, true) => {
-                        answers.insert(sent.to_string(), (id, n));
-                        continue;
-                    }
-                    Out::Answered(id, n, false) => {
-                        told(&mut dino, &id, n);
+                    Out::Part(to, text, r) => {
+                        log(&format!("sent to {}: {} characters", number_end(&to), text.chars().count()));
+                        let _ = writeln!(stdin, "{}", json!({ "type": "send", "to": to, "text": text, "ref": r }));
                         continue;
                     }
                     Out::To(to, text) => (vec![to], text),
@@ -1343,6 +1428,15 @@ mod tests {
             let text = if k == self.prompts { self.answer.clone() } else { self.said[k as usize - 1].clone() };
             Ok(Some(Reply { prompt: k * 100, text, next: k < self.prompts }))
         }
+        fn answered(&mut self, id: &str, n: u64, part: Option<u32>) -> Result<(), Error> {
+            for s in self.sessions.iter_mut().filter(|s| s.id == id) {
+                match part {
+                    Some(p) => s.asked.iter_mut().filter(|a| a.n == n).for_each(|a| a.sent.push(p)),
+                    None => s.asked.retain(|a| a.n != n),
+                }
+            }
+            Ok(())
+        }
         fn message(&mut self, id: &str, text: &str, from: &str) -> Result<Option<(Queued, String)>, Error> {
             if self.down {
                 return Err(Error::Down);
@@ -1385,11 +1479,6 @@ mod tests {
     }
 
     impl Fake {
-        /// dinod told the answers to the receiver `id`'s messages up to `n` were sent.
-        fn answered(&mut self, id: &str, n: u64) {
-            self.sessions.iter_mut().filter(|s| s.id == id).for_each(|s| s.asked.retain(|a| a.n > n));
-        }
-
         /// dinod typing in the first message queued for session `i`.
         fn deliver(&mut self, i: usize) {
             let s = &mut self.sessions[i];
@@ -1407,7 +1496,7 @@ mod tests {
             let s = self.sessions.iter_mut().find(|s| s.id == id).unwrap();
             if let Some(from) = from.filter(|_| s.receiver) {
                 self.owed += 1;
-                s.asked.push(Asked { n: self.owed, from: from.into(), at, conversation: None });
+                s.asked.push(Asked { n: self.owed, from: from.into(), at, conversation: None, sent: vec![] });
             }
         }
 
@@ -1474,23 +1563,23 @@ mod tests {
 
     fn state(bot: &mut Bot, fake: &mut Fake, at: Instant) -> Vec<Out> {
         let out = bot.on_state(fake.sessions.clone(), at, NOW_MS, fake);
-        sent(fake, out)
+        sent(bot, fake, out)
     }
 
     fn tick(bot: &mut Bot, fake: &mut Fake, at: Instant) -> Vec<Out> {
         let out = bot.on_tick(at, fake);
-        sent(fake, out)
+        sent(bot, fake, out)
     }
 
-    /// What the bot sends, sent: dinod told of each answer done with, as `serve` tells it.
-    fn sent(fake: &mut Fake, out: Vec<Out>) -> Vec<Out> {
+    /// What the bot sends, each part of an answer said to have gone, as whatspipe says.
+    fn sent(bot: &mut Bot, fake: &mut Fake, out: Vec<Out>) -> Vec<Out> {
         out.into_iter()
-            .filter(|o| match o {
-                Out::Answered(id, n, _) => {
-                    fake.answered(id, *n);
-                    false
+            .map(|o| match o {
+                Out::Part(to, text, r) => {
+                    bot.on_sent(&r, fake);
+                    Out::To(to, text)
                 }
-                _ => true,
+                o => o,
             })
             .collect()
     }
@@ -1904,25 +1993,57 @@ mod tests {
         assert_eq!(bot.next_due(), None);
     }
 
-    /// dinod is told an answer is done with only once it's gone (`serve` waits for whatspipe's
-    /// `sent`): a bot stopped before that sends it again rather than losing it.
+    /// dinod is told an answer was sent part by part, as whatspipe says each went: a bot stopped
+    /// before all have sends only those that hadn't; one whose sending failed sends what didn't go
+    /// again after 30 s, 2 min and 10 min, then gives up (still owed); one that went after one
+    /// that didn't doesn't make it sent.
     #[test]
-    fn an_answer_is_owed_until_it_has_gone() {
+    fn an_answer_is_owed_until_every_part_has_gone() {
         let mut fake = Fake::default();
         let mut bot = Bot::default();
         let t0 = Instant::now();
+        let parts = |out: &[Out]| out.iter().map(|o| if let Out::Part(_, t, r) = o { (t.chars().next().unwrap(), r.clone()) } else { panic!("{o:?}") }).collect::<Vec<_>>();
+        let long = format!("{}\n\n{}\n\n{}", "a".repeat(1000), "b".repeat(1000), "c".repeat(1000));
         state(&mut bot, &mut fake, t0);
         assert!(from(&mut bot, &mut fake, ME, "hi", NOW_MS).is_empty());
         fake.turn();
-        fake.answer = "hello".into();
+        fake.answer = long.clone();
         assert!(state(&mut bot, &mut fake, t0).is_empty());
         let out = bot.on_state(fake.sessions.clone(), t0 + SETTLE, NOW_MS, &mut fake);
-        assert_eq!(out, [Out::To(ME.into(), "hello".into()), Out::Answered("r1".into(), 1, true)]);
-        assert!(bot.on_state(fake.sessions.clone(), t0 + SETTLE * 2, NOW_MS, &mut fake).is_empty(), "once");
+        assert_eq!(parts(&out), [('a', "r1/1/0".into()), ('b', "r1/1/1".into()), ('c', "r1/1/2".into())]);
+        // The first went, the second didn't, the third did.
+        bot.on_sent("r1/1/0", &mut fake);
+        bot.on_failed("r1/1/1", "disconnected", t0);
+        bot.on_sent("r1/1/2", &mut fake);
+        assert_eq!(fake.sessions[0].asked[0].sent, [0, 2], "not answered: a part didn't go");
+        assert!(bot.on_state(fake.sessions.clone(), t0 + SETTLE * 2, NOW_MS, &mut fake).is_empty(), "not sent again meanwhile");
+        assert!(bot.on_tick(t0 + Duration::from_secs(29), &mut fake).is_empty());
+        let mut at = t0;
+        for (i, wait) in RETRY.iter().enumerate() {
+            at += *wait;
+            assert_eq!(bot.next_due(), Some(at), "try {i}");
+            assert_eq!(parts(&bot.on_tick(at, &mut fake)), [('b', "r1/1/1".into())], "only what didn't go");
+            bot.on_failed("r1/1/1", "disconnected", at);
+        }
+        assert_eq!(bot.next_due(), None, "given up");
+        let logged = LOGGED.with(|l| l.borrow().clone());
+        assert!(logged.iter().any(|l| l.contains("isn't sent (disconnected) after 4 tries")), "{logged:?}");
+        // Still owed: a bot started again sends only the part that didn't go, and once it has,
+        // it's answered.
         let mut bot = Bot::default();
         assert!(state(&mut bot, &mut fake, t0).is_empty());
-        assert_eq!(state(&mut bot, &mut fake, t0 + SETTLE), [Out::To(ME.into(), "hello".into())]);
+        let out = bot.on_state(fake.sessions.clone(), t0 + SETTLE, NOW_MS, &mut fake);
+        assert_eq!(parts(&out), [('b', "r1/1/1".into())]);
+        bot.on_sent("r1/1/1", &mut fake);
         assert!(fake.sessions[0].asked.is_empty());
+        // whatspipe ending with a part not said to have gone: sent again with the next.
+        assert!(from(&mut bot, &mut fake, ME, "again", NOW_MS).is_empty());
+        fake.turn();
+        fake.answer = "once more".into();
+        state(&mut bot, &mut fake, t0);
+        assert_eq!(parts(&bot.on_state(fake.sessions.clone(), t0 + SETTLE, NOW_MS, &mut fake)), [('o', "r1/2/0".into())]);
+        bot.on_failed_all("whatspipe stopped", t0 + SETTLE);
+        assert_eq!(parts(&bot.on_tick(t0 + SETTLE + RETRY[0], &mut fake)), [('o', "r1/2/0".into())]);
     }
 
     /// An answer dinod stops owing that the bot didn't send (the receiver in another conversation,

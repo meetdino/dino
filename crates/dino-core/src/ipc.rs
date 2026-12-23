@@ -623,10 +623,13 @@ pub enum Request {
     CancelQueued {
         id: String,
     },
-    /// The answers to WhatsApp's receiver's `asked` up to `n` were sent (`Ok`).
+    /// WhatsApp's receiver's answer to its `asked` message `n` was sent (`Ok`): its `part`
+    /// (counted from 0), else all of it.
     Answered {
         id: String,
         n: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<u32>,
     },
     /// The session WhatsApp talks to (`dino whatsapp`): the one kept, started again in place if
     /// it ended, or, with `new` or none kept, a new Claude in a folder of its own (answers
@@ -1353,6 +1356,9 @@ pub struct Asked {
     /// The conversation it went into (`SessionInfo::conversation` may not say yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
+    /// The parts of its answer sent so far (counted from 0): not sent again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<u32>,
 }
 
 /// A message from the user waiting for its session's turn to end (`Request::UserMessage`).

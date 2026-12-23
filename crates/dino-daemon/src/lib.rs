@@ -1757,8 +1757,8 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 let (count, upto) = peers::cancel(d, &id);
                 Response::Cancelled { count, upto }
             }
-            Request::Answered { id, n } => {
-                peers::answered(d, &id, n);
+            Request::Answered { id, n, part } => {
+                peers::answered(d, &id, n, part);
                 Response::Ok
             }
             Request::Ask { id, question } => match peers::ask(d, &id, &question) {
@@ -6135,35 +6135,30 @@ while (sysread(STDIN, my $c, 1)) {
             Response::State { sessions, .. } => sessions.into_iter().find(|s| s.id == r).map(|s| s.asked).unwrap_or_default(),
             _ => vec![],
         };
-        let ready = || {
-            d.proxy.stats.report(&r, Activity::Working);
-            d.proxy.stats.end_turn(&r);
-            wait("it's quiet", &|| idle(&d, &rs));
-        };
         d.proxy.stats.reports_turns(&r);
         let live = |conversation: &str| {
             let pid = rs.agent_pid().unwrap();
             std::fs::create_dir_all(test_home().join("sessions")).unwrap();
             std::fs::write(test_home().join(format!("sessions/{pid}.json")), format!("{{\"pid\":{pid},\"sessionId\":\"{conversation}\"}}")).unwrap();
         };
-        // Not while the bot is another build's: it answers that itself.
-        whatsapp::set_stale(true);
         wait("it's quiet", &|| idle(&d, &rs));
-        assert!(peers::user_message(&d, &r, "to the old bot", Some("+4711111111".into())).unwrap().is_none());
-        whatsapp::set_stale(false);
-        assert!(asked().is_empty(), "the old bot's");
-        ready();
         live("after-clear");
         assert!(peers::user_message(&d, &r, "from the phone", Some("+4711111111".into())).unwrap().is_none());
-        assert_eq!(asked(), [ipc::Asked { n: 1, from: "+4711111111".into(), at: 0, conversation: Some("after-clear".into()) }]);
+        assert_eq!(asked(), [ipc::Asked { n: 1, from: "+4711111111".into(), at: 0, conversation: Some("after-clear".into()), sent: vec![] }]);
         live("another");
         assert!(asked().is_empty(), "another conversation");
         live("after-clear");
         let owed = peers::load_queues(&d.home)[&r].owed.clone();
         assert_eq!(owed.len(), 1, "kept for the next dinod");
-        peers::answered(&d, &r, 0);
-        assert_eq!(asked().len(), 1);
-        peers::answered(&d, &r, 1);
+        // Its answer's parts said to have gone as each goes (a bot started again sends the rest),
+        // then all of it.
+        peers::answered(&d, &r, 0, None);
+        peers::answered(&d, &r, 1, Some(2));
+        peers::answered(&d, &r, 1, Some(0));
+        peers::answered(&d, &r, 1, Some(2));
+        assert_eq!(asked()[0].sent, [2, 0]);
+        assert_eq!(peers::load_queues(&d.home)[&r].owed[0].sent, [2, 0]);
+        peers::answered(&d, &r, 1, None);
         assert!(asked().is_empty());
         d.queues.lock().unwrap().get_mut(&r).unwrap().owed = owed;
 
