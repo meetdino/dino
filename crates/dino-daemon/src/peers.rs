@@ -562,6 +562,14 @@ pub(crate) fn is_receiver(d: &Daemon, id: &str) -> bool {
     d.receiver.lock().unwrap().as_deref() == Some(id)
 }
 
+/// Whether WhatsApp's receiver is on something: between turns with nothing queued for it, it isn't.
+pub(crate) fn receiver_working(d: &Daemon) -> bool {
+    let Some(id) = d.receiver.lock().unwrap().clone() else { return false };
+    let Some(s) = find(d, &id).ok().filter(|s| !s.pane.is_exited()) else { return false };
+    let queued = d.queues.lock().unwrap().get(&id).is_some_and(|q| !q.items.is_empty());
+    queued || !crate::finished(d, &s)
+}
+
 pub(crate) fn receiver_off(d: &Daemon) {
     set_receiver(d, None);
 }

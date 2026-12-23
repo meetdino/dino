@@ -9,7 +9,8 @@
 //! another dino in place (`handover`), dinod stays its parent: the next dinod is told its id and
 //! waits for it in turn, rather than start a second. One whose dinod crashed sees its parent gone,
 //! starts dinod again unless it was stopped on purpose, and ends (`dino_core::whatsapp::OWNER`), so
-//! the next dinod's is the only one.
+//! the next dinod's is the only one. One left running by a dinod of another build is started again
+//! on this one's, once the receiver isn't working on a message: an update reaches the bot too.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -21,7 +22,10 @@ use dino_core::whatsapp as wa;
 /// The bot's process id, 0 for none: what a signal stopping dinod stops too.
 pub(crate) static PID: AtomicI32 = AtomicI32::new(0);
 
-static KEPT: Mutex<Kept> = Mutex::new(Kept { pid: None, since: None, stopping: false, ended: None, backoff: FIRST, next: None, held: None, frozen: false });
+static KEPT: Mutex<Kept> = Mutex::new(Kept { pid: None, since: None, stopping: false, ended: None, backoff: FIRST, next: None, held: None, frozen: false, build: None, stale: false });
+
+/// Whether WhatsApp's receiver is working on something (see `keep`).
+static BUSY: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = std::sync::OnceLock::new();
 
 /// How long after it ends by itself it's started again: twice as long each time it ends within
 /// `STEADY`, up to `LAST`.
@@ -47,13 +51,25 @@ struct Kept {
     held: Option<Option<SystemTime>>,
     /// dinod is ending or becoming another dino: nothing more started.
     frozen: bool,
+    /// Which build of dino it runs (`build`), kept across a handover.
+    build: Option<String>,
+    /// That's not this dinod's: it's started again on this one's once the receiver isn't working.
+    stale: bool,
 }
 
-/// From dinod's start: the bot the dinod before it in this process ran, waited for as this one's,
-/// and a look every second at whether it should run.
-pub(crate) fn keep(handed: Option<(u32, Option<u64>)>) {
-    if let Some((pid, since)) = handed {
+/// The bot handed on from the dinod before in this process: its id, when it started (ms since the
+/// epoch), and which build of dino it runs (`build`; none from a dinod that didn't say).
+pub(crate) type Handed = (u32, Option<u64>, Option<String>);
+
+/// From dinod's start: the bot the dinod before it in this process ran, waited for as this one's
+/// (and started again on this build, if it's another's, once `busy` says the receiver isn't
+/// working), and a look every second at whether it should run.
+pub(crate) fn keep(handed: Option<Handed>, busy: impl Fn() -> bool + Send + Sync + 'static) {
+    let _ = BUSY.set(Box::new(busy));
+    if let Some((pid, since, build)) = handed {
         let mut k = KEPT.lock().unwrap();
+        k.stale = build.is_none() || build != exe().as_deref().and_then(self::build);
+        k.build = build;
         k.pid = Some(pid);
         k.since = Some(since.map_or_else(SystemTime::now, |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms)));
         PID.store(pid as i32, Ordering::SeqCst);
@@ -81,6 +97,12 @@ pub(crate) fn look() {
         if !want && !k.stopping {
             k.stopping = true;
             stop(pid);
+        } else if let Some(pid) = renew(&mut k, || BUSY.get().is_some_and(|busy| busy())) {
+            let _ = std::fs::OpenOptions::new()
+                .append(true)
+                .open(wa::log(&dir))
+                .and_then(|mut log| std::io::Write::write_all(&mut log, format!("{} dinod starting dino whatsapp run again on its own build\n", crate::stamp()).as_bytes()));
+            stop(pid);
         }
         return;
     }
@@ -99,10 +121,35 @@ pub(crate) fn look() {
     start(&dir, &mut k);
 }
 
+/// A bot of another build, while the receiver isn't working (`busy`): stopped (the process to stop),
+/// to be started again at the next look. Working, its turn's answer would wait for the next bot.
+fn renew(k: &mut Kept, busy: impl FnOnce() -> bool) -> Option<u32> {
+    let pid = k.pid.filter(|_| k.stale && !k.stopping && !k.frozen)?;
+    if busy() {
+        return None;
+    }
+    (k.stale, k.stopping, k.next) = (false, true, None);
+    Some(pid)
+}
+
+/// dinod's own dino.
+fn exe() -> Option<std::path::PathBuf> {
+    crate::EXE.get().cloned().flatten().map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok())
+}
+
+/// Which build the dino at `exe` is: the file there now (an update replaces it, or puts another
+/// elsewhere).
+fn build(exe: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(exe).ok()?;
+    Some(format!("{} {} {} {} {}", exe.display(), m.dev(), m.ino(), m.size(), m.mtime_nsec() + m.mtime() * 1_000_000_000))
+}
+
 fn start(dir: &Path, k: &mut Kept) {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::process::CommandExt;
-    let exe = crate::EXE.get().cloned().flatten().map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok());
+    let exe = exe();
+    let built = exe.as_deref().and_then(build);
     let log = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(wa::log(dir));
     let started = match (exe, log) {
         (Some(exe), Ok(mut log)) => {
@@ -128,6 +175,7 @@ fn start(dir: &Path, k: &mut Kept) {
             let pid = child.id();
             k.pid = Some(pid);
             k.since = Some(SystemTime::now());
+            (k.build, k.stale) = (built, false);
             k.ended = None;
             PID.store(pid as i32, Ordering::SeqCst);
             wait(pid);
@@ -240,11 +288,11 @@ pub(crate) fn stop_for_good() {
 
 /// dinod is about to become another dino: the bot that one is to wait for, and when it started (ms
 /// since the epoch); nothing started meanwhile.
-pub(crate) fn hand_over() -> Option<(u32, Option<u64>)> {
+pub(crate) fn hand_over() -> Option<Handed> {
     let mut k = KEPT.lock().unwrap();
     k.frozen = true;
     let since = k.since.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
-    k.pid.map(|pid| (pid, since))
+    k.pid.map(|pid| (pid, since, k.build.clone()))
 }
 
 /// It didn't: this dinod goes on keeping it.
@@ -314,6 +362,40 @@ fn cap_log(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One of another build is stopped to be started again, but not while the receiver works, nor
+    /// one of this build, nor while it's stopping or dinod is handing it on.
+    #[test]
+    fn a_bot_of_another_build_is_started_again_once_the_receiver_isnt_working() {
+        let kept = |stale| Kept { pid: Some(7), since: None, stopping: false, ended: None, backoff: FIRST, next: Some(Instant::now()), held: None, frozen: false, build: None, stale };
+        let mut k = kept(true);
+        assert_eq!(renew(&mut k, || true), None);
+        assert!(k.stale && !k.stopping);
+        assert_eq!(renew(&mut k, || false), Some(7));
+        assert!(!k.stale && k.stopping && k.next.is_none());
+        assert_eq!(renew(&mut k, || false), None);
+        assert_eq!(renew(&mut kept(false), || false), None);
+        let mut handing = kept(true);
+        handing.frozen = true;
+        assert_eq!(renew(&mut handing, || false), None);
+    }
+
+    /// The build changes with the file: replaced by an update, or another elsewhere.
+    #[test]
+    fn a_new_build_reads_as_another() {
+        let dir = std::env::temp_dir().join(format!("dino-wa-build-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("dino");
+        std::fs::write(&exe, "one").unwrap();
+        let one = build(&exe).unwrap();
+        assert_eq!(build(&exe), Some(one.clone()));
+        std::fs::write(dir.join("next"), "two").unwrap();
+        std::fs::rename(dir.join("next"), &exe).unwrap();
+        assert_ne!(build(&exe), Some(one.clone()));
+        std::fs::copy(&exe, dir.join("elsewhere")).unwrap();
+        assert_ne!(build(&dir.join("elsewhere")), build(&exe));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_log_is_kept_under_its_cap() {

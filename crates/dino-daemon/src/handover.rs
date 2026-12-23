@@ -64,6 +64,9 @@ struct Record {
     whatsapp: Option<u32>,
     #[serde(default)]
     whatsapp_since: Option<u64>,
+    /// Which build of dino it runs (see `whatsapp::build`).
+    #[serde(default)]
+    whatsapp_build: Option<String>,
 }
 
 /// A session's terminal, its program running, and what the session knew of it that only starting
@@ -113,7 +116,7 @@ struct Taken {
     terminals: HashMap<String, (Terminal, std::thread::JoinHandle<Arc<Pane>>)>,
     closed: Vec<Closed>,
     leftovers: Vec<(dino_core::ipc::Leftover, u64)>,
-    whatsapp: Option<(u32, Option<u64>)>,
+    whatsapp: Option<crate::whatsapp::Handed>,
 }
 
 /// dinod ends one way at a time: becoming another dino (held through `go`), or stopping (held
@@ -289,8 +292,9 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         terminals,
         closed: record_closed,
         leftovers: d.leftovers.lock().unwrap().clone(),
-        whatsapp: whatsapp.map(|w| w.0),
-        whatsapp_since: whatsapp.and_then(|w| w.1),
+        whatsapp: whatsapp.as_ref().map(|w| w.0),
+        whatsapp_since: whatsapp.as_ref().and_then(|w| w.1),
+        whatsapp_build: whatsapp.and_then(|w| w.2),
     };
     // Private: it holds the proxy's secret, until the next dinod has read it.
     let path = dir(home).join("record.json");
@@ -389,7 +393,7 @@ pub(crate) fn begin() -> Option<Carried> {
         terminals,
         closed: record.closed,
         leftovers: record.leftovers,
-        whatsapp: record.whatsapp.map(|pid| (pid, record.whatsapp_since)),
+        whatsapp: record.whatsapp.map(|pid| (pid, record.whatsapp_since, record.whatsapp_build)),
     });
     // SAFETY: descriptors the dinod before left open for this one, named in its record; each is
     // owned once, here.
@@ -426,7 +430,7 @@ pub(crate) fn leftovers() -> Vec<(dino_core::ipc::Leftover, u64)> {
 }
 
 /// The `dino whatsapp run` the dinod before ran, once.
-pub(crate) fn whatsapp() -> Option<(u32, Option<u64>)> {
+pub(crate) fn whatsapp() -> Option<crate::whatsapp::Handed> {
     TAKEN.lock().unwrap().as_mut().and_then(|t| t.whatsapp.take())
 }
 
@@ -492,7 +496,7 @@ mod tests {
         let closed = serde_json::to_value(Closed { session: SavedSession::default(), at: 0, left_ms: 0 }).unwrap();
         let now = [fields(&record), fields(&record["terminals"][0]), fields(&record["kept"]), fields(&closed)];
         let known = [
-            "format from unread_since socket lock proxy remote kept launchd terminals closed leftovers whatsapp whatsapp_since",
+            "format from unread_since socket lock proxy remote kept launchd terminals closed leftovers whatsapp whatsapp_since whatsapp_build",
             "id master pid cols rows cwd server reach shell_cwd draft",
             "secret tokens sessions limited quotas",
             "session at left_ms",

@@ -643,7 +643,8 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
     handover::serving();
     // `dino whatsapp run`, while WhatsApp is linked and it isn't turned off: the one the dinod
     // before in this process ran, else one of its own.
-    whatsapp::keep(handover::whatsapp());
+    let d = daemon.clone();
+    whatsapp::keep(handover::whatsapp(), move || peers::receiver_working(&d));
     for stream in listener.incoming().flatten() {
         // Another user's process is hung up on, whatever the socket's permissions let through.
         if !same_user(&stream) {
@@ -6114,6 +6115,8 @@ while (sysread(STDIN, my $c, 1)) {
         let Response::Queued { queued, why } = send(&d, &r, "second") else { panic!("not queued") };
         assert_eq!((queued.text.as_str(), queued.from.as_deref()), ("second", Some(r.as_str())));
         assert!(why.contains("hasn't started on the last"), "{why}");
+        // On something, so dinod doesn't start its bot again on another build meanwhile.
+        assert!(peers::receiver_working(&d));
         assert!(matches!(peers::message_request(&d, &r, "me", Some(r.clone())), Response::Error { message } if message.contains("that's this session")));
         assert!(matches!(peers::message_request(&d, &id, "hi", None), Response::Error { .. }), "nobody's");
         // Nothing but the user tells the receiver things: another agent's message to it is
@@ -6136,6 +6139,7 @@ while (sysread(STDIN, my $c, 1)) {
         assert_eq!(peers::load_receiver(&d.home).as_deref(), Some(fresh.as_str()));
         // None at all, once WhatsApp is unlinked.
         peers::receiver_off(&d);
+        assert!(!peers::receiver_working(&d));
         assert!(refused(send(&d, &fresh, "hi")));
         assert_eq!(peers::load_receiver(&d.home), None);
         // Deleted: not the receiver, so a session taking its id later isn't either.

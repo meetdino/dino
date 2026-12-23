@@ -39,7 +39,9 @@ dino itself tells you when another session starts waiting on you.
 3. `dino whatsapp allow +4712345678`, with your own number, in international form.
 4. That's all: once WhatsApp is linked, dino runs `dino whatsapp run` itself and keeps it
    running for as long as dino's background service runs: through its crashes, updates and
-   restarts, and a little later each time it stops by itself (up to a minute). Nothing needs a
+   restarts, and a little later each time it stops by itself (up to a minute). After an update
+   it's started again on the new dino once the receiver isn't working on a message; an answer
+   the receiver is writing as it restarts is still sent, to whoever asked. Nothing needs a
    shell left open, and dino adds nothing to launchd for it.
 
 **After the Mac restarts, it isn't back by itself.** dino's background service doesn't start at
