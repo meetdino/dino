@@ -48,3 +48,118 @@ fn a_panes_attach_never_starts_dinod() {
     assert!(!dino_home.join("dinod.sock").exists(), "a pane's attach started dinod");
     assert!(!dino_home.join("dinod.log").exists(), "a pane's attach started dinod");
 }
+
+/// A pane whose terminal goes (its window closed, or the app quit while the session wrote to it)
+/// ends, and quietly: no panic (an abort, and a crash report, in a release build) on telling a
+/// terminal that isn't there any more. The session runs on in dinod.
+#[test]
+fn a_pane_whose_terminal_closes_ends_quietly() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    use dino_core::ipc::{self, Request, Response};
+
+    // In /tmp: a socket's path is at most 104 bytes.
+    let dir = Dir(PathBuf::from("/tmp").join(format!("dino-attach-closes-{}", std::process::id())));
+    for d in ["home/Library", "dino"] {
+        std::fs::create_dir_all(dir.0.join(d)).unwrap();
+    }
+    // Nothing started here registers with launchd, or sets up the Mac's agents.
+    std::fs::write(dir.0.join("home/Library/LaunchAgents"), "").unwrap();
+    std::fs::write(dir.0.join("dino/settings.toml"), "[machine]\ncomputer_use = false\n").unwrap();
+    let dino = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dino"));
+        cmd.args(args)
+            .env_clear()
+            .env("HOME", dir.0.join("home"))
+            .env("ZDOTDIR", dir.0.join("home"))
+            .env("HISTFILE", "/dev/null")
+            .env("DINO_HOME", dir.0.join("dino"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHELL", "/bin/sh")
+            .env("TERM", "xterm-256color")
+            .current_dir(dir.0.join("home"));
+        cmd
+    };
+    let new = dino(&["new", "shell"]).stdin(Stdio::null()).output().unwrap();
+    assert!(new.status.success(), "{}", String::from_utf8_lossy(&new.stderr));
+    let id = String::from_utf8_lossy(&new.stdout).trim().to_string();
+
+    // A terminal, as Ghostty's pane is: the pane's program isn't its session's leader (login(1)
+    // is), so it isn't sent SIGHUP as the terminal goes.
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: two descriptors out, owned below.
+    assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
+    // Only the test has the terminal's end: attach mustn't keep it open for itself.
+    // SAFETY: a flag on a descriptor just opened.
+    unsafe { libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) };
+    let (master, slave) = unsafe { (std::fs::File::from(OwnedFd::from_raw_fd(master)), OwnedFd::from_raw_fd(slave)) };
+    let mut attach = dino(&["attach", "--fresh", &id]);
+    attach.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave.try_clone().unwrap());
+    // SAFETY: only setsid between fork and exec. No terminal of the test's, nor this one, controls it.
+    unsafe { attach.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+    let mut attach = attach.spawn().unwrap();
+    drop(slave);
+    // Attached: what it shows comes.
+    let mut master = master;
+    let mut buf = [0u8; 4096];
+    assert!(master.read(&mut buf).unwrap() > 0);
+    // The session writing all the while.
+    let mut s = std::os::unix::net::UnixStream::connect(dir.0.join("dino").join(ipc::SOCKET_NAME)).unwrap();
+    ipc::write_json(&mut s, &Request::SendInput { id: id.clone(), text: "while :; do echo tick; sleep 0.05; done".into(), submit: true }).unwrap();
+    let (_, body) = ipc::read_frame(&mut s).unwrap();
+    assert!(matches!(serde_json::from_slice(&body).unwrap(), Response::Ok));
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains("tick\r\ntick") {
+        assert!(Instant::now() < until, "the session's output never came: {:?}", String::from_utf8_lossy(&seen));
+        let n = master.read(&mut buf).unwrap();
+        seen.extend_from_slice(&buf[..n]);
+    }
+    // The terminal goes.
+    drop(master);
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = attach.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < until, "attach still runs with its terminal gone");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0), "ended by itself, quietly: {status:?}");
+}
+
+/// A command whose terminal has gone says what went wrong to nobody, rather than panicking on
+/// it (an abort, and a crash report, in a release build): it fails as it would have.
+#[test]
+fn an_error_with_no_terminal_to_say_it_on_is_no_crash() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+
+    let dir = Dir(std::env::temp_dir().join(format!("dino-attach-gone-{}", std::process::id())));
+    std::fs::create_dir_all(dir.0.join("home")).unwrap();
+    std::fs::create_dir_all(dir.0.join("dino")).unwrap();
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: two descriptors out, owned below.
+    assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
+    // The terminal gone before it starts.
+    // SAFETY: closed once, here.
+    unsafe { libc::close(master) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_dino"));
+    cmd.args(["attach", "--fresh", "1"])
+        .env_clear()
+        .env("HOME", dir.0.join("home"))
+        .env("DINO_HOME", dir.0.join("dino"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("TERM", "xterm-256color")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave);
+    // SAFETY: only setsid between fork and exec, so the test's own terminal isn't this one's.
+    unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+    let status = cmd.status().unwrap();
+    assert_eq!(status.code(), Some(1), "failed, without a panic: {status:?}");
+}

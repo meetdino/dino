@@ -241,8 +241,49 @@ fn visible(bytes: &[u8]) -> bool {
 
 /// `dino attach <id>`: relay between this terminal and the session. When its program ends the
 /// last screen stays up, and Enter resumes it in place; exits once the session is removed.
-/// Meant to run inside a real terminal surface (Ghostty), which does all the rendering.
+/// Meant to run inside a real terminal surface (Ghostty), which does all the rendering. Ends, and
+/// quietly, once the terminal has gone (the window or the app it was in closed): the session runs
+/// on in dinod.
 pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
+    match relay(id, fresh) {
+        Err(e) if e.downcast_ref::<io::Error>().and_then(io::Error::get_ref).is_some_and(|e| e.is::<Closed>()) => Ok(()),
+        other => other,
+    }
+}
+
+/// This terminal's output; an error writing it that says it has gone is `Closed`.
+struct Screen(io::Stdout);
+
+impl Write for Screen {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes).map_err(closed)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush().map_err(closed)
+    }
+}
+
+/// The terminal `dino attach` runs in has gone.
+#[derive(Debug)]
+struct Closed;
+
+impl std::fmt::Display for Closed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the terminal closed")
+    }
+}
+
+impl std::error::Error for Closed {}
+
+fn closed(e: io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(libc::EIO | libc::EPIPE | libc::ENXIO) => io::Error::other(Closed),
+        _ => e,
+    }
+}
+
+fn relay(id: &str, fresh: bool) -> anyhow::Result<()> {
     // Size changes come as SIGWINCH, taken by a thread of its own below: blocked here, before any
     // other thread starts, so none of those gets it. A handler of its own keeps it from being
     // dropped as ignored.
@@ -263,17 +304,16 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
     // In a dino pane (`--fresh`), what ran before attach (login(1)'s "Last login: …") isn't the
     // session's: start from a clean screen and scrollback, then its own replay. In someone's own
     // terminal, their scrollback stays.
+    let mut stdout = Screen(io::stdout());
     if fresh {
-        let mut out = io::stdout();
-        let _ = out.write_all(dino_daemon::START_OVER);
-        let _ = out.flush();
+        let _ = stdout.write_all(dino_daemon::START_OVER);
+        let _ = stdout.flush();
     }
     // This terminal reports its focus (mode 1004) to dinod, not to the program: the session's size
     // follows the client the user is looking at, and dinod tells the program if it asked. Kept on
     // whatever the program turns off. The terminal answers at once with the focus it has.
-    let mut out = io::stdout();
-    out.write_all(FOCUS_ON)?;
-    out.flush()?;
+    stdout.write_all(FOCUS_ON)?;
+    stdout.flush()?;
     // As this terminal last reported it: 0 not yet, 1 lost, 2 gained. Told again after a reattach.
     let focus = Arc::new(AtomicU8::new(0));
     // The session's program has ended: keys don't go to it, Enter resumes it.
@@ -288,10 +328,11 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
                 Ok(n) => n,
                 // A signal isn't the end of input; stopping here would leave a pane that ignores keys.
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                // The terminal has gone: nothing comes from it again, nor goes to it.
+                Err(_) => std::process::exit(0),
             };
             if n == 0 {
-                break;
+                std::process::exit(0);
             }
             let (keys, focused) = take_focus(&buf[..n]);
             if let Some(on) = focused {
@@ -350,7 +391,6 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
         }
     });
 
-    let mut stdout = io::stdout();
     // After a reattach: what's arrived so far, held back (with the old screen left up) until the
     // agent has drawn something, so a restart doesn't blank the pane while it starts.
     let mut held: Option<(Vec<u8>, Instant)> = None;
