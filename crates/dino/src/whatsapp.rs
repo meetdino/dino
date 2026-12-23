@@ -81,12 +81,10 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             // stopped, and none started, until they're done (and a link is complete).
             let pausing = matches!(args[0].as_str(), "link" | "unlink");
             let whatspipe = whatspipe()?;
-            if pausing {
-                pause(true)?;
-            }
+            let held = if pausing { Some(pause()?) } else { None };
             let status = Command::new(whatspipe).arg("--dir").arg(dir()).args(args).status();
-            if pausing {
-                pause(false)?;
+            if let Some(held) = held {
+                unpause(held)?;
             }
             let status = status?;
             // Unlinked: the receiver speaks for nobody any more (if dinod is running; it's told
@@ -105,21 +103,26 @@ fn dir() -> PathBuf {
     wa::dir()
 }
 
-/// While `link` or `unlink` runs, the bot dinod keeps is stopped and none started: its mark, then
-/// dinod told to look, which answers once its bot is stopped. Once they're done, the mark goes, and
-/// dinod is told again (if it's running, it starts one now; else as it starts).
-fn pause(on: bool) -> anyhow::Result<()> {
-    let dir = dir();
-    let mark = wa::pause_mark(&dir);
-    if on {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        std::fs::write(&mark, std::process::id().to_string())?;
-    } else if let Err(e) = std::fs::remove_file(&mark)
+/// While `link` or `unlink` runs, the bot dinod keeps is stopped and none started: its mark held,
+/// then dinod told to look, which answers once its bot is stopped. Held until `unpause`, or this
+/// process ends, Ctrl-C included.
+fn pause() -> anyhow::Result<std::fs::File> {
+    let held = match wa::pause(&dir()) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => anyhow::bail!("another dino whatsapp link or unlink is running"),
+        held => held?,
+    };
+    let _ = Dinod::default().ask(&Request::WhatsApp { on: None });
+    Ok(held)
+}
+
+/// Done: the mark goes, and dinod is told (if it's running, it starts a bot now; else as it starts).
+fn unpause(held: std::fs::File) -> anyhow::Result<()> {
+    if let Err(e) = std::fs::remove_file(wa::pause_mark(&dir()))
         && e.kind() != std::io::ErrorKind::NotFound
     {
         return Err(e.into());
     }
+    drop(held);
     let _ = Dinod::default().ask(&Request::WhatsApp { on: None });
     Ok(())
 }

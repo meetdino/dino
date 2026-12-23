@@ -28,18 +28,38 @@ pub fn off_mark(dir: &Path) -> PathBuf {
     dir.join("off")
 }
 
-/// Left by `dino whatsapp link` and `unlink` while they run, with their process id: dinod stops
-/// the bot it keeps and starts none, so the two never use the device store at once (WhatsApp
-/// would take the link from one for the other, or a bot started again would undo an unlink).
+/// Locked by `dino whatsapp link` and `unlink` while they run: dinod stops the bot it keeps and
+/// starts none, so the two never use the device store at once (WhatsApp would take the link from
+/// one for the other, or a bot started again would undo an unlink).
 pub fn pause_mark(dir: &Path) -> PathBuf {
     dir.join("paused")
 }
 
-/// A `link` or `unlink` is running (its mark is there and its process too).
+/// Holds the pause (see `pause_mark`) for as long as the file it returns is open: a `link` or
+/// `unlink` ended any way, Ctrl-C or a crash included, lets go with its process, though its mark
+/// stays. With another already holding it: `WouldBlock`.
+pub fn pause(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let mark = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(pause_mark(dir))?;
+    // dinod looking (`paused`) holds it shared for a moment.
+    for _ in 0..40 {
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(mark.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(mark);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    Err(std::io::ErrorKind::WouldBlock.into())
+}
+
+/// A `link` or `unlink` is running: its mark is held (see `pause`), not only there.
 pub fn paused(dir: &Path) -> bool {
-    let pid = std::fs::read_to_string(pause_mark(dir)).ok().and_then(|p| p.trim().parse::<libc::pid_t>().ok());
-    // SAFETY: a signal 0 only asks whether the process is there.
-    pid.is_some_and(|p| p > 0 && unsafe { libc::kill(p, 0) } == 0)
+    use std::os::fd::AsRawFd;
+    let Ok(mark) = std::fs::File::open(pause_mark(dir)) else { return false };
+    // SAFETY: flock on a descriptor this function owns; it goes with it.
+    unsafe { libc::flock(mark.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
 }
 
 /// Whether dinod should keep the bot running: linked, not turned off, no `link` or `unlink` running.
@@ -61,3 +81,25 @@ pub const OWNER: &str = "DINO_WHATSAPP_OWNER";
 pub const NOT_LINKED: i32 = 2;
 pub const UNLINKED: i32 = 3;
 pub const ANOTHER: i32 = 4;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Paused while `link` or `unlink` holds it, and not once it's let go, though its mark is
+    /// still there with a process id that's alive (one reused, or a mark from before).
+    #[test]
+    fn a_pause_lasts_only_while_its_holder_runs() {
+        let dir = std::env::temp_dir().join(format!("dino-wa-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!paused(&dir));
+        let held = pause(&dir).unwrap();
+        assert!(paused(&dir));
+        assert_eq!(pause(&dir).unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "one at a time");
+        drop(held);
+        assert!(!paused(&dir), "let go");
+        std::fs::write(pause_mark(&dir), std::process::id().to_string()).unwrap();
+        assert!(!paused(&dir), "a mark left behind, with a live process's id");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
