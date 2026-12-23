@@ -190,6 +190,8 @@ struct Session {
     moving_to: Mutex<Option<(String, Instant)>>,
     /// Since its program ended, its conversation's record was looked at (see `drop_unused`).
     looked_unused: AtomicBool,
+    /// What the user has typed into its input and not sent yet, as keys tell (see `peers::Draft`).
+    draft: Mutex<peers::Draft>,
 }
 
 /// What a shell is running in the foreground, as last looked at.
@@ -352,6 +354,8 @@ struct Daemon {
     starting: Mutex<HashSet<String>>,
     /// Sessions ended for good whose program may still be stopping (see `end`), for `drop_unused`.
     ending: Mutex<Vec<Arc<Session>>>,
+    /// Session id → the user's messages waiting for its turn to end (see `peers::deliver`).
+    queues: Mutex<HashMap<String, peers::Queue>>,
 }
 
 /// `dino lid-watchdog <pid>`: see [`lid`].
@@ -512,6 +516,7 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 apply_pending(&d);
+                peers::deliver(&d);
             }
         });
     }
@@ -868,6 +873,7 @@ fn watch_catalogs(d: &Daemon, mut seen: CatalogStamps) {
 
 /// The daemon's state, with what was saved of it (all but the sessions, see `restore`).
 fn new_daemon(home: PathBuf, proxy: Proxy, launchers: Vec<LauncherInfo>) -> Arc<Daemon> {
+    let home_for_queues = home.clone();
     let daemon = Arc::new(Daemon {
         worktrees: Mutex::new(load_worktrees(&home)),
         subagents: Mutex::new(load_subagents(&home)),
@@ -903,6 +909,7 @@ fn new_daemon(home: PathBuf, proxy: Proxy, launchers: Vec<LauncherInfo>) -> Arc<
         leftovers: Mutex::default(),
         starting: Mutex::default(),
         ending: Mutex::default(),
+        queues: Mutex::new(peers::load_queues(&home_for_queues)),
     });
     // Archived ids stay theirs, so a new session never takes one.
     let max_id = daemon.archived.lock().unwrap().iter().filter_map(|a| a.saved.id.parse::<u64>().ok()).max().unwrap_or(0);
@@ -1717,8 +1724,16 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                     None => Response::Error { message: "dino can't find that subagent".into() },
                 }
             }
-            Request::Message { id, text, by } => peers::ipc_result(peers::message(d, &id, &text, peers::From::Agent(by))),
-            Request::UserMessage { id, text } => peers::ipc_result(peers::message(d, &id, &text, peers::From::User)),
+            Request::Message { id, text, by } => peers::ipc_result(peers::message(d, &id, &text, by)),
+            Request::UserMessage { id, text, from } => match peers::user_message(d, &id, &text, from) {
+                Ok(None) => Response::Ok,
+                Ok(Some((queued, why))) => Response::Queued { queued, why },
+                Err(e) => Response::Error { message: e.to_string() },
+            },
+            Request::CancelQueued { id } => {
+                let (count, upto) = peers::cancel(d, &id);
+                Response::Cancelled { count, upto }
+            }
             Request::Ask { id, question } => match peers::ask(d, &id, &question) {
                 Ok(text) => Response::Text { text },
                 Err(e) => Response::Error { message: e.to_string() },
@@ -1735,6 +1750,10 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 let session = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned();
                 match session {
                     Some(s) if !s.pane.is_exited() => {
+                        s.draft.lock().unwrap().typed(text.as_bytes());
+                        if submit {
+                            s.draft.lock().unwrap().typed(b"\r");
+                        }
                         send_input(&s, &text, submit);
                         Response::Ok
                     }
@@ -1749,6 +1768,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 // line). A line editor reads keys (a shell's, or one behind a tmux client or ssh).
                 Some(s) if !s.pane.reads_keys() => Response::Error { message: format!("{id} isn't at a prompt") },
                 Some(s) => {
+                    s.draft.lock().unwrap().typed(text.as_bytes());
                     s.pane.write(text.into_bytes());
                     Response::Ok
                 }
@@ -2211,6 +2231,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         fork_pending: AtomicBool::new(restore.as_ref().is_some_and(|r| r.fork_pending)),
         moving_to: Mutex::default(),
         looked_unused: AtomicBool::new(false),
+        draft: Mutex::default(),
     }));
     let session = sessions.last().cloned();
     drop(sessions);
@@ -2874,6 +2895,7 @@ fn attach(d: &Arc<Daemon>, s: &Arc<Session>, mut stream: UnixStream, cols: u16, 
                 // repaints on those.
                 s.poke();
                 *s.typed.lock().unwrap() = Some(Instant::now());
+                s.draft.lock().unwrap().typed(&payload);
                 s.pane.write(payload)
             }
             ipc::RESIZE => {
@@ -3158,6 +3180,7 @@ fn state(d: &Daemon) -> Response {
     let prs = d.prs.lock().unwrap().clone();
     let previews = d.previews.lock().unwrap().clone();
     let live = d.sessions.lock().unwrap().clone();
+    let queues = d.queues.lock().unwrap().clone();
     let sessions = live
         .iter()
         .map(|s| {
@@ -3283,6 +3306,8 @@ fn state(d: &Daemon) -> Response {
                 usage_by_route,
                 instead_of: s.instead_of.clone(),
                 forked_from: s.forked_from.lock().unwrap().clone(),
+                queued: queues.get(&s.id).map(|q| q.items.iter().cloned().collect()).unwrap_or_default(),
+                queued_sent: queues.get(&s.id).map_or(0, |q| q.sent),
             }
         })
         .collect();
@@ -5845,10 +5870,13 @@ while (sysread(STDIN, my $c, 1)) {
 "#;
 
     /// The user's message (`Request::UserMessage`, from `dino whatsapp`) reaches an agent in bypass
-    /// mode, which another session's agent's (`Request::Message`, `dino mcp`) doesn't; both wait
-    /// for its turn to be over and nobody to be typing into it, and neither goes into a shell.
+    /// mode, which another session's agent's (`Request::Message`, `dino mcp`) doesn't. Mid-turn,
+    /// while someone types into it, or with unsent text in its input, the agent's is refused and the
+    /// user's queued: typed in, in order, once it's ready, the next only after it has taken the one
+    /// before. Queued ones outlive dinod, go when cancelled or when the session ends, and neither
+    /// kind goes into a shell.
     #[test]
-    fn the_user_messages_an_agent_in_bypass_mode_and_other_agents_dont() {
+    fn the_users_messages_reach_bypass_mode_and_wait_their_turn() {
         use std::os::unix::fs::PermissionsExt;
         let dir = test_home().join("fake-claude-user-message");
         std::fs::create_dir_all(&dir).unwrap();
@@ -5868,9 +5896,9 @@ while (sysread(STDIN, my $c, 1)) {
         let d = test_daemon(vec![claude, shell()]);
         let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
         let s = session(&d, &id);
-        let user = |d: &Daemon| peers::message(d, &id, "hello", peers::From::User);
-        let agent = |d: &Daemon| peers::message(d, &id, "hello", peers::From::Agent(None));
-        let err = |r: anyhow::Result<()>| r.unwrap_err().to_string();
+        let user = |d: &Daemon, text: &str| peers::user_message(d, &id, text, Some("+4711111111".into())).unwrap();
+        let agent = |d: &Daemon| peers::message(d, &id, "hello", None).unwrap_err().to_string();
+        let queue = |d: &Daemon| d.queues.lock().unwrap().get(&id).map(|q| (q.items.iter().map(|m| m.text.clone()).collect::<Vec<_>>(), q.sent)).unwrap_or_default();
         let wait = |what: &str, f: &dyn Fn() -> bool| {
             let t = Instant::now();
             while !f() {
@@ -5878,33 +5906,80 @@ while (sysread(STDIN, my $c, 1)) {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         };
+        let turn = |d: &Daemon| {
+            d.proxy.stats.report(&id, Activity::Working);
+            d.proxy.stats.end_turn(&id);
+        };
         wait("its footer", &|| mode::now(&s, None).is_some());
+        d.proxy.stats.reports_turns(&id);
+        wait("it's quiet", &|| idle(&d, &s));
         // About to be in bypass mode, as when switched to it.
         *s.pending.lock().unwrap() = Some(Controls { mode: Some("bypass".into()), ..Controls::default() });
-        assert!(err(agent(&d)).contains("bypass mode"));
+        assert!(agent(&d).contains("bypass mode"));
 
-        // Mid-turn: neither.
-        d.proxy.stats.reports_turns(&id);
+        // Ready: typed in at once.
+        assert!(user(&d, "first").is_none());
+        assert!(s.messaged_by.lock().unwrap().is_none());
+        // Not started on it yet: the next waits, and the one after.
+        let (q, why) = user(&d, "second").unwrap();
+        assert_eq!((q.n, q.text.as_str(), q.from.as_deref()), (1, "second", Some("+4711111111")));
+        assert!(why.contains("hasn't started on the last"), "{why}");
+        assert!(user(&d, "third").unwrap().1.contains("a message before it"));
+        peers::deliver(&d);
+        assert_eq!(queue(&d), (vec!["second".to_string(), "third".to_string()], 0));
+        // Its turn on the first, over: the second goes, and only it.
+        turn(&d);
+        wait("idle", &|| idle(&d, &s));
+        peers::deliver(&d);
+        assert_eq!(queue(&d), (vec!["third".to_string()], 1));
+        peers::deliver(&d);
+        assert_eq!(queue(&d).1, 1, "the third waits for the second to be taken");
+
+        // Mid-turn: the agent's refused, the user's waits for it.
         d.proxy.stats.report(&id, Activity::Working);
-        assert!(err(user(&d)).contains("once it's idle"));
-        assert!(err(agent(&d)).contains("bypass mode"), "still refused for what it is");
+        assert!(agent(&d).contains("bypass mode"), "refused for what it is first");
+        *s.pending.lock().unwrap() = None;
+        assert!(agent(&d).contains("working"));
+        peers::deliver(&d);
+        assert_eq!(queue(&d).1, 1);
         d.proxy.stats.end_turn(&id);
-        wait("its turn over", &|| idle(&d, &s));
+        wait("idle", &|| idle(&d, &s));
 
-        // Someone typing into it in a terminal: not yet.
+        // Someone typing into it, then what they typed and didn't send: not yet.
         s.attached.fetch_add(1, Ordering::Relaxed);
         s.poke();
-        assert!(err(user(&d)).contains("typing"));
+        assert!(agent(&d).contains("typing"));
+        peers::deliver(&d);
+        assert_eq!(queue(&d).1, 1);
         s.attached.fetch_sub(1, Ordering::Relaxed);
+        s.draft.lock().unwrap().typed(b"please delete the old");
+        assert!(agent(&d).contains("unsent text in"));
+        peers::deliver(&d);
+        assert_eq!(queue(&d).1, 1, "not joined to the draft");
+        // Sent (its Enter): that turn, then the third.
+        s.draft.lock().unwrap().typed(b"\r");
+        turn(&d);
+        wait("idle", &|| idle(&d, &s));
+        peers::deliver(&d);
+        assert_eq!(queue(&d), (vec![], 2));
 
-        user(&d).unwrap();
-        assert!(s.messaged_by.lock().unwrap().is_none());
+        // Queued ones outlive dinod; cancelled, they're gone.
+        turn(&d);
+        d.proxy.stats.report(&id, Activity::Working);
+        assert_eq!(user(&d, "fourth").unwrap().0.n, 3);
+        assert_eq!(restarted(&d).queues.lock().unwrap().get(&id).map(|q| q.items.len()), Some(1));
+        assert_eq!(peers::cancel(&d, &id), (1, 3));
+        assert_eq!(queue(&d), (vec![], 2));
+        // Dropped when it ends; a dropped one's number isn't used again.
+        assert_eq!(user(&d, "fifth").unwrap().0.n, 4);
         s.pane.kill();
         wait("it exited", &|| s.pane.is_exited());
-        assert!(err(user(&d)).contains("exited"));
+        peers::deliver(&d);
+        assert_eq!(queue(&d), (vec![], 2));
+        assert!(peers::user_message(&d, &id, "sixth", None).unwrap_err().to_string().contains("exited"));
 
         let sh = spawn(&d, Launch::new("shell", vec![], None)).unwrap();
-        assert!(err(peers::message(&d, &sh, "ls", peers::From::User)).contains("is a shell"));
+        assert!(peers::user_message(&d, &sh, "ls", None).unwrap_err().to_string().contains("is a shell"));
         session(&d, &sh).pane.kill();
     }
 

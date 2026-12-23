@@ -1,6 +1,7 @@
 //! `dino whatsapp run` against a real dinod of its own and a stand-in for wapipe: what's sent
 //! from "WhatsApp" is answered from dinod's sessions, an agent in bypass mode takes the user's
-//! message, a busy one gets it once its turn is over, and a turn's end is told.
+//! message, a busy one or one with something half typed into it gets it later from dinod (the bot
+//! restarted meanwhile too), and a turn's end is told.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -50,10 +51,11 @@ while (sysread(STDIN, my $c, 1)) {
     next if $buf eq "";
     my $prompt = $buf;
     $buf = "";
+    # Its screen redrawn as it takes the prompt, as Claude's is, before its hook.
+    print "\r\n";
     hook("UserPromptSubmit");
     entry("user", $prompt);
     # Its spinner, as Claude's redraws while it works.
-    print "\r\n";
     for (1 .. 20) { print "\rthinking $_"; select(undef, undef, undef, 0.2); }
     print "\r\n";
     entry("assistant", "You said: $prompt");
@@ -62,14 +64,14 @@ while (sysread(STDIN, my $c, 1)) {
 }
 "#;
 
-/// wapipe as `dino whatsapp` runs it: `allowed` lists one number, and `run` relays its stdin and
+/// wapipe as `dino whatsapp` runs it: `allowed` lists two numbers, and `run` relays its stdin and
 /// stdout to the test's socket, ending when the test hangs up. Each run's arguments are logged.
 const FAKE_WAPIPE: &str = r#"#!/usr/bin/perl
 use strict;
 use IO::Socket::UNIX;
 open(my $log, ">>", $ENV{FAKE_WAPIPE_LOG}); print $log "@ARGV\n"; close $log;
 my $cmd = $ARGV[2] // "";
-if ($cmd eq "allowed") { print "+4711111111\n"; exit 0; }
+if ($cmd eq "allowed") { print "+4711111111\n+4722222222\n"; exit 0; }
 exit 0 unless $cmd eq "run";
 my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM(), Peer => $ENV{FAKE_WAPIPE_SOCK}) or die "connect: $!";
 $| = 1;
@@ -81,6 +83,8 @@ exit 0;
 "#;
 
 const ME: &str = "+4711111111";
+/// The other number allowed.
+const OTHER: &str = "+4722222222";
 
 /// A folder of its own, and whatever was started in it stopped.
 struct Dir {
@@ -182,6 +186,18 @@ impl Dir {
         id
     }
 
+    /// `dino whatsapp run`, its output in bot.log.
+    fn start_bot(&mut self) {
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(self.root.join("bot.log")).unwrap();
+        self.bot = Some(self.command(&["whatsapp", "run"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+    }
+
+    fn stop_bot(&mut self) {
+        let mut bot = self.bot.take().unwrap();
+        bot.kill().unwrap();
+        bot.wait().unwrap();
+    }
+
     /// Until session `id` has started and takes a message, as dinod has it.
     fn wait_idle(&self, id: &str) {
         let until = Instant::now() + Duration::from_secs(30);
@@ -263,29 +279,44 @@ impl Phone {
         self.line(serde_json::json!({ "type": "message", "id": format!("m{}", self.n), "from": ME, "text": text, "time": rfc3339(at.as_secs()) }));
     }
 
-    /// The next text sent to WhatsApp that `want` takes, within `wait`; the ones before it are
-    /// ignored. Every send is to the allowed number.
-    fn next(&self, wait: Duration, mut want: impl FnMut(&str) -> bool) -> String {
+    /// The next text sent to `to` that `want` takes, within `wait`; the ones before it are
+    /// passed over. Every send is to an allowed number.
+    fn next_to(&self, to: &str, wait: Duration, mut want: impl FnMut(&str) -> bool) -> String {
         let until = Instant::now() + wait;
         loop {
             let left = until.saturating_duration_since(Instant::now());
-            let v = self.sent.recv_timeout(left).unwrap_or_else(|_| panic!("nothing sent that was wanted within {wait:?}"));
+            let v = self.sent.recv_timeout(left).unwrap_or_else(|_| panic!("nothing sent to {to} that was wanted within {wait:?}"));
             if v["type"] != "send" {
                 continue;
             }
-            assert_eq!(v["to"], ME, "{v}");
+            assert!(v["to"] == ME || v["to"] == OTHER, "{v}");
             let text = v["text"].as_str().unwrap().to_string();
-            if want(&text) {
+            if v["to"] == to && want(&text) {
                 return text;
             }
-            eprintln!("(passed over: {text:?})");
+            eprintln!("(passed over: {v})");
         }
     }
 
+    fn next(&self, wait: Duration, want: impl FnMut(&str) -> bool) -> String {
+        self.next_to(ME, wait, want)
+    }
+
+    /// The answer to `text`, passing over pings (a session's line, then what it said).
     fn say(&mut self, text: &str) -> String {
         self.send_at(text, Duration::ZERO);
-        self.next(Duration::from_secs(20), |_| true)
+        self.next(Duration::from_secs(20), |t| !is_ping(t))
     }
+
+    /// What session `name` said last, asked for.
+    fn read(&mut self, name: &str) -> String {
+        self.send_at(name, Duration::ZERO);
+        self.next(Duration::from_secs(20), |t| t.starts_with(&format!("{name} · ")))
+    }
+}
+
+fn is_ping(text: &str) -> bool {
+    text.split_once("\n\n").is_some_and(|(head, _)| head.contains(" · "))
 }
 
 /// Hung up: that wapipe run's output ends (its reader holds a copy of the socket open).
@@ -323,7 +354,7 @@ fn whatsapp_answers_from_dinods_sessions() {
     // wapipe's own commands, on dino's folder for it.
     let allowed = dir.dino(&["whatsapp", "allowed"]);
     assert!(allowed.status.success(), "{}", String::from_utf8_lossy(&allowed.stderr));
-    assert_eq!(String::from_utf8_lossy(&allowed.stdout), "+4711111111\n");
+    assert_eq!(String::from_utf8_lossy(&allowed.stdout), format!("{ME}\n{OTHER}\n"));
     let wa_dir = dir.root.join("dino/whatsapp").display().to_string();
     assert_eq!(std::fs::read_to_string(dir.root.join("wapipe.log")).unwrap(), format!("--dir {wa_dir} allowed\n"));
     // Without wapipe: how to get it.
@@ -339,14 +370,31 @@ fn whatsapp_answers_from_dinods_sessions() {
     assert_eq!(dir.session(&quick).controls.mode.as_deref(), Some("bypass"));
 
     let listener = UnixListener::bind(dir.root.join("wa.sock")).unwrap();
-    let log = std::fs::File::create(dir.root.join("bot.log")).unwrap();
-    dir.bot = Some(dir.command(&["whatsapp", "run"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+    dir.start_bot();
     let mut phone = Phone::accept(&listener);
+
+    // One at a time: a second refuses, rather than the two taking WhatsApp from each other.
+    let mut second = dir.command(&["whatsapp", "run"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while second.try_wait().unwrap().is_none() {
+        if Instant::now() > until {
+            let _ = second.kill();
+            panic!("a second dino whatsapp run kept running");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let second = second.wait_with_output().unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("dino whatsapp run is running already"), "{}", String::from_utf8_lossy(&second.stderr));
 
     let list = phone.say("?");
     assert!(list.contains("quick · ") && list.contains("slow · "), "{list}");
-    assert!(phone.say("Q").starts_with("quick · "));
+    assert!(phone.read("quick").starts_with("quick · "));
+    phone.send_at("Q", Duration::ZERO);
+    assert!(phone.next(Duration::from_secs(20), |_| true).starts_with("quick · "), "its first letters read it");
     assert_eq!(phone.say("zzz"), "No session \"zzz\". Send ? for the list.");
+    // Its first letters don't send to it.
+    assert_eq!(phone.say("qui: hello"), "No session \"qui\", so nothing was sent. Sessions: quick, slow.");
 
     // Another session's agent can't message the one in bypass mode; the user can, and hears
     // when it's done, with what it said.
@@ -356,23 +404,30 @@ fn whatsapp_answers_from_dinods_sessions() {
     let done = phone.next(Duration::from_secs(30), |t| t.starts_with("quick · "));
     assert_eq!(done, "quick · done · work\n\nYou said: hello there");
 
-    // A busy one: the second message waits for its turn to end, then goes, and is said to.
+    // A busy one: the second message waits in dinod for the turn to end.
     assert_eq!(phone.say("slow: one"), "Sent to slow. I'll message you when it's done.");
-    assert_eq!(phone.say("SLOW: two"), "Queued; I'll send it when slow is done.");
+    let queued = phone.say("SLOW: two");
+    assert!(queued.starts_with("Queued: ") && queued.ends_with("I'll send it once slow is ready, and tell you."), "{queued}");
+    let list = phone.say("?");
+    assert!(list.lines().any(|l| l.starts_with("slow · ") && l.ends_with(" · work · 1 queued")), "{list}");
+    // The bot gone and back meanwhile: it's still sent, and whoever sent it is told.
+    dir.stop_bot();
+    drop(phone);
+    dir.start_bot();
+    let mut phone = Phone::accept(&listener);
     let mut said = vec![];
     let sent_now = phone.next(Duration::from_secs(30), |t| {
         said.push(t.to_string());
         t.starts_with("Sent to slow now")
     });
-    assert_eq!(sent_now, "Sent to slow now: \"two\"");
-    assert!(said.iter().any(|t| t == "slow · done · work\n\nYou said: one"), "the first turn's end was told: {said:?}");
+    assert_eq!(sent_now, "Sent to slow now (waited under a minute): \"two\"");
+    assert!(said.iter().any(|t| t == "slow · done · work · 1 queued\n\nYou said: one"), "the first turn's end was told: {said:?}");
     let until = Instant::now() + Duration::from_secs(30);
     loop {
-        let read = phone.say("slow");
-        if read.ends_with("You said: two") {
+        if phone.read("slow").ends_with("You said: two") {
             break;
         }
-        assert!(Instant::now() < until, "the second turn never ended: {read}");
+        assert!(Instant::now() < until, "the second turn never ended");
         std::thread::sleep(Duration::from_millis(500));
     }
 
@@ -384,17 +439,36 @@ fn whatsapp_answers_from_dinods_sessions() {
     assert!(phone.next(Duration::from_secs(20), |_| true).contains("wasn't carried out"));
     phone.send_at("slow", Duration::from_secs(11 * 60));
     assert!(phone.next(Duration::from_secs(20), |_| true).starts_with("slow · "));
-    let transcript_turns = |id: &str| {
+
+    // Something half typed into it at the Mac: what's sent waits rather than joining it, and
+    // can be dropped.
+    dir.wait_idle(&slow);
+    assert!(matches!(dir.ask(&Request::SendInput { id: slow.clone(), text: "half typed".into(), submit: false }), Response::Ok));
+    assert_eq!(phone.say("slow: four"), "Queued: there's unsent text in slow's input. I'll send it once slow is ready, and tell you.");
+    assert_eq!(phone.say("slow: five"), "Queued: a message before it waits too. I'll send it once slow is ready, and tell you.");
+    let list = phone.say("?");
+    assert!(list.lines().any(|l| l.starts_with("slow · ") && l.ends_with(" · work · 2 queued")), "{list}");
+    assert_eq!(phone.say("cancel slow"), "Dropped the 2 messages waiting for slow.");
+    assert!(dir.session(&slow).queued.is_empty());
+    std::thread::sleep(Duration::from_secs(2));
+    let transcript = |id: &str| {
         let conversation = dir.session(id).conversation.unwrap();
-        let text = std::fs::read_to_string(dir.root.join(format!("home/.claude/projects/-fake/{conversation}.jsonl"))).unwrap_or_default();
-        text.lines().filter(|l| l.contains("\"type\":\"user\"")).count()
+        std::fs::read_to_string(dir.root.join(format!("home/.claude/projects/-fake/{conversation}.jsonl"))).unwrap_or_default()
     };
-    assert_eq!(transcript_turns(&slow), 2, "three never reached it");
+    let prompts = transcript(&slow).lines().filter(|l| l.contains("\"type\":\"user\"")).count();
+    assert_eq!(prompts, 2, "three, four and five never reached it");
 
     // A new one; muted, nothing is promised.
     let started = phone.say(&format!("new claude {}: build it", dir.work()));
     assert!(started.starts_with("Started claude") && started.ends_with('.') && !started.contains("message you"), "{started}");
     assert_eq!(dir.sessions().len(), 3);
+
+    // A number whose WhatsApp identity changed: the others are told; and what this doesn't know
+    // of wapipe saying is passed over.
+    phone.line(serde_json::json!({ "type": "something_new", "x": 1 }));
+    phone.line(serde_json::json!({ "type": "identity_changed", "from": ME }));
+    let told = phone.next_to(OTHER, Duration::from_secs(10), |_| true);
+    assert!(told.contains(&format!("dino whatsapp allow {ME}")), "{told}");
 
     // wapipe ending by itself is started again.
     drop(phone);
@@ -424,6 +498,7 @@ fn whatsapp_answers_from_dinods_sessions() {
     assert!(!status.success());
     let out = std::fs::read_to_string(dir.root.join("bot.log")).unwrap();
     assert!(out.contains("Linked as +4799999999") && out.contains("dino whatsapp link"), "{out}");
+    assert!(out.contains(&format!("{ME}'s WhatsApp identity changed")), "{out}");
     let runs = std::fs::read_to_string(dir.root.join("wapipe.log")).unwrap();
-    assert!(runs.lines().filter(|l| *l == format!("--dir {wa_dir} run")).count() >= 2, "{runs}");
+    assert!(runs.lines().filter(|l| *l == format!("--dir {wa_dir} run")).count() >= 3, "{runs}");
 }

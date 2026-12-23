@@ -29,12 +29,18 @@ done or needs you.
    Linked devices → Link a device, and scan the code it shows.
 3. `dino whatsapp allow +4712345678`, with your own number, in international form.
 4. `dino whatsapp run`, and leave it running (Ctrl-C stops it). It doesn't start dino: dino has
-   to be running too, as it is while the app is open or a dino command has started it.
+   to be running too, as it is while the app is open or a dino command has started it. One runs at
+   a time: a second says the first is running and stops.
 
 What wapipe keeps (the linked account's keys and the numbers allowed) is in `whatsapp/` in dino's
 folder (`~/.config/dino`, or `DINO_HOME`), private to you. `dino whatsapp allowed` lists the
 numbers, `dino whatsapp disallow <number>` takes one off, and `dino whatsapp unlink` unlinks the
 spare number.
+
+When you reinstall WhatsApp on your phone, move it to a new phone, or change number, WhatsApp
+gives that number a new identity, and wapipe stops taking its messages: it may be someone else.
+`dino whatsapp run` says so, and tells the other allowed numbers if there are any. Run
+`dino whatsapp allow <number>` again on the Mac to take it back.
 
 ## What you can send
 
@@ -44,18 +50,26 @@ From your own number, to the spare one. Commands are in any case.
 | --- | --- |
 | `?`, `ls` or `status` | Your sessions, one line each: waiting on you first, then working, then idle |
 | `<name>` | That session's latest reply, the last 1500 characters of it, from its conversation, or the bottom of its screen when dino can't read one |
-| `<name>: <text>` | Sends it the text, as if you'd typed it. If it's working or waiting on you, the text waits until it's done and then goes, and you're told; more than one wait in order |
+| `<name>: <text>` | Sends it the text, as if you'd typed it. If it's working, waiting on you, or has something typed into it at the Mac that wasn't sent, the text is queued in dino and goes in once it's ready; you're told when it does, with how long it waited. Several go in order, each once the agent has started on the one before |
+| `cancel <name>` | Drops what's queued for it |
 | `new <agent> <folder>: <prompt>` | Starts that agent (`claude`, `codex`, …) in the folder (`~/code/app`, or relative to your home) with the prompt |
 | `mute` / `unmute` | Stops or starts the messages below |
 | `help` | This list, short |
 
-A name is a session's name as dino shows it, the name it started with, or its id, or the first
-letters of one of them. If more than one session fits, you're asked which.
+A name is a session's name as dino shows it, the name it started with, or its id, in any case. To
+read a session, its first letters do too; to send to one or cancel, only its whole name or id, so a
+message never goes to another whose name starts the same (`claude` gone, `claude-2` isn't it). If
+more than one session fits, you're asked which. `?` shows how many messages are queued for each.
 
-While not muted, each allowed number gets a message when a session's agent finishes a turn or
-starts waiting on you, with what it said last: at most one a minute for each session, the next
-one sent when the minute is up. What's already done or waiting when `dino whatsapp run` starts
-isn't sent; `?` shows it.
+Queued messages wait in dino, not in `dino whatsapp run`: they're still sent if it stops or
+restarts meanwhile, and you're told when they go in once it's running again; they outlive dino
+restarting or updating too. A message queued for a session that ends is dropped, and you're
+told.
+
+While not muted, each allowed number gets a message when a session's agent finishes a turn its
+hooks told dino of, or starts waiting on you, with what it said last: at most one a minute for each
+session, the next one sent when the minute is up. An agent drawing its screen as it starts isn't a
+turn. What's already done or waiting when `dino whatsapp run` starts isn't sent; `?` shows it.
 
 A message that reaches the Mac more than 10 minutes after you sent it (your phone was offline, the
 Mac was asleep) isn't carried out if it would send something or start an agent: you're told, and
@@ -66,6 +80,8 @@ can send it again. `?` and `<name>` are still answered.
 - It doesn't type into shells, only agents. It doesn't start shells.
 - It can't answer an agent's permission prompt. A message to an agent waiting on one waits until
   someone answers it at the Mac. An agent in bypass mode never asks.
+- It doesn't add to or clear what's half typed into an agent at the Mac: a message waits until
+  that's sent (or cleared) there, or until you `cancel` it.
 - It reads text only: a picture or file with a caption isn't passed on.
 - When wapipe stops by itself, dino starts it again, waiting longer each time it stops quickly
   (up to a minute). When dino isn't running, it says so.

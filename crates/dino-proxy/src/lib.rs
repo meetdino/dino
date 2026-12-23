@@ -122,6 +122,9 @@ pub enum Activity {
 #[serde(default)]
 pub struct SessionStats {
     pub activity: Option<Activity>,
+    /// Times its activity became `Working`: turns started, and approved tools going on.
+    #[serde(default)]
+    pub turns: u64,
     /// Counts the questions its hooks asked (a permission prompt), so the same words asked again
     /// are told apart from the last time.
     pub questions: u64,
@@ -691,7 +694,13 @@ impl Stats {
     }
 
     pub(crate) fn update(&self, id: &str, f: impl FnOnce(&mut SessionStats)) {
-        f(self.sessions.lock().unwrap().entry(id.to_string()).or_default());
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions.entry(id.to_string()).or_default();
+        let working = s.activity == Some(Activity::Working);
+        f(s);
+        if !working && s.activity == Some(Activity::Working) {
+            s.turns += 1;
+        }
     }
 }
 
