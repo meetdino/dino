@@ -189,10 +189,25 @@ pub(crate) struct Queue {
     /// The last message typed in, until the agent is seen taking it: the next waits for that.
     #[serde(skip)]
     handed: Option<Handed>,
-    /// Who sent the last one typed in (its `from`): whom the turn it starts answers.
+    /// WhatsApp's receiver's: what was typed into it for someone, its answer not sent yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) owed: Vec<Owed>,
+    /// The `n` of the last of `owed`.
     #[serde(default)]
-    pub(crate) from: Option<String>,
+    owed_last: u64,
 }
+
+/// A message typed into WhatsApp's receiver for someone (see `ipc::Asked`), in the conversation it
+/// had then: one gone from it (`/clear`) is no longer owed.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Owed {
+    #[serde(flatten)]
+    asked: ipc::Asked,
+    conversation: Option<String>,
+}
+
+/// At most this many are owed: an answer older than all those is given up on.
+const OWED_KEPT: usize = 50;
 
 #[derive(Clone)]
 struct Handed {
@@ -213,7 +228,7 @@ pub(crate) fn load_queues(home: &Path) -> HashMap<String, Queue> {
 /// Written whole through a rename, private: they're the user's words.
 fn save_queues(home: &Path, queues: &HashMap<String, Queue>) {
     use std::os::unix::fs::OpenOptionsExt;
-    let kept: HashMap<&String, &Queue> = queues.iter().filter(|(_, q)| !q.items.is_empty() || q.sent > 0).collect();
+    let kept: HashMap<&String, &Queue> = queues.iter().filter(|(_, q)| !q.items.is_empty() || q.sent > 0 || q.owed_last > 0).collect();
     let tmp = home.join(".queued.json.tmp");
     let wrote = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| {
         use std::io::Write;
@@ -224,10 +239,23 @@ fn save_queues(home: &Path, queues: &HashMap<String, Queue>) {
     }
 }
 
-/// Type `text` into `s` and submit it, for the user, and wait for it to be taken.
+/// Type `text` into `s` and submit it, for the user, and wait for it to be taken. Into WhatsApp's
+/// receiver for someone (`from`), its answer is owed to them: its prompt comes after where its
+/// conversation ends now.
 fn hand(d: &Daemon, s: &Session, q: &mut Queue, text: &str, from: Option<String>) {
     *s.messaged_by.lock().unwrap() = None;
-    q.from = from;
+    forget(d, s, q);
+    if let Some(from) = from.filter(|_| is_receiver(d, &s.id)) {
+        let conversation = super::network::conversation(s);
+        let file = conversation.as_ref().and_then(|c| s.adapter()?.transcript(c));
+        let at = file.and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len());
+        q.owed_last += 1;
+        q.owed.push(Owed { asked: ipc::Asked { n: q.owed_last, from, at }, conversation });
+        if q.owed.len() > OWED_KEPT {
+            let gone = q.owed.remove(0);
+            eprintln!("{} dinod: the answer to message {} to WhatsApp's receiver isn't sent: {OWED_KEPT} came after it", super::stamp(), gone.asked.n);
+        }
+    }
     send_input(s, text, true);
     let st = d.proxy.stats.session(&s.id);
     q.handed = Some(Handed { at: Instant::now(), requests: st.requests, turns: st.turns });
@@ -306,6 +334,36 @@ pub(crate) fn deliver(d: &Daemon) {
     if changed {
         save_queues(&d.home, &queues);
     }
+}
+
+/// What's owed of session `s`'s answers (see `hand`): none once it isn't the receiver, nor from a
+/// conversation it's left.
+pub(crate) fn asked(d: &Daemon, s: &Session, q: Option<&Queue>) -> Vec<ipc::Asked> {
+    let Some(q) = q.filter(|_| is_receiver(d, &s.id)) else { return vec![] };
+    let now = super::network::conversation(s);
+    q.owed.iter().filter(|o| o.conversation == now).map(|o| o.asked.clone()).collect()
+}
+
+/// Those owed by session `id` up to `n` were sent.
+pub(crate) fn answered(d: &Daemon, id: &str, n: u64) {
+    let Ok(s) = find(d, id) else { return };
+    let mut queues = d.queues.lock().unwrap();
+    let Some(q) = queues.get_mut(id) else { return };
+    forget(d, &s, q);
+    q.owed.retain(|o| o.asked.n > n);
+    save_queues(&d.home, &queues);
+}
+
+/// What `s` no longer owes (see `asked`) dropped, said in dinod's log.
+fn forget(d: &Daemon, s: &Session, q: &mut Queue) {
+    let owed: Vec<u64> = asked(d, s, Some(q)).iter().map(|a| a.n).collect();
+    q.owed.retain(|o| {
+        let kept = owed.contains(&o.asked.n);
+        if !kept {
+            eprintln!("{} dinod: the answer to message {} to WhatsApp's receiver isn't sent: that's another conversation or receiver now", super::stamp(), o.asked.n);
+        }
+        kept
+    });
 }
 
 /// Drop session `id`'s queued messages: how many, and the `n` of the last queued by then.
@@ -548,6 +606,16 @@ pub(crate) fn load_receiver(home: &Path) -> Option<String> {
 /// Session `id` is WhatsApp's receiver from now on (`None`: none is).
 pub(crate) fn set_receiver(d: &Daemon, id: Option<&str>) {
     *d.receiver.lock().unwrap() = id.map(str::to_string);
+    // What the one before owed isn't sent.
+    let mut queues = d.queues.lock().unwrap();
+    let before: Vec<&mut Queue> = queues.iter_mut().filter(|(other, q)| Some(other.as_str()) != id && !q.owed.is_empty()).map(|(_, q)| q).collect();
+    if !before.is_empty() {
+        for q in before {
+            eprintln!("{} dinod: {} answers of WhatsApp's last receiver aren't sent: there's another now", super::stamp(), std::mem::take(&mut q.owed).len());
+        }
+        save_queues(&d.home, &queues);
+    }
+    drop(queues);
     let file = receiver_file(&d.home);
     let wrote = match id {
         Some(id) => std::fs::create_dir_all(file.parent().unwrap()).and_then(|()| std::fs::write(&file, id)),

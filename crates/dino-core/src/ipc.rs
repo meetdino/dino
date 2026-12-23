@@ -623,6 +623,11 @@ pub enum Request {
     CancelQueued {
         id: String,
     },
+    /// The answers to WhatsApp's receiver's `asked` up to `n` were sent (`Ok`).
+    Answered {
+        id: String,
+        n: u64,
+    },
     /// The session WhatsApp talks to (`dino whatsapp`): the one kept, started again in place if
     /// it ended, or, with `new` or none kept, a new Claude in a folder of its own (answers
     /// `Created`). What it sends other sessions (`Message` with it as `by`) is the user's: it
@@ -1328,15 +1333,23 @@ pub struct SessionInfo {
     /// messages wait for it to be sent or a turn to start, and other agents' are refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsent: bool,
-    /// Who sent the user's message dinod typed into it last (its `from`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub messaged_from: Option<String>,
-    /// Turns its agent has started, as dino counts them: a prompt taken, not a permission answered.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub turns: u64,
+    /// WhatsApp's receiver: the messages dinod typed into it for someone whose answers aren't
+    /// sent yet, oldest first (`Answered` once one is).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<Asked>,
     /// It's the session WhatsApp talks to (`Request::Receiver`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub receiver: bool,
+}
+
+/// A message dinod typed into WhatsApp's receiver for someone, its answer owed to them: its prompt
+/// is the first in the receiver's conversation at or after `at`, where that ended as it went in.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct Asked {
+    /// Counts up for the receiver, across dinod restarts.
+    pub n: u64,
+    pub from: String,
+    pub at: u64,
 }
 
 /// A message from the user waiting for its session's turn to end (`Request::UserMessage`).
@@ -1883,10 +1896,6 @@ pub struct ModelRow {
     #[serde(flatten)]
     pub model: crate::providers::ProviderModel,
     pub agents: Vec<crate::compat::Verdict>,
-}
-
-fn is_zero(n: &u64) -> bool {
-    *n == 0
 }
 
 #[cfg(test)]

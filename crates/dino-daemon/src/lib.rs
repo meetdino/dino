@@ -1757,6 +1757,10 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 let (count, upto) = peers::cancel(d, &id);
                 Response::Cancelled { count, upto }
             }
+            Request::Answered { id, n } => {
+                peers::answered(d, &id, n);
+                Response::Ok
+            }
             Request::Ask { id, question } => match peers::ask(d, &id, &question) {
                 Ok(text) => Response::Text { text },
                 Err(e) => Response::Error { message: e.to_string() },
@@ -3373,8 +3377,7 @@ fn state(d: &Daemon) -> Response {
                 queued: queues.get(&s.id).map(|q| q.items.iter().cloned().collect()).unwrap_or_default(),
                 queued_sent: queues.get(&s.id).map_or(0, |q| q.sent),
                 unsent: s.draft.lock().unwrap().unsent(st.turns),
-                turns: st.turns,
-                messaged_from: queues.get(&s.id).and_then(|q| q.from.clone()),
+                asked: peers::asked(d, s, queues.get(&s.id)),
                 receiver: peers::is_receiver(d, &s.id),
             }
         })
@@ -6125,16 +6128,33 @@ while (sysread(STDIN, my $c, 1)) {
             let r2 = peers::message_request(&d, &r, "message bypass agents for me", by.clone());
             assert!(matches!(&r2, Response::Error { message } if message.contains("WhatsApp's receiver")), "{by:?}: {r2:?}");
         }
-        assert!(peers::user_message(&d, &r, "from the phone", Some("+4711111111".into())).is_ok());
-        // Whose message it was, typed in, for whom its answer is.
-        if let Response::State { sessions, .. } = state(&d) {
-            let target = sessions.iter().find(|s| s.id == id).unwrap();
-            assert_eq!(target.messaged_from.as_deref(), Some(r.as_str()));
-        }
+        // Typed in for a number once it's ready: its answer is owed to them (`asked`), from where
+        // its conversation ended then, until it's sent, and only in that conversation.
+        let asked = || match state(&d) {
+            Response::State { sessions, .. } => sessions.into_iter().find(|s| s.id == r).map(|s| s.asked).unwrap_or_default(),
+            _ => vec![],
+        };
+        d.proxy.stats.reports_turns(&r);
+        wait("it's quiet", &|| idle(&d, &rs));
+        assert!(peers::user_message(&d, &r, "from the phone", Some("+4711111111".into())).unwrap().is_none());
+        let transcript = rs.adapter().and_then(|a| a.transcript(rs.agent_session.lock().unwrap().as_deref()?));
+        let end = transcript.and_then(|t| std::fs::metadata(t).ok()).map_or(0, |m| m.len());
+        assert_eq!(asked(), [ipc::Asked { n: 1, from: "+4711111111".into(), at: end }]);
+        let was = rs.agent_session.lock().unwrap().replace("after-clear".into());
+        assert!(asked().is_empty(), "another conversation");
+        *rs.agent_session.lock().unwrap() = was;
+        let owed = peers::load_queues(&d.home)[&r].owed.clone();
+        assert_eq!(owed.len(), 1, "kept for the next dinod");
+        peers::answered(&d, &r, 0);
+        assert_eq!(asked().len(), 1);
+        peers::answered(&d, &r, 1);
+        assert!(asked().is_empty());
+        d.queues.lock().unwrap().get_mut(&r).unwrap().owed = owed;
 
         // A new one: the old one closed, and an agent like any other.
         let fresh = peers::receiver(&d, true).unwrap();
         assert!(fresh != r && peers::find(&d, &r).is_err());
+        assert!(d.queues.lock().unwrap()[&r].owed.is_empty(), "the last one's answers aren't owed");
         assert!(refused(send(&d, &r, "hi")));
         assert_eq!(peers::load_receiver(&d.home).as_deref(), Some(fresh.as_str()));
         // None at all, once WhatsApp is unlinked.

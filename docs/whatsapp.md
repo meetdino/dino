@@ -85,10 +85,13 @@ change its model in the app like any session's. It shows in dino with your other
 can see what it did.
 
 What you write goes to it as if you'd typed it. If it's busy, the message is queued in dino (you're
-told) and goes in once it's ready. When it finishes a turn, its reply comes back to whoever sent
-the message that started that turn, whole: a long one in several messages, split between
-paragraphs or sentences, at most four (the last says it was cut). Other sessions' agents can't
-message the receiver: only you, from WhatsApp or at the Mac, tell it things.
+told) and goes in once it's ready. dino notes who sent each message it types in, and when the
+receiver's turn on it is over, its reply goes back to that number, whole: a long one in several
+messages, split between paragraphs or sentences, at most four (the last says it was cut). What's
+typed into the receiver at the Mac is answered there only, and a message whose conversation the
+receiver left (`/clear`, `/receiver new`) before answering isn't answered on WhatsApp. Other
+sessions' agents can't message the receiver: only you, from WhatsApp or at the Mac, tell it
+things.
 
 What the receiver sends another session counts as yours: it reaches agents in bypass mode, which
 another session's agent can't message, and if that session is busy, has a question on its screen
