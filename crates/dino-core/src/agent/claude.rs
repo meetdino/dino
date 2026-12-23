@@ -270,21 +270,6 @@ impl Agent for Claude {
         None
     }
 
-    // Shift+Tab, Claude Code 2.1: manual → accept edits → plan → bypass (when started with it
-    // allowed) → auto (when the account and model have it) → manual.
-    fn mode_cycle(&self, args: &[String]) -> Option<(&'static str, Vec<&'static str>)> {
-        let bypass = args.iter().enumerate().any(|(i, a)| {
-            matches!(a.as_str(), "--dangerously-skip-permissions" | "--allow-dangerously-skip-permissions" | "--permission-mode=bypassPermissions")
-                || (a == "--permission-mode" && args.get(i + 1).is_some_and(|v| v == "bypassPermissions"))
-        });
-        let mut order = vec!["ask", "edits", "plan"];
-        if bypass {
-            order.push("bypass");
-        }
-        order.push("auto");
-        Some(("\x1b[Z", order))
-    }
-
     // Bypass in Shift+Tab's cycle from the start, so switching into it is a keypress. Only once
     // Claude's warning about bypass is out of the way: until the user accepts it, the flag puts
     // that warning up as every session starts, and declining it quits (seen with 2.1.291).

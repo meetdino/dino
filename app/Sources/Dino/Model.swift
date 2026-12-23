@@ -137,8 +137,6 @@ final class DinoModel: ObservableObject {
     @Published var showNewProject = false
     /// The new-session picker that's open (StartSession.swift): where, then which agent.
     @Published var startRequest: StartRequest?
-    /// The toolbar's mode, model or effort picker that's open (⇧⌘M, ⇧⌘I, ⇧⌘E).
-    @Published var controlPicker: ControlKind?
     /// A session worktree the user is about to close, and whether its changes come along.
     @Published var closingWorktree: ClosingWorktree?
     /// Clean Up… waiting on the user's yes.
@@ -1332,18 +1330,6 @@ final class DinoModel: ObservableObject {
     func mergePR(_ session: String) async throws {
         let pr = try await Task.detached { try DinoConnection(path: DinoEnvironment.socketPath).prMerge(session: session) }.value
         acted[session] = pr
-    }
-
-    /// Turn automatic fixing or merging of the session's PR on or off; the next poll shows it.
-    /// The agent restarts with them, resuming its conversation; mid-turn, once the turn is over.
-    func setControls(_ session: String, _ controls: Controls) {
-        Task.detached {
-            do {
-                try DinoConnection(path: DinoEnvironment.socketPath).setControls(session: session, controls: controls)
-            } catch {
-                await MainActor.run { self.error = "\(error)" }
-            }
-        }
     }
 
     /// Stop a server the agent left running; the agent sees its command end.

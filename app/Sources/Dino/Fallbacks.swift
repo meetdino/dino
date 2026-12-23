@@ -336,3 +336,13 @@ struct LimitNotice: View {
         }
     }
 }
+
+/// 46k, 200k, 1.05M: for sizes, where tokens()'s decimal would be noise.
+func roundTokens(_ n: UInt64) -> String {
+    switch n {
+    case ..<1000: "\(n)"
+    case 1_000..<999_500: "\(Int((Double(n) / 1e3).rounded()))k"
+    case 999_500..<999_995_000: (Double(n) / 1e6).formatted(.number.precision(.fractionLength(0...2))) + "M"
+    default: (Double(n) / 1e9).formatted(.number.precision(.fractionLength(0...2))) + "B"
+    }
+}

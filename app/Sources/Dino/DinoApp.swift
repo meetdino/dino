@@ -169,7 +169,6 @@ struct DinoApp: App {
                     Button("Fork with Options…") { model.forking = model.selectedSession }
                         .keyboardShortcut("b", modifiers: [.command, .option, .control])
                         .disabled(!(model.selectedSession.map(model.canFork) ?? false))
-                    ControlMenuItems().environmentObject(model)
                     if let s = model.selectedSession { UsingMenuItems(session: s, last: true).environmentObject(model) }
                 }
                 Divider()
@@ -299,10 +298,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         QuickTerminal.shared.registerKey()
         desktopKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             if e.window is QuickPanel { return QuickTerminal.shared.key(e) ? nil : e }
-            // Esc closes the toolbar's pickers wherever the keyboard is: their rows are buttons,
-            // which don't take Esc themselves.
-            if e.keyCode == 53, let model = self?.model, model.controlPicker != nil || model.showPR || model.showPalette || model.showSessionSearch {
-                model.controlPicker = nil
+            // Esc closes the PR popover and the palettes wherever the keyboard is: their rows are
+            // buttons, which don't take Esc themselves.
+            if e.keyCode == 53, let model = self?.model, model.showPR || model.showPalette || model.showSessionSearch {
                 model.showPR = false
                 model.showPalette = false
                 model.showSessionSearch = false
@@ -682,10 +680,9 @@ struct Terminals: View {
             }
         }
         .toolbar {
-            // The toolbar reads left to right as what the session is set to, then what you can
-            // open: leading, over the tabs, the selected session's mode, model and effort (in a
-            // split, the focused pane's); trailing, the panes. Its name is its tab's, and its
-            // pane's in a split, not said again here; a plain shell leaves the toolbar bare.
+            // Leading, over the tabs: only what dino itself routes the selected session through,
+            // when it does (in a split, the focused pane's). Its mode, model and effort are the
+            // agent's own, set in it. Trailing, the panes.
             ToolbarItem(placement: .navigation) {
                 if let s = model.sessions.first(where: { $0.id == model.selected }) {
                     // Its settings come from its own observable: a change there redraws this, not
@@ -727,7 +724,8 @@ struct TrailingToolbarSpace: ToolbarContent {
 
 /// Changes, Preview and Tasks as one control at the toolbar's trailing edge, like Xcode's inspector
 /// toggles: each shows its pane in place of the others, and the open one stays pressed. There only
-/// while it has something to act on: a session is selected, or one of its panes is open.
+/// while it has something to act on: a session is selected, or one of its panes is open; Tasks
+/// only while something runs in the background or its pane is open.
 struct SidePanePicker: View {
     @EnvironmentObject var model: DinoModel
 
@@ -748,13 +746,13 @@ struct SidePanePicker: View {
                 }
                 .help(remote ?? "Preview (⌥⌘P): view this session's dev server or any local page")
                 .disabled(remote != nil && !preview)
-                Toggle(isOn: Binding(get: { tasks }, set: { _ in model.toggleTasks() })) {
-                    Label(running > 0 ? "Tasks, \(running) running" : "Tasks", systemImage: "checklist")
+                // Only while something runs in the background, or to close it: ⌥⌘T opens it any time.
+                if running > 0 || tasks {
+                    Toggle(isOn: Binding(get: { tasks }, set: { _ in model.toggleTasks() })) {
+                        Label(running > 0 ? "Tasks, \(running) running" : "Tasks", systemImage: "checklist")
+                    }
+                    .help(running > 0 ? "Tasks (⌥⌘T): \(running) subagents or commands running in the background" : "Tasks (⌥⌘T)")
                 }
-                .help(running > 0
-                    ? "Tasks (⌥⌘T): \(running) subagents or commands running in the background"
-                    : session?.reportsTasks == true ? "Tasks (⌥⌘T): the agent's to-do list, subagents and background commands" : "Tasks (⌥⌘T): this agent doesn't report its tasks")
-                .disabled(!(session?.reportsTasks ?? false) && !tasks)
             }
             .toggleStyle(.button)
             .labelStyle(.iconOnly)
@@ -1212,22 +1210,6 @@ struct SidebarHeading<Trailing: View>: View {
         .padding(.top, 8)
         .selectionDisabled()
         .accessibilityAddTraits(.isHeader)
-    }
-}
-
-/// For a session whose program ended: start it again in place (Enter in its pane does the same).
-struct ResumeButton: View {
-    @EnvironmentObject var model: DinoModel
-    let session: SessionInfo
-
-    var body: some View {
-        let shell = session.agent_id == "shell"
-        Button { model.resume(session.id) } label: {
-            Label(shell ? "Restart" : "Resume", systemImage: "play.fill")
-        }
-        .labelStyle(.titleAndIcon)
-        .controlSize(.small)
-        .help(shell ? "Start a new shell in the same folder (Enter in the pane)" : "Resume the conversation where it left off (Enter in the pane)")
     }
 }
 

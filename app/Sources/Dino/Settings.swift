@@ -935,7 +935,7 @@ private struct ShellPane: View {
                     set: { on in store.update { $0.machine.shell_agents = on } }
                 )) {
                     Text("Show agents started in a shell in the sidebar")
-                    Text("When you run `claude`, `codex` or another agent in a dino shell, it's a session like any dino starts: in the sidebar with its turns, questions and tasks, its mode and model in the toolbar, and back on its conversation when dino restarts. When it exits, the shell is a plain shell again. Requires Shell integration. To keep a shell a plain terminal, choose Keep as Terminal from its menu.")
+                    Text("When you run `claude`, `codex` or another agent in a dino shell, it's a session like any dino starts: in the sidebar with its turns, questions and tasks, and back on its conversation when dino restarts. When it exits, the shell is a plain shell again. Requires Shell integration. To keep a shell a plain terminal, choose Keep as Terminal from its menu.")
                 }
                 .disabled(store.settings?.machine.shell_integration == false)
                 .orgLocked("machine.shell_agents")
@@ -1313,7 +1313,7 @@ private struct BypassSection: View {
                 }
             )) {
                 Text("Allow bypass permissions mode")
-                Text("In bypass permissions mode, an agent edits files and runs any command without asking you. When this is on and you've accepted Claude Code's own warning about it, Claude Code starts with it in its Shift+Tab cycle, so switching to it needs no restart, and doesn't block edits in plan mode either. When this is off, the mode isn't offered, and no session can start in it or switch to it. Sessions already in it keep running.")
+                Text("In bypass permissions mode, an agent edits files and runs any command without asking you. When this is on and you've accepted Claude Code's own warning about it, Claude Code starts with it in its Shift+Tab cycle, so you can switch to it there, and doesn't block edits in plan mode either. When this is off, the mode isn't offered, and no session starts in it or has it in its Shift+Tab cycle. Sessions already in it keep running.")
             }
             .orgLocked("policies.allow_bypass")
             .settingAnchor("allow-bypass")
@@ -1853,7 +1853,7 @@ private struct AgentDefaultsPane: View {
                 .settingAnchor(i == 0 ? "agent-defaults" : "agent-defaults-\(l.agent_id)")
             }
             Section {} footer: {
-                Footnote("New sessions start with these unless you pick something else when you start one. Default uses the agent's own settings. To change a running session, use its toolbar, or press ⇧⌘M for mode, ⇧⌘I for model, or ⇧⌘E for effort.")
+                Footnote("New sessions start with these unless you pick something else when you start one. Default uses the agent's own settings. To change a running session's, change them in the agent itself.")
             }
         }
         .formStyle(.grouped)

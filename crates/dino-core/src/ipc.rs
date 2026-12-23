@@ -172,13 +172,6 @@ pub enum Request {
         id: String,
         on: bool,
     },
-    /// Change a session's mode, model or effort. The agent restarts, resuming its conversation;
-    /// mid-turn, that waits until the turn is over. Each field replaces the session's, so `None`
-    /// goes back to the agent's own default.
-    SetControls {
-        id: String,
-        controls: Controls,
-    },
     /// Stop a background command session `id`'s agent left serving (see `SessionInfo::servers`).
     StopServer {
         id: String,
@@ -1164,16 +1157,10 @@ pub struct SessionInfo {
     /// The last local web address the agent printed (a dev server it started), to offer a preview of.
     #[serde(default)]
     pub local_url: Option<String>,
-    /// The mode, model and effort it runs with.
+    /// The mode, model and effort it runs with: its mode and model as the agent says they are
+    /// now (changed in the agent itself: Claude's Shift+Tab, `/model`), else as it was started.
     #[serde(default)]
     pub controls: Controls,
-    /// Asked for mid-turn; applied (by a restart) once the turn is over.
-    #[serde(default)]
-    pub pending: Option<Controls>,
-    /// The permission mode the agent says it's in, in dino's words: it can differ from `controls`
-    /// when changed in the agent itself (Claude's Shift+Tab).
-    #[serde(default)]
-    pub agent_mode: Option<String>,
     /// The model the agent says it's on, as it names it, once it has said since it started:
     /// `controls` shows it over the one it was started with, which it no longer is when changed in
     /// the agent itself (`/model`). Unlike `last_model`, never a side call's (a title, a probe).
