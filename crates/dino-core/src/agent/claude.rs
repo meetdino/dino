@@ -270,6 +270,22 @@ impl Agent for Claude {
         None
     }
 
+    /// Its input box, empty, between its two rules, and below them its footer not saying "esc to
+    /// interrupt", which it says while it works (Claude Code 2.1.357); a dialog takes the box's place.
+    /// In a narrow pane it cuts its footer short ("⏵⏵ auto mode on · esc t…") or wraps it, so a
+    /// footer cut short, or with any part of those words, may be saying it and isn't taken as ready.
+    fn at_prompt(&self, screen: &str) -> bool {
+        let working = |l: &&str| {
+            let l = l.trim_end().to_lowercase();
+            l.ends_with('…') || l.ends_with("...") || l.contains("esc") || l.contains("interrupt")
+        };
+        let rule = |l: &str| l.trim().chars().count() >= 3 && l.trim().chars().all(|c| c == '─');
+        let lines: Vec<&str> = screen.lines().collect();
+        let Some(below) = lines.iter().rposition(|l| rule(l)) else { return false };
+        let footer = &lines[below + 1..];
+        below >= 2 && rule(lines[below - 2]) && lines[below - 1].trim() == "❯" && footer.iter().filter(|l| !l.trim().is_empty()).count() <= 3 && !footer.iter().any(working)
+    }
+
     // Shift+Tab, Claude Code 2.1: manual → accept edits → plan → bypass (when started with it
     // allowed) → auto (when the account and model have it) → manual.
     fn mode_cycle(&self, args: &[String]) -> Option<(&'static str, Vec<&'static str>)> {

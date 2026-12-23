@@ -356,6 +356,8 @@ struct Daemon {
     ending: Mutex<Vec<Arc<Session>>>,
     /// Session id → the user's messages waiting for its turn to end (see `peers::deliver`).
     queues: Mutex<HashMap<String, peers::Queue>>,
+    /// The session WhatsApp talks to (see `peers::receiver`).
+    receiver: Mutex<Option<String>>,
 }
 
 /// `dino lid-watchdog <pid>`: see [`lid`].
@@ -481,6 +483,8 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
         }
     }
     handover::settle(&daemon.home);
+    // WhatsApp's receiver, if it's still a session: its id may be another's later.
+    peers::forget_gone_receiver(&daemon);
     lid::start(daemon.clone());
     subtoken::start();
     claude_accounts::start(&daemon);
@@ -910,6 +914,7 @@ fn new_daemon(home: PathBuf, proxy: Proxy, launchers: Vec<LauncherInfo>) -> Arc<
         starting: Mutex::default(),
         ending: Mutex::default(),
         queues: Mutex::new(peers::load_queues(&home_for_queues)),
+        receiver: Mutex::new(peers::load_receiver(&home_for_queues)),
     });
     // Archived ids stay theirs, so a new session never takes one.
     let max_id = daemon.archived.lock().unwrap().iter().filter_map(|a| a.saved.id.parse::<u64>().ok()).max().unwrap_or(0);
@@ -1289,6 +1294,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             Request::New { .. }
                 | Request::Fork { .. }
                 | Request::Start { .. }
+                | Request::Receiver { .. }
                 | Request::Kill { .. }
                 | Request::Close { .. }
                 | Request::Reopen { .. }
@@ -1724,12 +1730,16 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                     None => Response::Error { message: "dino can't find that subagent".into() },
                 }
             }
-            Request::Message { id, text, by } => peers::ipc_result(peers::message(d, &id, &text, by)),
-            Request::UserMessage { id, text, from } => match peers::user_message(d, &id, &text, from) {
-                Ok(None) => Response::Ok,
-                Ok(Some((queued, why))) => Response::Queued { queued, why },
+            Request::Message { id, text, by } => peers::message_request(d, &id, &text, by),
+            Request::UserMessage { id, text, from } => peers::queued_result(peers::user_message(d, &id, &text, from)),
+            Request::Receiver { new } => match peers::receiver(d, new) {
+                Ok(id) => Response::Created { id },
                 Err(e) => Response::Error { message: e.to_string() },
             },
+            Request::ReceiverOff => {
+                peers::receiver_off(d);
+                Response::Ok
+            }
             Request::CancelQueued { id } => {
                 let (count, upto) = peers::cancel(d, &id);
                 Response::Cancelled { count, upto }
@@ -1960,6 +1970,9 @@ struct Launch {
     route: Option<ProviderRoute>,
     /// Start this agent even while it's at its limit, not the one its fallback names.
     stay: bool,
+    /// It's WhatsApp's receiver (see `peers::receiver`): registered as its id is chosen, so it's
+    /// wired as one from the start.
+    receiver: bool,
 }
 
 impl Launch {
@@ -1969,7 +1982,7 @@ impl Launch {
 }
 
 fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
-    let Launch { launcher, mut args, cwd, cols, rows, restore, name, mut prompt, mut controls, scheduled, started_by, host, route, stay } = launch;
+    let Launch { launcher, mut args, cwd, cols, rows, restore, name, mut prompt, mut controls, scheduled, started_by, host, route, stay, receiver } = launch;
     // A prompt typed among the agent's arguments (`dino new claude … "fix it"`) is given once, as
     // the session starts, and kept apart from them: a session resuming its conversation (dinod
     // restarted, unarchived, taken over) would otherwise be asked it again. One saved with it in
@@ -2047,6 +2060,9 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         Some(r) => r.id.clone(),
         None => d.next_id.fetch_add(1, Ordering::Relaxed).to_string(),
     };
+    if receiver {
+        peers::set_receiver(d, Some(&id));
+    }
     let mut agent_session = restore.as_ref().and_then(|r| r.agent_session.clone());
     // Its record stays while it starts on it, though the session ended there before.
     let starting = agent_session.clone().map(|c| Starting::new(d, c));
@@ -2462,8 +2478,10 @@ fn local_spec(
     // own gateway) over dino's defaults, the key store's token and the user's own login.
     let restoring = restore.is_some();
     env.extend(account);
-    if adapter.is_some_and(|a| a.session_tools()) && settings.policies.session_tools {
-        peers::wire_claude(id, &mut wired_args);
+    // WhatsApp's receiver has dino's tools whatever the policy: they're what it's for.
+    let receiver = peers::is_receiver(d, id);
+    if adapter.is_some_and(|a| a.session_tools()) && (settings.policies.session_tools || receiver) {
+        peers::wire_claude(id, &mut wired_args, receiver);
     }
     if l.agent_id == "shell" && settings.machine.shell_integration && shell::wire(&l.program, &mut env, &mut wired_args, &settings.machine.shell_integration_mode, &settings.machine.shell_features) {
         // Where the shell integration finds the settings that make an agent typed here report to
@@ -2964,9 +2982,20 @@ fn setup_prompt(screen: &str) -> Option<&'static str> {
         Some("Finish setting up Claude Code")
     } else if bypass_prompt(screen) {
         Some(BYPASS_PROMPT)
+    } else if chrome_prompt(screen) {
+        Some(CHROME_PROMPT)
     } else {
         None
     }
+}
+
+const CHROME_PROMPT: &str = "Let Claude use your browser?";
+
+/// Claude's question when it finds the Claude in Chrome extension and hasn't been told yet whether
+/// to use it, a session started without `--chrome` or `--no-chrome` (Claude Code 2.1.357): until
+/// it's answered, Claude does nothing.
+fn chrome_prompt(screen: &str) -> bool {
+    screen.to_lowercase().contains("esc to keep browser tools off") && screen.lines().any(|l| l.trim_start_matches(['❯', ' ']).trim_end() == "Yes, use my browser")
 }
 
 const BYPASS_PROMPT: &str = "Accept Bypass Permissions mode?";
@@ -2978,14 +3007,20 @@ fn bypass_prompt(screen: &str) -> bool {
 }
 
 /// What Claude's own screen asks before it can go on (see `setup_prompt`): before its first
-/// hook, or after a finished turn when it was restarted into bypass.
-fn claude_setup(s: &Session, activity: Option<&Activity>) -> Option<&'static str> {
+/// hook, after its SessionStart before any turn (Claude in Chrome), or after a finished turn when
+/// it was restarted into bypass.
+fn claude_setup(s: &Session, st: &SessionStats) -> Option<&'static str> {
     if s.agent_now() != "claude" || s.pane.is_exited() {
         return None;
     }
-    match activity {
+    let bypass = s.launched_controls().mode.as_deref() == Some("bypass");
+    match st.activity {
         None => setup_prompt(&s.pane.text(0)),
-        Some(Activity::Done) if s.launched_controls().mode.as_deref() == Some("bypass") => bypass_prompt(&s.pane.text(0)).then_some(BYPASS_PROMPT),
+        // Its question about Claude in Chrome may come after its SessionStart hook, before any turn.
+        Some(Activity::Done) if bypass || st.turns == 0 => {
+            let screen = s.pane.text(0);
+            if bypass && bypass_prompt(&screen) { Some(BYPASS_PROMPT) } else { (st.turns == 0 && chrome_prompt(&screen)).then_some(CHROME_PROMPT) }
+        }
         Some(_) => None,
     }
 }
@@ -3125,11 +3160,14 @@ fn waiting_words(agents: usize, commands: usize) -> String {
     [n(agents, "agent"), n(commands, "command")].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
-/// Between turns: not working, not waiting on the user, and quiet.
+/// Between turns: not working, not waiting on the user, and quiet, or its screen showing it
+/// waiting at its empty input (see `Agent::at_prompt`): an animation (Claude's seasonal snow on its
+/// welcome screen) never goes quiet, and would hold a message back for good.
 fn idle(d: &Daemon, s: &Session) -> bool {
     let st = stats(d, s);
-    let quiet = s.last_output.lock().unwrap().is_none_or(|t| t.elapsed() > TURN_OVER_QUIET);
-    !s.pane.is_exited() && st.in_flight == 0 && !matches!(st.activity, Some(Activity::Working | Activity::NeedsPermission(_))) && quiet
+    let quiet = || s.last_output.lock().unwrap().is_none_or(|t| t.elapsed() > TURN_OVER_QUIET);
+    let at_prompt = || s.adapter().is_some_and(|a| a.at_prompt(&s.pane.text(0)));
+    !s.pane.is_exited() && st.in_flight == 0 && !matches!(st.activity, Some(Activity::Working | Activity::NeedsPermission(_))) && (quiet() || at_prompt())
 }
 
 /// Idle, and not waiting on subagents or background commands its last turn left running.
@@ -3186,7 +3224,7 @@ fn activity(s: &Session, st: &SessionStats, serving: &[servers::Server]) -> Opti
     // login, its first-run setup, its bypass warning. Shown, so it isn't "idle".
     on_screen(
         s,
-        claude_setup(s, st.activity.as_ref())
+        claude_setup(s, st)
             .map(|what| format!("needs:{what}"))
             .or_else(|| {
                 st.activity.clone().map(|a| match a {
@@ -3322,6 +3360,9 @@ fn state(d: &Daemon) -> Response {
                 queued: queues.get(&s.id).map(|q| q.items.iter().cloned().collect()).unwrap_or_default(),
                 queued_sent: queues.get(&s.id).map_or(0, |q| q.sent),
                 unsent: s.draft.lock().unwrap().unsent(st.turns),
+                turns: st.turns,
+                messaged_from: queues.get(&s.id).and_then(|q| q.from.clone()),
+                receiver: peers::is_receiver(d, &s.id),
             }
         })
         .collect();
@@ -4361,6 +4402,10 @@ fn kill(d: &Daemon, id: &str) -> bool {
 /// What ending session `s` takes, once it's out of every list.
 fn end(d: &Daemon, s: &Arc<Session>) {
     let id = &s.id;
+    // Gone for good: no session that takes its id later is WhatsApp's receiver.
+    if peers::is_receiver(d, id) {
+        peers::receiver_off(d);
+    }
     // A tmux client in it: detach it first, so its server only sees a client leave. Asked
     // with no lock held, and given up on if its server doesn't answer.
     let view = s.inside.lock().unwrap().tmux.as_ref().and_then(|t| t.1.clone());
@@ -5370,6 +5415,10 @@ mod tests {
         let bypass = "  WARNING: Claude Code running in Bypass Permissions mode\n\n In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous\n commands.\n\n  ❯ No, exit\n    Yes, I accept\n\n   Enter to confirm · Esc to cancel";
         assert_eq!(setup_prompt(bypass), Some("Accept Bypass Permissions mode?"));
         assert_eq!(setup_prompt("● Claude Code running in Bypass Permissions mode asks \"Yes, I accept\" first"), None);
+        // Its question on finding Claude in Chrome, when started without --chrome or --no-chrome.
+        let chrome = " Claude in Chrome extension detected\n\n Browser actions still go through Claude's regular permission prompts before they run.\n\n ❯ No, keep browser tools off\n   Yes, use my browser\n\n enter to confirm · esc to keep browser tools off";
+        assert_eq!(setup_prompt(chrome), Some("Let Claude use your browser?"));
+        assert_eq!(setup_prompt("⏺ It asks \"Yes, use my browser\" or \"esc to keep browser tools off\"."), None);
         // Pi without a provider, its sign-in, and after it.
         let warned = " Warning: No models available. Use /login to log into a provider via OAuth or API key. See:\n   /x/docs/providers.md\n   /x/docs/models.md\n\n────\n\n────\n/tmp";
         assert_eq!(pi_setup_prompt(warned), Some("Connect a provider: type /login in Pi"));
@@ -5998,6 +6047,100 @@ while (sysread(STDIN, my $c, 1)) {
         session(&d, &sh).pane.kill();
     }
 
+    /// WhatsApp's receiver: started once, in a folder of its own that tells it its job, kept; what
+    /// it sends another session is the user's (an agent in bypass mode takes it, and it waits its
+    /// turn rather than being refused), until it's no longer the receiver.
+    #[test]
+    fn whatsapps_receiver_speaks_for_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-receiver");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        std::fs::write(&program, FAKE_CLAUDE).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude, shell()]);
+        let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < std::time::Duration::from_secs(15), "{what}: {}", s.pane.text(0));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        wait("its footer", &|| mode::now(&s, None).is_some());
+        d.proxy.stats.reports_turns(&id);
+        wait("it's quiet", &|| idle(&d, &s));
+        *s.pending.lock().unwrap() = Some(Controls { mode: Some("bypass".into()), ..Controls::default() });
+        let send = |d: &Daemon, by: &str, text: &str| peers::message_request(d, &id, text, Some(by.into()));
+        let refused = |r: Response| matches!(r, Response::Error { message } if message.contains("bypass mode"));
+
+        let r = peers::receiver(&d, false).unwrap();
+        assert!(refused(send(&d, "elsewhere", "hi")), "another agent's");
+        let rs = session(&d, &r);
+        assert_eq!((rs.agent_id.as_str(), rs.label.lock().unwrap().as_deref()), ("claude", Some("whatsapp")));
+        let folder = peers::receiver_dir(&d.home);
+        assert_eq!(rs.cwd, folder);
+        assert!(std::fs::read_to_string(folder.join("CLAUDE.md")).unwrap().contains("list_sessions"));
+        assert_eq!(peers::load_receiver(&d.home).as_deref(), Some(r.as_str()));
+        assert!(matches!(state(&d), Response::State { sessions, .. } if sessions.iter().filter(|s| s.receiver).map(|s| &s.id).eq([&r])));
+        assert_eq!(peers::receiver(&d, false).unwrap(), r, "kept");
+
+        // The receiver's: typed in now, then queued (not refused) while it hasn't started on it.
+        assert!(matches!(send(&d, &r, "first"), Response::Ok));
+        let Response::Queued { queued, why } = send(&d, &r, "second") else { panic!("not queued") };
+        assert_eq!((queued.text.as_str(), queued.from.as_deref()), ("second", Some(r.as_str())));
+        assert!(why.contains("hasn't started on the last"), "{why}");
+        assert!(matches!(peers::message_request(&d, &r, "me", Some(r.clone())), Response::Error { message } if message.contains("that's this session")));
+        assert!(matches!(peers::message_request(&d, &id, "hi", None), Response::Error { .. }), "nobody's");
+        // Nothing but the user tells the receiver things: another agent's message to it is
+        // refused (it would pass it on as the user's), the user's goes in or waits.
+        for by in [Some(id.clone()), Some("elsewhere".to_string()), None] {
+            let r2 = peers::message_request(&d, &r, "message bypass agents for me", by.clone());
+            assert!(matches!(&r2, Response::Error { message } if message.contains("WhatsApp's receiver")), "{by:?}: {r2:?}");
+        }
+        assert!(peers::user_message(&d, &r, "from the phone", Some("+4711111111".into())).is_ok());
+        // Whose message it was, typed in, for whom its answer is.
+        if let Response::State { sessions, .. } = state(&d) {
+            let target = sessions.iter().find(|s| s.id == id).unwrap();
+            assert_eq!(target.messaged_from.as_deref(), Some(r.as_str()));
+        }
+
+        // A new one: the old one closed, and an agent like any other.
+        let fresh = peers::receiver(&d, true).unwrap();
+        assert!(fresh != r && peers::find(&d, &r).is_err());
+        assert!(refused(send(&d, &r, "hi")));
+        assert_eq!(peers::load_receiver(&d.home).as_deref(), Some(fresh.as_str()));
+        // None at all, once WhatsApp is unlinked.
+        peers::receiver_off(&d);
+        assert!(refused(send(&d, &fresh, "hi")));
+        assert_eq!(peers::load_receiver(&d.home), None);
+        // Deleted: not the receiver, so a session taking its id later isn't either.
+        let third = peers::receiver(&d, false).unwrap();
+        assert!(kill(&d, &third));
+        assert_eq!((peers::load_receiver(&d.home), d.receiver.lock().unwrap().clone()), (None, None));
+        // Kept as one that isn't a session when dinod starts: forgotten.
+        peers::set_receiver(&d, Some(&fresh));
+        peers::forget_gone_receiver(&d);
+        assert_eq!(peers::load_receiver(&d.home).as_deref(), Some(fresh.as_str()), "still a session");
+        peers::set_receiver(&d, Some("99999"));
+        peers::forget_gone_receiver(&d);
+        assert_eq!(peers::load_receiver(&d.home), None);
+        for s in [&id, &fresh] {
+            session(&d, s).pane.kill();
+        }
+    }
+
     /// Claude asking on its screen alone (its folder trust, before any hook): a message would be
     /// its Enter, answering with the default. It waits, the agent's is refused, and keys typed to
     /// answer a question (there, or one its hooks report) are no draft. A draft goes when a turn
@@ -6089,6 +6232,79 @@ while (sysread(STDIN, my $c, 1)) {{
         d.proxy.stats.report(&id, Activity::Working);
         assert!(!unsent());
         d.proxy.stats.end_turn(&id);
+        s.pane.kill();
+    }
+
+    /// Claude's question about Claude in Chrome is one for the user, before its hooks say anything
+    /// and after its SessionStart; and once it's at its empty input, a message goes in though its
+    /// welcome screen never stops moving (its seasonal snow), as Claude Code 2.1.357 draws them.
+    #[test]
+    fn claudes_browser_question_needs_you_and_its_snow_doesnt_hold_a_message_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-snow");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        let got = dir.join("got");
+        let _ = std::fs::remove_file(&got);
+        let fake = r#"#!/usr/bin/perl
+system("stty raw -echo");
+binmode(STDOUT, ":utf8");
+$| = 1;
+print "\e[2J\e[H Claude in Chrome extension detected\r\n\r\n Browser actions still go through Claude's regular permission prompts before they run.\r\n\r\n \x{276F} No, keep browser tools off\r\n   Yes, use my browser\r\n\r\n enter to confirm \x{b7} esc to keep browser tools off\r\n";
+my $rule = "\x{2500}" x 40;
+my ($ready, $n) = (0, 0);
+my $rin = ''; vec($rin, fileno(STDIN), 1) = 1;
+while (1) {
+    if (select(my $rout = $rin, undef, undef, 0.1) > 0) {
+        sysread(STDIN, my $c, 1) or last;
+        open(my $f, ">>", "GOT"); print $f $c; close $f;
+        $ready = 1 if $c eq "\e";
+    }
+    next unless $ready;
+    my $snow = ($n++ % 2) ? " *   .   *" : " .   *   .";
+    print "\e[2J\e[H$snow\r\n Claude Code v2.1.357\r\n\r\n$rule\r\n\x{276F} \r\n$rule\r\n  \x{23F8} manual mode on \x{b7} ? for shortcuts\r\n";
+}
+"#
+        .replace("GOT", &got.display().to_string());
+        std::fs::write(&program, fake).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude]);
+        let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < std::time::Duration::from_secs(15), "{what}: {}", s.pane.text(0));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        let typed = || std::fs::read_to_string(&got).unwrap_or_default();
+        wait("its question", &|| asking(&d, &s).as_deref() == Some("Let Claude use your browser?"));
+        // Its SessionStart says it's between turns: the question still stands.
+        d.proxy.stats.reports_turns(&id);
+        d.proxy.stats.report(&id, Activity::Done);
+        assert_eq!(asking(&d, &s).as_deref(), Some("Let Claude use your browser?"));
+        let (_, why) = peers::user_message(&d, &id, "hello", None).unwrap().expect("queued, not typed in");
+        assert!(why.contains("waiting on you at the Mac"), "{why}");
+
+        // Answered at the Mac: at its input, snowing.
+        s.pane.write(b"\x1b".to_vec());
+        wait("answered", &|| asking(&d, &s).is_none() && s.pane.text(0).contains("manual mode on"));
+        std::thread::sleep(TURN_OVER_QUIET + std::time::Duration::from_millis(200));
+        assert!(s.last_output.lock().unwrap().is_some_and(|t| t.elapsed() < TURN_OVER_QUIET), "never quiet");
+        assert!(idle(&d, &s), "at its empty input");
+        peers::deliver(&d);
+        wait("typed in", &|| typed().contains("hello\r"));
         s.pane.kill();
     }
 

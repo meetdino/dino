@@ -143,6 +143,12 @@ pub trait Agent: Sync {
     fn screen_mode(&self, _screen: &str) -> Option<String> {
         None
     }
+    /// Its screen shows it waiting at an empty input, nothing on and no dialog over it: ready for
+    /// a message however much else on the screen still moves (Claude's seasonal snow). `false`
+    /// when the screen can't say, and then only its output going quiet does.
+    fn at_prompt(&self, _screen: &str) -> bool {
+        false
+    }
     /// The key that steps it to its next permission mode in place, without a restart (Claude's
     /// Shift+Tab), and the modes it steps through in order as far as dino knows, for a session
     /// started with `args` (its mode flags included). `None` when it has no such key.
@@ -954,6 +960,27 @@ mod tests {
         // A dialog over the prompt: no footer, nothing said; nor in what it wrote higher up.
         assert_eq!(claude.screen_mode("⏵⏵ accept edits on\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"), None);
         assert_eq!(agent("codex").unwrap().screen_mode(&screen("⏵⏵ accept edits on")), None);
+    }
+
+    /// Claude waiting at its empty input, as Claude Code 2.1.357 draws it (from a real session's
+    /// screen, trimmed), and not while it works, with something typed, or a dialog in its place.
+    #[test]
+    fn claude_at_its_empty_input_is_read_off_its_screen() {
+        let claude = agent("claude").unwrap();
+        let rule = "─".repeat(40);
+        let screen = |input: &str, footer: &str| format!(" ▐▛███▛█   Claude Code v2.1.357\n\n❯ hi\n⏺ Hello.\n✻ Worked for 0s · done 10:55 AM\n{rule}\n{input}\n{rule}\n  {footer}\n\n");
+        assert!(claude.at_prompt(&screen("❯\u{a0}", "⏵⏵ auto mode on (shift+tab to cycle)")));
+        assert!(claude.at_prompt(&screen("❯ ", "⏸ manual mode on · ? for shortcuts")));
+        assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt")), "working");
+        // Working in a narrow pane, its footer cut short or wrapped.
+        assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on · esc t…")), "cut short");
+        assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ accept edits on (shift…")), "cut short before it");
+        assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on · esc to\n  interrupt")), "wrapped");
+        assert!(claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on")), "narrow, between turns");
+        assert!(!claude.at_prompt(&screen("❯ half a thought", "⏸ manual mode on · ? for shortcuts")), "typed into");
+        assert!(!claude.at_prompt(&format!("{rule}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel")), "a dialog");
+        assert!(!claude.at_prompt(" Claude in Chrome extension detected\n\n ❯ No, keep browser tools off\n   Yes, use my browser"));
+        assert!(!agent("codex").unwrap().at_prompt(&screen("❯ ", "? for shortcuts")));
     }
 
     /// The model Codex says it's on, as Codex 0.160 wrote its rollout (from a real one, trimmed):
