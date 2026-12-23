@@ -174,13 +174,33 @@ fn resolve(ask: &mut impl FnMut(Request) -> anyhow::Result<Response>, key: &str)
     let key = key.trim();
     anyhow::ensure!(!key.is_empty(), "say which session (its id or name, from list_sessions)");
     let Response::State { sessions, .. } = ask(Request::State)? else { anyhow::bail!("unexpected reply from dino") };
-    sessions
-        .iter()
-        .find(|s| s.id == key)
-        .or_else(|| sessions.iter().find(|s| s.name == key))
-        .or_else(|| sessions.iter().find(|s| s.name.eq_ignore_ascii_case(key)))
-        .map(|s| s.id.clone())
-        .ok_or_else(|| anyhow::anyhow!("no session {key:?}; list_sessions shows them"))
+    match pick(&sessions, key) {
+        Ok(s) => Ok(s.id.clone()),
+        Err(many) if many.is_empty() => anyhow::bail!("no session {key:?}; list_sessions shows them"),
+        Err(many) => anyhow::bail!("{key:?} could be any of {}: say which by its id", many.iter().map(|s| format!("{} (id {})", s.name, s.id)).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// The session `key` names: the one with that id, else that name or the name the user gave it,
+/// then in any case, else the one whose name or id starts with it, in any case. None or more than
+/// one: the ones it could be (none, or the choice to offer).
+pub(crate) fn pick<'a>(sessions: &'a [SessionInfo], key: &str) -> Result<&'a SessionInfo, Vec<&'a SessionInfo>> {
+    let key = key.trim();
+    fn names(s: &SessionInfo) -> impl Iterator<Item = &str> {
+        std::iter::once(s.name.as_str()).chain(s.label.as_deref())
+    }
+    let tries: [&dyn Fn(&SessionInfo) -> bool; 4] = [&|s| s.id == key, &|s| names(s).any(|n| n == key), &|s| names(s).any(|n| n.eq_ignore_ascii_case(key)), &|s| {
+        !key.is_empty() && names(s).chain([s.id.as_str()]).any(|n| n.get(..key.len()).is_some_and(|p| p.eq_ignore_ascii_case(key)))
+    }];
+    for matches in tries {
+        let found: Vec<&SessionInfo> = sessions.iter().filter(|s| matches(s)).collect();
+        match found.len() {
+            0 => continue,
+            1 => return Ok(found[0]),
+            _ => return Err(found),
+        }
+    }
+    Err(vec![])
 }
 
 /// One line about session `s`, for the agent.
@@ -206,8 +226,9 @@ fn describe(s: &SessionInfo, all: &[SessionInfo], me: Option<&str>) -> String {
     line
 }
 
-/// As dinod words it when refusing a message (`peers::status`), so the two agree.
-fn status(s: &SessionInfo) -> String {
+/// As dinod words it when refusing a message (`peers::status`), so the two agree: "idle" is when
+/// it takes one.
+pub(crate) fn status(s: &SessionInfo) -> String {
     let quiet = s.output_ms_ago.is_none_or(|ms| ms > 2500);
     match s.activity.as_deref() {
         _ if s.exited => "exited".into(),
@@ -246,6 +267,30 @@ mod tests {
         let refused = handle(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send_message","arguments":{}}}), None, true).unwrap();
         assert_eq!(refused["error"]["code"], -32602);
         assert_eq!(handle(&json!({"jsonrpc":"2.0","id":4,"method":"nope"}), None, false).unwrap()["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn sessions_are_picked_by_id_name_or_the_start_of_one() {
+        let s = |id: &str, name: &str, label: Option<&str>| SessionInfo { id: id.into(), name: name.into(), label: label.map(Into::into), ..Default::default() };
+        let all = [s("a1", "claude", None), s("a2", "claude-2", Some("Login fix")), s("b7", "Codex", None), s("c3", "zsh", None)];
+        let got = |key: &str| pick(&all, key).map(|s| s.id.as_str()).map_err(|m| m.iter().map(|s| s.id.as_str()).collect::<Vec<_>>());
+        assert_eq!(got("a2"), Ok("a2"));
+        // An exact name over the longer one it starts.
+        assert_eq!(got("claude"), Ok("a1"));
+        assert_eq!(got("CLAUDE"), Ok("a1"));
+        assert_eq!(got("codex"), Ok("b7"));
+        assert_eq!(got("login fix"), Ok("a2"));
+        assert_eq!(got("log"), Ok("a2"));
+        assert_eq!(got("cod"), Ok("b7"));
+        assert_eq!(got("z"), Ok("c3"));
+        assert_eq!(got("b"), Ok("b7"), "the start of an id");
+        assert_eq!(got("cl"), Err(vec!["a1", "a2"]));
+        assert_eq!(got("c"), Err(vec!["a1", "a2", "b7", "c3"]));
+        assert_eq!(got("nope"), Err(vec![]));
+        assert_eq!(got(""), Err(vec![]));
+        // Two of one name: which, rather than the first.
+        let twins = [s("x", "claude", None), s("y", "claude", None)];
+        assert_eq!(pick(&twins, "claude").unwrap_err().len(), 2);
     }
 
     #[test]

@@ -1717,7 +1717,8 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                     None => Response::Error { message: "dino can't find that subagent".into() },
                 }
             }
-            Request::Message { id, text, by } => peers::ipc_result(peers::message(d, &id, &text, by)),
+            Request::Message { id, text, by } => peers::ipc_result(peers::message(d, &id, &text, peers::From::Agent(by))),
+            Request::UserMessage { id, text } => peers::ipc_result(peers::message(d, &id, &text, peers::From::User)),
             Request::Ask { id, question } => match peers::ask(d, &id, &question) {
                 Ok(text) => Response::Text { text },
                 Err(e) => Response::Error { message: e.to_string() },
@@ -5842,6 +5843,70 @@ while (sysread(STDIN, my $c, 1)) {
     if ($buf =~ /\e\[Z$/) { $i = ($i + 1) % @modes; draw(); $buf = ""; }
 }
 "#;
+
+    /// The user's message (`Request::UserMessage`, from `dino whatsapp`) reaches an agent in bypass
+    /// mode, which another session's agent's (`Request::Message`, `dino mcp`) doesn't; both wait
+    /// for its turn to be over and nobody to be typing into it, and neither goes into a shell.
+    #[test]
+    fn the_user_messages_an_agent_in_bypass_mode_and_other_agents_dont() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-user-message");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        std::fs::write(&program, FAKE_CLAUDE).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude, shell()]);
+        let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        let user = |d: &Daemon| peers::message(d, &id, "hello", peers::From::User);
+        let agent = |d: &Daemon| peers::message(d, &id, "hello", peers::From::Agent(None));
+        let err = |r: anyhow::Result<()>| r.unwrap_err().to_string();
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < std::time::Duration::from_secs(15), "{what}: {}", s.pane.text(0));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        wait("its footer", &|| mode::now(&s, None).is_some());
+        // About to be in bypass mode, as when switched to it.
+        *s.pending.lock().unwrap() = Some(Controls { mode: Some("bypass".into()), ..Controls::default() });
+        assert!(err(agent(&d)).contains("bypass mode"));
+
+        // Mid-turn: neither.
+        d.proxy.stats.reports_turns(&id);
+        d.proxy.stats.report(&id, Activity::Working);
+        assert!(err(user(&d)).contains("once it's idle"));
+        assert!(err(agent(&d)).contains("bypass mode"), "still refused for what it is");
+        d.proxy.stats.end_turn(&id);
+        wait("its turn over", &|| idle(&d, &s));
+
+        // Someone typing into it in a terminal: not yet.
+        s.attached.fetch_add(1, Ordering::Relaxed);
+        s.poke();
+        assert!(err(user(&d)).contains("typing"));
+        s.attached.fetch_sub(1, Ordering::Relaxed);
+
+        user(&d).unwrap();
+        assert!(s.messaged_by.lock().unwrap().is_none());
+        s.pane.kill();
+        wait("it exited", &|| s.pane.is_exited());
+        assert!(err(user(&d)).contains("exited"));
+
+        let sh = spawn(&d, Launch::new("shell", vec![], None)).unwrap();
+        assert!(err(peers::message(&d, &sh, "ls", peers::From::User)).contains("is a shell"));
+        session(&d, &sh).pane.kill();
+    }
 
     /// A mode chosen for Claude is switched to in place with its Shift+Tab, read off its footer,
     /// the same process going on; one Shift+Tab doesn't reach waits as pending (never shown as

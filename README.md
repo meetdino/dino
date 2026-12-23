@@ -131,6 +131,9 @@ starts when a dino command needs it.
   CPU and memory.
 - **Shows when an agent uses your Mac.** When an agent drives your apps or your browser through
   computer use, its session says so, with a Stop button.
+- **Your agents on WhatsApp.** `dino whatsapp` answers a spare WhatsApp number: what each agent
+  is doing and said last, messages to them, and a message when one is done or needs you, from
+  anywhere only messaging apps get through ([how, and what to know first](docs/whatsapp.md)).
 
 ## Supported agents
 

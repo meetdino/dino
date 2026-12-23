@@ -600,6 +600,13 @@ pub enum Request {
         text: String,
         by: Option<String>,
     },
+    /// `Message` from the user rather than another session's agent (`dino whatsapp` sends it):
+    /// an agent in bypass mode takes it too, as it takes what the user types. Still only between
+    /// turns, while nobody types into it, and never into a shell. `dino mcp` never sends it.
+    UserMessage {
+        id: String,
+        text: String,
+    },
     /// Answer a question about session `id` (side chat); Claude reads it without disturbing it.
     /// Takes up to minutes; `AskCancel` stops it.
     Ask {

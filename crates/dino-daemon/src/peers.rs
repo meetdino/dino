@@ -88,9 +88,22 @@ pub(crate) fn status(d: &Daemon, s: &Session) -> String {
     }
 }
 
-/// Send `text` to session `id` as a message from session `by`, if it's between turns.
-pub(crate) fn message(d: &Daemon, id: &str, text: &str, by: Option<String>) -> anyhow::Result<()> {
+/// Who a message is from.
+pub(crate) enum From {
+    /// Another session's agent, through `dino mcp`: session `by`, when it said.
+    Agent(Option<String>),
+    /// The user, from elsewhere than its terminal (`dino whatsapp`).
+    User,
+}
+
+/// Send `text` to session `id`, if it's between turns.
+pub(crate) fn message(d: &Daemon, id: &str, text: &str, from: From) -> anyhow::Result<()> {
     let s = find(d, id)?;
+    let user = matches!(from, From::User);
+    let by = match from {
+        From::Agent(by) => by,
+        From::User => None,
+    };
     anyhow::ensure!(by.as_deref() != Some(id), "that's this session; message another one");
     anyhow::ensure!(!text.trim().is_empty(), "the message is empty");
     anyhow::ensure!(!s.pane.is_exited(), "{} has exited", s.name);
@@ -98,19 +111,25 @@ pub(crate) fn message(d: &Daemon, id: &str, text: &str, by: Option<String>) -> a
     // it's about to become.
     let now = super::mode::now(&s, d.proxy.stats.session(&s.id).agent_mode.as_deref());
     let pending = s.pending.lock().unwrap().as_ref().and_then(|c| c.mode.clone());
-    check_messageable(&s.name, &s.agent_id, &[s.controls.mode.as_deref(), now.as_deref(), pending.as_deref()])?;
+    check_messageable(&s.name, &s.agent_id, &[s.controls.mode.as_deref(), now.as_deref(), pending.as_deref()], user)?;
     // Typed into a permission prompt or mid-turn, the text would answer the wrong question.
     anyhow::ensure!(idle(d, &s), "{} is {}; message it once it's idle", s.name, status(d, &s));
     // Hand over only once nobody is typing into it, so the text doesn't join a half-written prompt.
     anyhow::ensure!(s.attached.load(Ordering::Relaxed) == 0 || s.poked.lock().unwrap().is_none_or(|t| t.elapsed() > USER_TYPING), "the user is typing in {}; try again shortly", s.name);
+    // The user's message clears "last messaged by" another session's agent: it isn't any more.
     *s.messaged_by.lock().unwrap() = by;
     send_input(&s, text.trim(), true);
     Ok(())
 }
 
-/// Another session's agent may only message an agent that still asks the user before acting: not
-/// a shell, which would run the message as a command, nor an agent in bypass mode (`modes`).
-fn check_messageable(name: &str, agent_id: &str, modes: &[Option<&str>]) -> anyhow::Result<()> {
+/// Only an agent can be messaged, not a shell, which would run the message as a command. Another
+/// session's agent may only message one that still asks the user before acting, not one in bypass
+/// mode (`modes`); the user, any.
+fn check_messageable(name: &str, agent_id: &str, modes: &[Option<&str>], user: bool) -> anyhow::Result<()> {
+    if user {
+        anyhow::ensure!(agent_id != "shell", "{name} is a shell: only agents take messages");
+        return Ok(());
+    }
     anyhow::ensure!(agent_id != "shell", "{name} is a shell: another session's agent can't type commands into it");
     anyhow::ensure!(!modes.contains(&Some("bypass")), "{name} is in bypass mode, running whatever it's told without asking: another session's agent can't message it");
     Ok(())
@@ -146,15 +165,28 @@ mod tests {
 
     #[test]
     fn only_agents_that_still_ask_can_be_messaged() {
-        assert!(check_messageable("claude", "claude", &[Some("ask"), None, None]).is_ok());
-        assert!(check_messageable("codex", "codex", &[None, None, None]).is_ok());
-        assert!(check_messageable("zsh", "shell", &[None, None, None]).is_err());
+        assert!(check_messageable("claude", "claude", &[Some("ask"), None, None], false).is_ok());
+        assert!(check_messageable("codex", "codex", &[None, None, None], false).is_ok());
+        assert!(check_messageable("zsh", "shell", &[None, None, None], false).is_err());
         // Set by dino, switched to in the agent, or about to be.
         for i in 0..3 {
             let mut modes = [Some("ask"), None, None];
             modes[i] = Some("bypass");
-            let e = check_messageable("claude", "claude", &modes).unwrap_err().to_string();
+            let e = check_messageable("claude", "claude", &modes, false).unwrap_err().to_string();
             assert!(e.contains("bypass"), "{e}");
         }
+    }
+
+    /// The user messages any agent, bypass mode too, as at its terminal; still never a shell.
+    #[test]
+    fn the_user_messages_any_agent_but_not_a_shell() {
+        for i in 0..3 {
+            let mut modes = [Some("ask"), None, None];
+            modes[i] = Some("bypass");
+            assert!(check_messageable("claude", "claude", &modes, true).is_ok());
+        }
+        assert!(check_messageable("codex", "codex", &[None, None, None], true).is_ok());
+        let e = check_messageable("zsh", "shell", &[None, None, None], true).unwrap_err().to_string();
+        assert!(e.contains("is a shell"), "{e}");
     }
 }
