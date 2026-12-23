@@ -90,14 +90,30 @@ mod tests {
     /// still there with a process id that's alive (one reused, or a mark from before).
     #[test]
     fn a_pause_lasts_only_while_its_holder_runs() {
+        use std::os::fd::AsRawFd;
         let dir = std::env::temp_dir().join(format!("dino-wa-pause-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!paused(&dir));
         let held = pause(&dir).unwrap();
         assert!(paused(&dir));
         assert_eq!(pause(&dir).unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "one at a time");
+        // A process another test forks meanwhile has it too, until it runs its program: let go a
+        // moment after, as here.
+        // SAFETY: a copy of a descriptor `held` owns, closed once, below.
+        let copy = unsafe { libc::dup(held.as_raw_fd()) };
         drop(held);
-        assert!(!paused(&dir), "let go");
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            // SAFETY: the copy above, closed only here.
+            unsafe { libc::close(copy) };
+        });
+        let let_go = (0..200).any(|_| {
+            !paused(&dir) || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(let_go, "let go");
         std::fs::write(pause_mark(&dir), std::process::id().to_string()).unwrap();
         assert!(!paused(&dir), "a mark left behind, with a live process's id");
         std::fs::remove_dir_all(&dir).unwrap();

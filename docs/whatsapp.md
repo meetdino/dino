@@ -91,9 +91,13 @@ messages, split between paragraphs or sentences, at most four (the last says it 
 typed into the receiver at the Mac is answered there only, and a message whose conversation the
 receiver left (`/clear`, `/receiver new`) before answering isn't answered on WhatsApp; each
 answer not sent, and why, is in `bot.log`. An answer counts as sent once WhatsApp has taken each
-of its parts: a part WhatsApp didn't take is sent again after 30 seconds, 2 minutes and 10
-minutes, and if the bot stops before then, what hadn't gone is sent when it starts again. Other sessions' agents can't
-message the receiver: only you, from WhatsApp or at the Mac, tell it things.
+of its parts: a part WhatsApp didn't take is sent again as soon as WhatsApp is connected again,
+else after 30 seconds, 2 minutes and 10 minutes, and if the bot stops before then, what hadn't
+gone is sent when it starts again. Until that part goes, or 30 seconds have passed, the next
+answer waits, so answers arrive in order; one sent later than the answer after it starts with the
+question it answers. A part that can never go (the number isn't allowed, or isn't one) is given up
+on at once. Other sessions' agents can't message the receiver: only you, from WhatsApp or at the
+Mac, tell it things.
 
 What the receiver sends another session counts as yours: it reaches agents in bypass mode, which
 another session's agent can't message, and if that session is busy, has a question on its screen
