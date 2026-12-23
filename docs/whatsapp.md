@@ -78,10 +78,17 @@ can send it again. `?` and `<name>` are still answered.
 ## What it doesn't do
 
 - It doesn't type into shells, only agents. It doesn't start shells.
-- It can't answer an agent's permission prompt. A message to an agent waiting on one waits until
-  someone answers it at the Mac. An agent in bypass mode never asks.
-- It doesn't add to or clear what's half typed into an agent at the Mac: a message waits until
-  that's sent (or cleared) there, or until you `cancel` it.
+- It doesn't add to or clear what's half typed into an agent at the Mac. dino sees the keys typed
+  into a session, not what's in its input, so once anything is typed there (an arrow key brings
+  back an earlier prompt), a message to it waits until something is sent there with Enter, or the
+  agent starts a turn, or you `cancel` it. `?` says "unsent text at the Mac". Deleting the text
+  doesn't count: dino can't tell it's all gone. So send or leave nothing typed in an agent before
+  you leave the Mac; dino can't clear it from WhatsApp. Keys that answer a question on its screen
+  (a permission prompt, Claude's folder trust) don't count.
+- It can't answer an agent's questions: a permission prompt, or one only on its screen (Claude's
+  folder trust, sign-in or bypass warning, Codex's approvals). A message to an agent asking one
+  waits until someone answers it at the Mac: typed in, its Enter would answer with the default.
+  An agent in bypass mode never asks for permission.
 - It reads text only: a picture or file with a caption isn't passed on.
 - When wapipe stops by itself, dino starts it again, waiting longer each time it stops quickly
   (up to a minute). When dino isn't running, it says so.

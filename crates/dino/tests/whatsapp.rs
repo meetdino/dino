@@ -444,10 +444,10 @@ fn whatsapp_answers_from_dinods_sessions() {
     // can be dropped.
     dir.wait_idle(&slow);
     assert!(matches!(dir.ask(&Request::SendInput { id: slow.clone(), text: "half typed".into(), submit: false }), Response::Ok));
-    assert_eq!(phone.say("slow: four"), "Queued: there's unsent text in slow's input. I'll send it once slow is ready, and tell you.");
+    assert_eq!(phone.say("slow: four"), "Queued: there's unsent text in slow's input at the Mac; it goes once something is sent there (Enter). I'll send it once slow is ready, and tell you.");
     assert_eq!(phone.say("slow: five"), "Queued: a message before it waits too. I'll send it once slow is ready, and tell you.");
     let list = phone.say("?");
-    assert!(list.lines().any(|l| l.starts_with("slow · ") && l.ends_with(" · work · 2 queued")), "{list}");
+    assert!(list.lines().any(|l| l.starts_with("slow · ") && l.ends_with(" · work · 2 queued · unsent text at the Mac")), "{list}");
     assert_eq!(phone.say("cancel slow"), "Dropped the 2 messages waiting for slow.");
     assert!(dir.session(&slow).queued.is_empty());
     std::thread::sleep(Duration::from_secs(2));

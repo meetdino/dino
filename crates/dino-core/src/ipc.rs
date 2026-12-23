@@ -1306,6 +1306,10 @@ pub struct SessionInfo {
     /// past it was dropped (`CancelQueued`, or the session ended), not sent.
     #[serde(default)]
     pub queued_sent: u64,
+    /// Something typed into it since it was last sent may still be in its input: the user's
+    /// messages wait for it to be sent or a turn to start, and other agents' are refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsent: bool,
 }
 
 /// A message from the user waiting for its session's turn to end (`Request::UserMessage`).

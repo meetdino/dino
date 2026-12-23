@@ -497,6 +497,9 @@ fn line(s: &SessionInfo) -> String {
     if !s.queued.is_empty() {
         out.push_str(&format!(" · {} queued", s.queued.len()));
     }
+    if s.unsent {
+        out.push_str(" · unsent text at the Mac");
+    }
     out
 }
 
@@ -962,8 +965,9 @@ mod tests {
             ..Default::default()
         };
         fake.sessions[1].queued = vec![Queued { n: 1, text: "x".into(), from: None, at: 0 }];
+        fake.sessions[0].unsent = true;
         let mut bot = Bot::default();
-        assert_eq!(says(&mut bot, &mut fake, "?"), "asks · needs you: Run: rm -rf build? · app\nbusy · working · app · 1 queued\nidle-one · done · app\nzsh · idle · app");
+        assert_eq!(says(&mut bot, &mut fake, "?"), "asks · needs you: Run: rm -rf build? · app\nbusy · working · app · 1 queued\nidle-one · done · app · unsent text at the Mac\nzsh · idle · app");
         assert_eq!(says(&mut bot, &mut fake, "BUS"), "busy · working · app · 1 queued\n\nlatest of busy");
         assert_eq!(says(&mut bot, &mut fake, "nope"), "No session \"nope\". Send ? for the list.");
         fake.sessions.push(session("5", "busy-2", "claude", None));

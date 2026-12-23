@@ -126,14 +126,19 @@ fn check(d: &Daemon, s: &Session, text: &str, user: bool) -> anyhow::Result<()> 
 /// or mid-turn, it would answer the wrong question; while someone types into it, or after what
 /// they typed and haven't sent, it would join their words and be sent with them.
 fn not_ready(d: &Daemon, s: &Session) -> Option<String> {
+    // A question on its screen too (Claude's folder trust, its bypass warning, Codex's
+    // approvals): Enter would answer it with its default.
+    if let Some(what) = super::asking(d, s) {
+        return Some(format!("{} is waiting on you at the Mac ({})", called(s), what.trim_end_matches(['.', '?', ':'])));
+    }
     if !idle(d, s) {
         return Some(format!("{} is {}", called(s), status(d, s)));
     }
     if s.attached.load(Ordering::Relaxed) > 0 && s.poked.lock().unwrap().is_some_and(|t| t.elapsed() < USER_TYPING) {
         return Some(format!("someone is typing in {}", called(s)));
     }
-    if s.draft.lock().unwrap().unsent() {
-        return Some(format!("there's unsent text in {}'s input", called(s)));
+    if s.draft.lock().unwrap().unsent(d.proxy.stats.session(&s.id).turns) {
+        return Some(format!("there's unsent text in {}'s input at the Mac; it goes once something is sent there (Enter)", called(s)));
     }
     None
 }
@@ -289,69 +294,164 @@ pub(crate) fn cancel(d: &Daemon, id: &str) -> (usize, u64) {
     (count, upto)
 }
 
-/// What the user has typed into a session's input since they last sent it (Enter), as near as
-/// their keys tell: a message typed in now would join it, and be sent with it.
+/// Whether something typed into a session since it was last sent (Enter) may still be in its
+/// input: a message typed in now would join it, and be sent with it. Its keys can't say what's in
+/// the input (the up arrow brings back an earlier prompt, a key may delete a word or not), so any
+/// key that could put text there counts; only a submit empties it, or a turn starting since.
 #[derive(Default)]
 pub(crate) struct Draft {
-    chars: usize,
+    pending: bool,
     /// Inside a bracketed paste: Enter there is text.
     pasting: bool,
+    /// The session's turns (`SessionStats::turns`) when it was typed, if known: one started since
+    /// took what was in the input. Not known for a draft carried over from the dinod before.
+    turns: Option<u64>,
 }
 
 impl Draft {
-    pub(crate) fn unsent(&self) -> bool {
-        self.chars > 0
+    /// As the dinod before had it (see `handover`): there until a turn starts.
+    pub(crate) fn carried(pending: bool) -> Draft {
+        Draft { pending, ..Draft::default() }
     }
 
-    /// Keys a client typed. Enter, Ctrl-C and Ctrl-U empty the input; Backspace takes a character
-    /// back; what's unknown (a word deleted with Alt-Backspace, the cursor moved) is left as is, so
-    /// a draft is never missed, only, now and then, one is seen that's gone.
-    pub(crate) fn typed(&mut self, keys: &[u8]) {
+    /// Whether it may still be there, the session having started `turns` turns.
+    pub(crate) fn unsent(&mut self, turns: u64) -> bool {
+        if self.pending && *self.turns.get_or_insert(turns) != turns {
+            self.pending = false;
+        }
+        self.pending
+    }
+
+    /// As it is, for handing over.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    fn text(&mut self, turns: u64) {
+        self.pending = true;
+        self.turns = Some(turns);
+    }
+
+    /// Text pasted in, as `SendInput` does: what Enter there may be in it is text.
+    pub(crate) fn pasted(&mut self, text: &str, turns: u64) {
+        if !text.is_empty() {
+            self.text(turns);
+        }
+    }
+
+    pub(crate) fn submitted(&mut self) {
+        self.pending = false;
+    }
+
+    /// Keys a client typed, the session having started `turns` turns. Only Enter submits; keys
+    /// that can't put text in the input (Esc, Ctrl-C, Backspace, Shift+Tab) and what the terminal
+    /// reports rather than the user types (focus, the mouse, its answers to queries) leave it as
+    /// it was; every other key may have.
+    pub(crate) fn keys(&mut self, keys: &[u8], turns: u64) {
         let mut i = 0;
         while i < keys.len() {
             let b = keys[i];
             i += 1;
-            match b {
-                0x1b if keys.get(i) == Some(&b'[') => {
-                    let start = i + 1;
-                    let end = keys[start.min(keys.len())..].iter().position(|c| (0x40..=0x7e).contains(c)).map_or(keys.len(), |p| start + p);
-                    self.csi(&keys[start.min(end)..end], keys.get(end).copied());
-                    i = end + 1;
+            if b == 0x1b {
+                match keys.get(i) {
+                    Some(b'[') => {
+                        let start = i + 1;
+                        let end = keys[start.min(keys.len())..].iter().position(|c| (0x40..=0x7e).contains(c)).map_or(keys.len(), |p| start + p);
+                        let (params, last) = (&keys[start.min(end)..end], keys.get(end).copied());
+                        i = end + 1;
+                        if last == Some(b'M') && params.is_empty() {
+                            // An X10 mouse report: three bytes of its own follow.
+                            i += 3;
+                        } else {
+                            self.csi(params, last, turns);
+                        }
+                    }
+                    // A string the terminal answers with (OSC, DCS, APC, PM), to BEL or ESC \.
+                    Some(b']' | b'P' | b'_' | b'^') => {
+                        let rest = &keys[i + 1..];
+                        let end = (0..rest.len()).find(|&j| rest[j] == 0x07 || (rest[j] == 0x1b && rest.get(j + 1) == Some(&b'\\')));
+                        i += 1 + end.map_or(rest.len(), |j| j + if rest[j] == 0x07 { 1 } else { 2 });
+                    }
+                    // Esc itself.
+                    Some(0x1b) | None => {}
+                    // An arrow or F1-F4 (SS3), or Alt and a key.
+                    Some(_) => {
+                        i += if keys[i] == b'O' { 2 } else { 1 };
+                        self.text(turns);
+                    }
                 }
-                // Alt and a key.
-                0x1b => i += 1,
-                _ if self.pasting => self.chars += usize::from(b & 0xC0 != 0x80),
-                b'\r' | b'\n' | 0x03 | 0x15 => self.chars = 0,
-                0x7f | 0x08 => self.chars = self.chars.saturating_sub(1),
-                // Other control keys, and the rest of a character's UTF-8.
-                _ if b < 0x20 || b & 0xC0 == 0x80 => {}
-                _ => self.chars += 1,
+                continue;
+            }
+            match b {
+                _ if self.pasting => self.text(turns),
+                b'\r' => self.submitted(),
+                // Ctrl-C, Ctrl-D, Backspace, Ctrl-U, Ctrl-K, Ctrl-W, Ctrl-L.
+                0x03 | 0x04 | 0x7f | 0x08 | 0x15 | 0x0b | 0x17 | 0x0c => {}
+                _ => self.text(turns),
             }
         }
     }
 
-    /// A control sequence: a bracketed paste's start or end, or a key as the kitty keyboard
-    /// protocol sends it (`13u` Enter, `127u` Backspace, `99;5u` Ctrl-C).
-    fn csi(&mut self, params: &[u8], end: Option<u8>) {
-        match (params, end) {
-            (b"200", Some(b'~')) => self.pasting = true,
-            (b"201", Some(b'~')) => self.pasting = false,
-            (_, Some(b'u')) if !self.pasting => {
-                let params = std::str::from_utf8(params).unwrap_or_default();
-                let mut parts = params.split(';').map(|p| p.split(':').next().and_then(|n| n.parse::<u32>().ok()));
-                let key = parts.next().flatten().unwrap_or(0);
-                let mods = parts.next().flatten().unwrap_or(1).saturating_sub(1);
-                let ctrl = mods & 4 != 0;
+    /// A control sequence: a bracketed paste's start or end, a key (legacy, or as the kitty
+    /// keyboard protocol sends it: `13u` Enter, `13;2u` Shift+Enter, `99;5u` Ctrl-C), or the
+    /// terminal reporting something.
+    fn csi(&mut self, params: &[u8], last: Option<u8>, turns: u64) {
+        // The terminal's reports: answers to queries (`?…c`, `?…u`, `>…c`), SGR mouse (`<…M`), the
+        // cursor's place (`…R`), focus (`I`, `O`).
+        if params.first().is_some_and(|c| b"?<>=".contains(c)) || matches!(last, Some(b'R' | b'I' | b'O' | b'c' | b'n' | b't' | b'y') | None) {
+            return;
+        }
+        let params = std::str::from_utf8(params).unwrap_or_default();
+        match last {
+            Some(b'~') => match params {
+                "200" => self.pasting = true,
+                "201" => self.pasting = false,
+                // Delete.
+                p if p == "3" || p.starts_with("3;") => {}
+                _ => self.text(turns),
+            },
+            // Shift+Tab.
+            Some(b'Z') => {}
+            Some(b'u') => {
+                let mut parts = params.split(';');
+                let key = parts.next().and_then(|k| k.split(':').next()).and_then(|k| k.parse::<u32>().ok()).unwrap_or(0);
+                let (mods, event) = parts.next().map_or((1, 1), |m| {
+                    let mut m = m.split(':').map(|n| n.parse::<u32>().unwrap_or(1));
+                    (m.next().unwrap_or(1), m.next().unwrap_or(1))
+                });
+                let (mods, ctrl, shift) = (mods.saturating_sub(1), mods.saturating_sub(1) & 4 != 0, mods.saturating_sub(1) & 1 != 0);
                 match key {
-                    13 => self.chars = 0,
-                    127 | 8 => self.chars = self.chars.saturating_sub(1),
-                    99 | 117 if ctrl => self.chars = 0,
-                    32.. if mods & !1 == 0 => self.chars += 1,
-                    _ => {}
+                    // A key let go.
+                    _ if event == 3 => {}
+                    13 if mods == 0 && !self.pasting => self.submitted(),
+                    27 | 127 | 8 => {}
+                    9 if shift => {}
+                    99 | 100 | 117 | 107 | 119 | 108 if ctrl => {}
+                    _ => self.text(turns),
                 }
             }
-            _ => {}
+            _ => self.text(turns),
         }
+    }
+}
+
+/// Keys a client typed into `s`. Those answering a question on its screen aren't left in its
+/// input: they're no draft.
+pub(crate) fn keys(d: &Daemon, s: &Session, keys: &[u8]) {
+    if keys.is_empty() || super::asking(d, s).is_some() {
+        return;
+    }
+    let turns = d.proxy.stats.session(&s.id).turns;
+    s.draft.lock().unwrap().keys(keys, turns);
+}
+
+/// Text pasted into `s` for a client (`SendInput`), and submitted if `submit`.
+pub(crate) fn pasted(d: &Daemon, s: &Session, text: &str, submit: bool) {
+    let mut draft = s.draft.lock().unwrap();
+    if submit {
+        draft.submitted();
+    } else {
+        draft.pasted(text, d.proxy.stats.session(&s.id).turns);
     }
 }
 
@@ -395,37 +495,82 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_is_what_was_typed_and_not_sent() {
+    fn a_draft_is_any_key_that_may_have_left_text_until_it_was_sent() {
         let typed = |keys: &[&[u8]]| {
             let mut d = Draft::default();
             for k in keys {
-                d.typed(k);
+                d.keys(k, 0);
             }
-            d.unsent()
+            d.unsent(0)
         };
         assert!(!typed(&[]));
         assert!(typed(&[b"please delete the old"]));
         assert!(!typed(&[b"run it\r"]));
         assert!(typed(&[b"run it\r", b"and"]));
-        // Typed and taken back, or cleared.
-        assert!(!typed(&[b"ab", b"\x7f\x7f"]));
-        assert!(!typed(&[b"abc\x03"]));
-        assert!(!typed(&[b"abc", b"\x15"]));
-        // Arrows, focus reports, mouse: no text.
-        assert!(!typed(&[b"\x1b[A\x1b[B\x1b[I\x1b[O\x1b[<0;10;5M"]));
+        // An earlier prompt brought back: no character typed, but text in the input.
+        assert!(typed(&[b"\x1b[A"]));
+        assert!(typed(&[b"\x1bOA"]));
+        assert!(typed(&[b"\x1b[1;5D"]));
+        // Shift+Enter, Alt+Enter, Ctrl-J: a new line, not sent.
+        assert!(typed(&[b"abc\x1b[13;2u"]));
+        assert!(typed(&[b"\x1b[13;2u"]));
+        assert!(typed(&[b"abc\x1b\r"]));
+        assert!(typed(&[b"abc\n"]));
+        assert!(typed(&[b"\x1b[27;2;13~"]));
+        assert!(!typed(&[b"abc\x1b[13u"]), "the kitty protocol's Enter");
+        // Only a submit empties it: what Backspace or Ctrl-C left isn't known.
+        assert!(typed(&[b"ab", b"\x7f\x7f"]));
+        assert!(typed(&[b"abc\x03"]));
+        // Keys that can't put text there, on their own.
+        for keys in [&b"\x7f"[..], b"\x03", b"\x1b", b"\x1b\x1b", b"\x1b[Z", b"\x1b[3~", b"\x15", b"\x1b[27u", b"\x1b[99;5u", b"\x1b[9;2u"] {
+            assert!(!typed(&[keys]), "{keys:?}");
+        }
+        // What the terminal reports: focus, the mouse, the cursor, answers to queries, key releases.
+        for keys in [
+            &b"\x1b[I\x1b[O"[..],
+            b"\x1b[<0;10;5M\x1b[<0;10;5m",
+            b"\x1b[M !!",
+            b"\x1b[12;1R",
+            b"\x1b[?62;22c",
+            b"\x1b[>1;10;0c",
+            b"\x1b]11;rgb:0000/0000/0000\x07",
+            b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
+            b"\x1b[?1u",
+            b"\x1b[97;1:3u",
+            b"\x1b[?2026;2$y",
+        ] {
+            assert!(!typed(&[keys]), "{keys:?}");
+        }
         // A paste, Enter in it included, is text until Enter after it.
         assert!(typed(&[b"\x1b[200~line one\rline two\x1b[201~"]));
         assert!(!typed(&[b"\x1b[200~line one\rline two\x1b[201~", b"\r"]));
-        // Non-ASCII counts once a character: one Backspace takes it back.
-        assert!(!typed(&["ø".as_bytes(), b"\x7f"]));
         // The kitty keyboard protocol's keys.
         assert!(typed(&[b"\x1b[97u"]));
         assert!(!typed(&[b"\x1b[97u\x1b[13u"]));
-        assert!(!typed(&[b"\x1b[97u\x1b[127u"]));
-        assert!(!typed(&[b"ab\x1b[99;5u"]));
-        assert!(!typed(&[b"\x1b[97;5u"]), "Ctrl-A types nothing");
-        // Alt-Backspace: a word gone, how long unknown; still a draft rather than none.
-        assert!(typed(&[b"one two", b"\x1b\x7f"]));
+        assert!(typed(&[b"\x1b[97;5u"]), "Ctrl-A: what it does isn't known");
+
+        // A turn started since it was typed took it.
+        let mut d = Draft::default();
+        d.keys(b"half", 4);
+        assert!(d.unsent(4) && d.unsent(4));
+        assert!(!d.unsent(5));
+        assert!(!d.unsent(5));
+        // Typed mid-turn: still there once the turn is over.
+        d.keys(b"next", 5);
+        assert!(d.unsent(5));
+        // Carried over a handover: there until a turn starts.
+        let mut d = Draft::carried(true);
+        assert!(d.is_pending() && d.unsent(9) && d.unsent(9));
+        assert!(!d.unsent(10));
+        assert!(!Draft::carried(false).unsent(0));
+        // Pasted in for a client, and sent.
+        let mut d = Draft::default();
+        d.pasted("", 0);
+        assert!(!d.unsent(0));
+        d.pasted("a\rb", 0);
+        assert!(d.unsent(0));
+        d.submitted();
+        assert!(!d.unsent(0));
     }
 
     /// The user messages any agent, bypass mode too, as at its terminal; still never a shell.

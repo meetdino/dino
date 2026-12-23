@@ -194,6 +194,25 @@ fn a_turn_under_way_is_still_one_after_dinod_becomes_another_dino() {
     }
 }
 
+/// Text typed into a session and not sent is still known to be there to the dino that takes
+/// over: a message from the user waits for it rather than join it.
+#[test]
+fn unsent_text_is_still_unsent_after_dinod_becomes_another_dino() {
+    let dir = Dir::new("draft", None);
+    let id = dir.shell();
+    let unsent = || {
+        let Response::State { sessions, .. } = dir.ask(&Request::State) else { panic!("no state") };
+        sessions.into_iter().find(|s| s.id == id).unwrap().unsent
+    };
+    assert!(!unsent());
+    assert!(matches!(dir.ask(&Request::SendInput { id: id.clone(), text: "echo half".into(), submit: false }), Response::Ok));
+    assert!(unsent());
+    assert!(dir.restart().contains("kept running"));
+    assert!(unsent(), "the dino that took over knows of it");
+    assert!(matches!(dir.ask(&Request::SendKeys { id: id.clone(), text: "\r".into() }), Response::Ok));
+    assert!(!unsent());
+}
+
 /// The dino that takes over ends rather than hold the sessions where nothing reaches them: dinod
 /// is started afresh, and they resume.
 fn resumes_when_the_dino_taking_over(fails: &'static str) {

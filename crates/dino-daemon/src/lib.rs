@@ -190,7 +190,7 @@ struct Session {
     moving_to: Mutex<Option<(String, Instant)>>,
     /// Since its program ended, its conversation's record was looked at (see `drop_unused`).
     looked_unused: AtomicBool,
-    /// What the user has typed into its input and not sent yet, as keys tell (see `peers::Draft`).
+    /// Whether something typed into it may be in its input, unsent (see `peers::Draft`).
     draft: Mutex<peers::Draft>,
 }
 
@@ -1750,10 +1750,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 let session = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned();
                 match session {
                     Some(s) if !s.pane.is_exited() => {
-                        s.draft.lock().unwrap().typed(text.as_bytes());
-                        if submit {
-                            s.draft.lock().unwrap().typed(b"\r");
-                        }
+                        peers::pasted(d, &s, &text, submit);
                         send_input(&s, &text, submit);
                         Response::Ok
                     }
@@ -1768,7 +1765,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 // line). A line editor reads keys (a shell's, or one behind a tmux client or ssh).
                 Some(s) if !s.pane.reads_keys() => Response::Error { message: format!("{id} isn't at a prompt") },
                 Some(s) => {
-                    s.draft.lock().unwrap().typed(text.as_bytes());
+                    peers::keys(d, &s, text.as_bytes());
                     s.pane.write(text.into_bytes());
                     Response::Ok
                 }
@@ -2070,6 +2067,8 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     // Its program still running, handed over by the dinod before this one (see `handover`): its
     // terminal is taken over as it is, and nothing is started.
     let handed = restore.as_ref().filter(|r| !r.ended).and_then(|r| handover::take(&r.id));
+    // Something typed into it and not sent, as the dinod before saw.
+    let draft = handed.as_ref().is_some_and(|(t, ..)| t.draft);
     // Not started here, but its conversation is still read: where its Claude keeps it.
     if let Some(r) = restore.as_ref().filter(|r| host.is_none() && (r.ended || handed.is_some())) {
         session_claude_config(&repo_env(&settings, Path::new(&r.cwd)), &r.account);
@@ -2231,7 +2230,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         fork_pending: AtomicBool::new(restore.as_ref().is_some_and(|r| r.fork_pending)),
         moving_to: Mutex::default(),
         looked_unused: AtomicBool::new(false),
-        draft: Mutex::default(),
+        draft: Mutex::new(peers::Draft::carried(draft)),
     }));
     let session = sessions.last().cloned();
     drop(sessions);
@@ -2895,7 +2894,7 @@ fn attach(d: &Arc<Daemon>, s: &Arc<Session>, mut stream: UnixStream, cols: u16, 
                 // repaints on those.
                 s.poke();
                 *s.typed.lock().unwrap() = Some(Instant::now());
-                s.draft.lock().unwrap().typed(&payload);
+                peers::keys(d, s, &payload);
                 s.pane.write(payload)
             }
             ipc::RESIZE => {
@@ -3176,6 +3175,42 @@ fn shown_name(s: &Session) -> Option<String> {
     })
 }
 
+/// What session `s` is doing, as the app shows it: "working", "done", "waiting:…", "server:…", or
+/// "needs:…" for a question to the user, the ones only on its screen too (Claude's folder trust,
+/// sign-in and bypass warning before its first hook, Codex's approvals, Pi's setup).
+fn activity(s: &Session, st: &SessionStats, serving: &[servers::Server]) -> Option<String> {
+    let waiting = st.waiting();
+    // A server isn't work to wait on: once it's all that runs, the turn is over.
+    let serving_waited = serving.iter().filter(|x| st.waits_on(&x.task)).count();
+    // Before its first hook, Claude can already be waiting on you: its folder trust prompt, its
+    // login, its first-run setup, its bypass warning. Shown, so it isn't "idle".
+    on_screen(
+        s,
+        claude_setup(s, st.activity.as_ref())
+            .map(|what| format!("needs:{what}"))
+            .or_else(|| {
+                st.activity.clone().map(|a| match a {
+                    Activity::Working => "working".into(),
+                    Activity::Done => match (waiting.0, waiting.1.saturating_sub(serving_waited)) {
+                        (0, 0) if serving_waited > 0 => format!("server:{}", ports(serving)),
+                        (0, 0) => "done".into(),
+                        (agents, commands) => format!("waiting:{}", waiting_words(agents, commands)),
+                    },
+                    Activity::NeedsPermission(what) => format!("needs:{what}"),
+                })
+            })
+            .or_else(|| (s.agent_now() == "pi" && !s.pane.is_exited()).then(|| pi_setup_prompt(&s.pane.text(0))).flatten().map(|what| format!("needs:{what}"))),
+        st.hooked,
+    )
+}
+
+/// The question session `s` puts to the user, as `state` shows it: on its screen or from its hooks.
+fn asking(d: &Daemon, s: &Session) -> Option<String> {
+    let st = stats(d, s);
+    let serving = s.servers.lock().unwrap().clone();
+    activity(s, &st, &serving).and_then(|a| a.strip_prefix("needs:").map(str::to_string))
+}
+
 fn state(d: &Daemon) -> Response {
     let prs = d.prs.lock().unwrap().clone();
     let previews = d.previews.lock().unwrap().clone();
@@ -3205,33 +3240,11 @@ fn state(d: &Daemon) -> Response {
                 let foreground = i.fg.zip(i.fg_name.clone()).map(|(pid, name)| ipc::ForegroundProcess { pid, name });
                 (i.found.clone(), i.fg.is_some() && i.tmux.is_none(), tmux, foreground)
             };
-            let waiting = st.waiting();
             let serving = s.servers.lock().unwrap().clone();
-            // A server isn't work to wait on: once it's all that runs, the turn is over.
-            let serving_waited = serving.iter().filter(|x| st.waits_on(&x.task)).count();
             let (fallback, usage_by_route) = (fallbacks::info(&st), fallbacks::usage(&st));
             // Read before the struct below: a lock taken in it is held to its end, and the pane's
             // reader takes some of them (`last_output`) holding the screen this reads.
-            // Before its first hook, Claude can already be waiting on you: its folder trust
-            // prompt, its login, its first-run setup, its bypass warning. Shown, so it isn't "idle".
-            let activity = on_screen(
-                s,
-                claude_setup(s, st.activity.as_ref())
-                    .map(|what| format!("needs:{what}"))
-                    .or_else(|| {
-                        st.activity.clone().map(|a| match a {
-                            Activity::Working => "working".into(),
-                            Activity::Done => match (waiting.0, waiting.1.saturating_sub(serving_waited)) {
-                                (0, 0) if serving_waited > 0 => format!("server:{}", ports(&serving)),
-                                (0, 0) => "done".into(),
-                                (agents, commands) => format!("waiting:{}", waiting_words(agents, commands)),
-                            },
-                            Activity::NeedsPermission(what) => format!("needs:{what}"),
-                        })
-                    })
-                    .or_else(|| (s.agent_now() == "pi" && !s.pane.is_exited()).then(|| pi_setup_prompt(&s.pane.text(0))).flatten().map(|what| format!("needs:{what}"))),
-                st.hooked,
-            );
+            let activity = activity(s, &st, &serving);
             let output_ms_ago = s.last_output.lock().unwrap().map(|t| t.elapsed().as_millis() as u64);
             // Each of its locks read on its own, none held as the next is taken: a lock taken in
             // the struct below is held to its end, and `snapshot` (the save loop) takes some of
@@ -3308,6 +3321,7 @@ fn state(d: &Daemon) -> Response {
                 forked_from: s.forked_from.lock().unwrap().clone(),
                 queued: queues.get(&s.id).map(|q| q.items.iter().cloned().collect()).unwrap_or_default(),
                 queued_sent: queues.get(&s.id).map_or(0, |q| q.sent),
+                unsent: s.draft.lock().unwrap().unsent(st.turns),
             }
         })
         .collect();
@@ -5952,12 +5966,12 @@ while (sysread(STDIN, my $c, 1)) {
         peers::deliver(&d);
         assert_eq!(queue(&d).1, 1);
         s.attached.fetch_sub(1, Ordering::Relaxed);
-        s.draft.lock().unwrap().typed(b"please delete the old");
+        peers::keys(&d, &s, b"please delete the old");
         assert!(agent(&d).contains("unsent text in"));
         peers::deliver(&d);
         assert_eq!(queue(&d).1, 1, "not joined to the draft");
         // Sent (its Enter): that turn, then the third.
-        s.draft.lock().unwrap().typed(b"\r");
+        peers::keys(&d, &s, b"\r");
         turn(&d);
         wait("idle", &|| idle(&d, &s));
         peers::deliver(&d);
@@ -5981,6 +5995,94 @@ while (sysread(STDIN, my $c, 1)) {
         let sh = spawn(&d, Launch::new("shell", vec![], None)).unwrap();
         assert!(peers::user_message(&d, &sh, "ls", None).unwrap_err().to_string().contains("is a shell"));
         session(&d, &sh).pane.kill();
+    }
+
+    /// Claude asking on its screen alone (its folder trust, before any hook): a message would be
+    /// its Enter, answering with the default. It waits, the agent's is refused, and keys typed to
+    /// answer a question (there, or one its hooks report) are no draft. A draft goes when a turn
+    /// starts, which took it.
+    #[test]
+    fn a_question_on_screen_isnt_answered_by_a_message_and_answering_one_is_no_draft() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-trust");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        let got = dir.join("got");
+        let _ = std::fs::remove_file(&got);
+        let fake = format!(
+            r#"#!/usr/bin/perl
+system("stty raw -echo");
+binmode(STDOUT, ":utf8");
+$| = 1;
+print "\e[2J\e[H Do you trust the files in this folder?\r\n\r\n \x{{276F}} 1. Yes, I trust this folder\r\n   2. No, exit\r\n";
+while (sysread(STDIN, my $c, 1)) {{
+    open(my $f, ">>", "{got}"); print $f $c; close $f;
+    print "\e[2J\e[H\x{{276F}} \r\n" if $c eq "1";
+}}
+"#,
+            got = got.display()
+        );
+        std::fs::write(&program, fake).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude]);
+        let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < std::time::Duration::from_secs(15), "{what}: {}", s.pane.text(0));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        let typed = || std::fs::read_to_string(&got).unwrap_or_default();
+        let user = |text: &str| peers::user_message(&d, &id, text, None).unwrap();
+        let unsent = || s.draft.lock().unwrap().unsent(d.proxy.stats.session(&id).turns);
+        wait("its question", &|| asking(&d, &s).as_deref() == Some("Trust this folder?"));
+        std::thread::sleep(TURN_OVER_QUIET + std::time::Duration::from_millis(200));
+        assert!(idle(&d, &s), "between turns to its hooks and its output alike");
+
+        // Waiting on the question: queued, not typed; the agent's refused.
+        let (_, why) = user("fix the login").expect("queued, not typed in");
+        assert_eq!(why, format!("{} is waiting on you at the Mac (Trust this folder)", s.name));
+        assert!(peers::message(&d, &id, "hi", None).unwrap_err().to_string().contains("waiting on you"));
+        peers::deliver(&d);
+        assert_eq!(typed(), "");
+
+        // Answered at the Mac: its key is no draft, and what waited goes in.
+        peers::keys(&d, &s, b"1");
+        s.pane.write(b"1".to_vec());
+        assert!(!unsent());
+        wait("answered", &|| asking(&d, &s).is_none());
+        wait("quiet", &|| idle(&d, &s));
+        peers::deliver(&d);
+        wait("typed in", &|| typed().contains("fix the login\r"));
+        assert!(typed().starts_with('1'));
+
+        // A key answering a question its hooks report, declined: no draft after.
+        d.proxy.stats.reports_turns(&id);
+        d.proxy.stats.report(&id, Activity::Working);
+        d.proxy.stats.report(&id, Activity::NeedsPermission("Bash".into()));
+        peers::keys(&d, &s, b"3");
+        d.proxy.stats.report(&id, Activity::Done);
+        assert!(!unsent());
+        // Typed, then a turn starting: that turn took it.
+        peers::keys(&d, &s, b"half a thought");
+        assert!(unsent());
+        assert!(user("next").unwrap().1.contains("unsent text in"));
+        d.proxy.stats.report(&id, Activity::Working);
+        assert!(!unsent());
+        d.proxy.stats.end_turn(&id);
+        s.pane.kill();
     }
 
     /// A mode chosen for Claude is switched to in place with its Shift+Tab, read off its footer,
