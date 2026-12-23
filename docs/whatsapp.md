@@ -81,7 +81,7 @@ can send it again. `?` and `<name>` are still answered.
 - It doesn't add to or clear what's half typed into an agent at the Mac. dino sees the keys typed
   into a session, not what's in its input, so once any key that may put text there is typed
   (text, a new line, Up bringing back an earlier prompt, Ctrl-V pasting an image: any key but
-  those known not to, like the arrows that move the cursor, Tab, Esc or Ctrl-O), a message to it waits until something is sent there with Enter, or the
+  those known not to, like the arrows that move the cursor, Esc or Ctrl-O), a message to it waits until something is sent there with Enter, or the
   agent starts a turn, or you `cancel` it. `?` says "unsent text at the Mac". Deleting the text
   doesn't count: dino can't tell it's all gone. So send or leave nothing typed in an agent before
   you leave the Mac; dino can't clear it from WhatsApp. Keys that answer a question on its screen

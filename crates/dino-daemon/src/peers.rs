@@ -359,7 +359,7 @@ impl Draft {
     /// Keys a client typed, the session having started `turns` turns. Only Enter submits. Every
     /// key may have put text in the input (typed, pasted, an image pasted with Ctrl-V, an editor's
     /// with Ctrl-G, history with Up or Ctrl-R) except those known not to: moving the cursor, Page
-    /// Up and Down, function keys, Tab, Shift+Tab, Esc, Ctrl-C, Backspace, Delete, Ctrl-U, Ctrl-K,
+    /// Up and Down, function keys, Shift+Tab, Esc, Ctrl-C, Backspace, Delete, Ctrl-U, Ctrl-K,
     /// Ctrl-W, Ctrl-L, Ctrl-O, Ctrl-T, Ctrl-B, and what the terminal reports rather than the user
     /// types (focus, the mouse, the cursor's place, answers to queries). A key not known is a draft.
     pub(crate) fn keys(&mut self, keys: &[u8], turns: u64) {
@@ -411,9 +411,9 @@ impl Draft {
             match b {
                 _ if self.pasting => self.text(turns),
                 b'\r' => self.submitted(),
-                // Ctrl-A and Ctrl-E (the line's start and end), Ctrl-B, Ctrl-C, Tab, Ctrl-K, Ctrl-L,
+                // Ctrl-A and Ctrl-E (the line's start and end), Ctrl-B, Ctrl-C, Ctrl-K, Ctrl-L,
                 // Ctrl-O, Ctrl-T, Ctrl-U, Ctrl-W, Backspace.
-                0x01 | 0x05 | 0x02 | 0x03 | 0x09 | 0x0b | 0x0c | 0x0f | 0x14 | 0x15 | 0x17 | 0x08 | 0x7f => {}
+                0x01 | 0x05 | 0x02 | 0x03 | 0x0b | 0x0c | 0x0f | 0x14 | 0x15 | 0x17 | 0x08 | 0x7f => {}
                 _ => self.text(turns),
             }
         }
@@ -479,10 +479,14 @@ impl Draft {
 fn harmless_key(key: u32, mods: u32) -> bool {
     let (ctrl, alt) = (mods == 4, mods == 2);
     match key {
-        // Esc, Backspace, Tab (Shift+Tab too).
+        // Esc, Backspace, Shift+Tab. Tab itself may be text: Claude takes its suggested prompt into
+        // an empty input with it.
         27 | 127 | 8 => true,
-        9 => mods & !1 == 0,
-        // The kitty protocol's own keys: arrows of the keypad, F keys, media, modifiers.
+        9 => mods == 1,
+        // The keypad's keys (its digits, decimal point and operators text, as crossterm in Codex reads
+        // them; its arrows too, to be safe).
+        57399..=57427 => false,
+        // The kitty protocol's other keys of its own: F keys, media, modifiers.
         57344..=63743 => true,
         // Ctrl-A, Ctrl-B, Ctrl-C, Ctrl-E, Ctrl-K, Ctrl-L, Ctrl-O, Ctrl-T, Ctrl-U, Ctrl-W.
         97 | 98 | 99 | 101 | 107 | 108 | 111 | 116 | 117 | 119 if ctrl => true,
@@ -593,6 +597,13 @@ mod tests {
         for keys in [&b"\x1d"[..], b"\x1b[120;5u", b"\x1bd", b"\x1b[200;9u", b"\x1b[2~", b"\x1b[5X"] {
             assert!(typed(&[keys]), "{keys:?}");
         }
+        // Tab: Claude takes its suggested prompt into an empty input with it.
+        assert!(typed(&[b"\t"]));
+        assert!(typed(&[b"\x1b[9u"]));
+        // The keypad's digits and operators, as the kitty protocol sends them: text to Codex.
+        for keys in [&b"\x1b[57399u"[..], b"\x1b[57408u", b"\x1b[57409u", b"\x1b[57427u"] {
+            assert!(typed(&[keys]), "{keys:?}");
+        }
         // Caps or Num Lock on: a letter is still a letter, Ctrl-O still harmless.
         assert!(typed(&[b"\x1b[97;65u"]), "Caps Lock");
         assert!(typed(&[b"\x1b[65;66u"]), "Caps Lock and Shift");
@@ -608,7 +619,7 @@ mod tests {
         assert!(typed(&[b"ab", b"\x7f\x7f"]));
         assert!(typed(&[b"abc\x03"]));
         // Keys known not to put text there: Backspace, Ctrl-C, Esc, Shift+Tab, Delete, Ctrl-U,
-        // Ctrl-K, Ctrl-W, Ctrl-L, Tab, the cursor moved (Left, Right, Home, End, Ctrl-A, Ctrl-E, by
+        // Ctrl-K, Ctrl-W, Ctrl-L, the cursor moved (Left, Right, Home, End, Ctrl-A, Ctrl-E, by
         // a word with Alt or Ctrl), Ctrl-O (Claude's "ctrl+o to expand"), Ctrl-T, Ctrl-B, Page Up
         // and Down, F keys, the kitty protocol's own keys, and their kitty forms.
         for keys in [
@@ -619,7 +630,6 @@ mod tests {
             b"\x1b[Z",
             b"\x1b[3~",
             b"\x15",
-            b"\t",
             b"\x1b[C",
             b"\x1b[D",
             b"\x1b[H",
@@ -637,9 +647,8 @@ mod tests {
             b"\x1b[27u",
             b"\x1b[99;5u",
             b"\x1b[111;5u",
-            b"\x1b[9u",
             b"\x1b[9;2u",
-            b"\x1b[57399u",
+            b"\x1b[57376u",
             b"\x1b[27;5;111~",
             b"\x01",
             b"\x05",
