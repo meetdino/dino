@@ -3160,11 +3160,14 @@ fn waiting_words(agents: usize, commands: usize) -> String {
     [n(agents, "agent"), n(commands, "command")].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
-/// Between turns: not working, not waiting on the user, and quiet.
+/// Between turns: not working, not waiting on the user, and quiet, or its screen showing it
+/// waiting at its empty input (see `Agent::at_prompt`): an animation (Claude's seasonal snow on its
+/// welcome screen) never goes quiet, and would hold a message back for good.
 fn idle(d: &Daemon, s: &Session) -> bool {
     let st = stats(d, s);
-    let quiet = s.last_output.lock().unwrap().is_none_or(|t| t.elapsed() > TURN_OVER_QUIET);
-    !s.pane.is_exited() && st.in_flight == 0 && !matches!(st.activity, Some(Activity::Working | Activity::NeedsPermission(_))) && quiet
+    let quiet = || s.last_output.lock().unwrap().is_none_or(|t| t.elapsed() > TURN_OVER_QUIET);
+    let at_prompt = || s.adapter().is_some_and(|a| a.at_prompt(&s.pane.text(0)));
+    !s.pane.is_exited() && st.in_flight == 0 && !matches!(st.activity, Some(Activity::Working | Activity::NeedsPermission(_))) && (quiet() || at_prompt())
 }
 
 /// Idle, and not waiting on subagents or background commands its last turn left running.
@@ -6229,6 +6232,79 @@ while (sysread(STDIN, my $c, 1)) {{
         d.proxy.stats.report(&id, Activity::Working);
         assert!(!unsent());
         d.proxy.stats.end_turn(&id);
+        s.pane.kill();
+    }
+
+    /// Claude's question about Claude in Chrome is one for the user, before its hooks say anything
+    /// and after its SessionStart; and once it's at its empty input, a message goes in though its
+    /// welcome screen never stops moving (its seasonal snow), as Claude Code 2.1.357 draws them.
+    #[test]
+    fn claudes_browser_question_needs_you_and_its_snow_doesnt_hold_a_message_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-snow");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        let got = dir.join("got");
+        let _ = std::fs::remove_file(&got);
+        let fake = r#"#!/usr/bin/perl
+system("stty raw -echo");
+binmode(STDOUT, ":utf8");
+$| = 1;
+print "\e[2J\e[H Claude in Chrome extension detected\r\n\r\n Browser actions still go through Claude's regular permission prompts before they run.\r\n\r\n \x{276F} No, keep browser tools off\r\n   Yes, use my browser\r\n\r\n enter to confirm \x{b7} esc to keep browser tools off\r\n";
+my $rule = "\x{2500}" x 40;
+my ($ready, $n) = (0, 0);
+my $rin = ''; vec($rin, fileno(STDIN), 1) = 1;
+while (1) {
+    if (select(my $rout = $rin, undef, undef, 0.1) > 0) {
+        sysread(STDIN, my $c, 1) or last;
+        open(my $f, ">>", "GOT"); print $f $c; close $f;
+        $ready = 1 if $c eq "\e";
+    }
+    next unless $ready;
+    my $snow = ($n++ % 2) ? " *   .   *" : " .   *   .";
+    print "\e[2J\e[H$snow\r\n Claude Code v2.1.357\r\n\r\n$rule\r\n\x{276F} \r\n$rule\r\n  \x{23F8} manual mode on \x{b7} ? for shortcuts\r\n";
+}
+"#
+        .replace("GOT", &got.display().to_string());
+        std::fs::write(&program, fake).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude]);
+        let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < std::time::Duration::from_secs(15), "{what}: {}", s.pane.text(0));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        let typed = || std::fs::read_to_string(&got).unwrap_or_default();
+        wait("its question", &|| asking(&d, &s).as_deref() == Some("Let Claude use your browser?"));
+        // Its SessionStart says it's between turns: the question still stands.
+        d.proxy.stats.reports_turns(&id);
+        d.proxy.stats.report(&id, Activity::Done);
+        assert_eq!(asking(&d, &s).as_deref(), Some("Let Claude use your browser?"));
+        let (_, why) = peers::user_message(&d, &id, "hello", None).unwrap().expect("queued, not typed in");
+        assert!(why.contains("waiting on you at the Mac"), "{why}");
+
+        // Answered at the Mac: at its input, snowing.
+        s.pane.write(b"\x1b".to_vec());
+        wait("answered", &|| asking(&d, &s).is_none() && s.pane.text(0).contains("manual mode on"));
+        std::thread::sleep(TURN_OVER_QUIET + std::time::Duration::from_millis(200));
+        assert!(s.last_output.lock().unwrap().is_some_and(|t| t.elapsed() < TURN_OVER_QUIET), "never quiet");
+        assert!(idle(&d, &s), "at its empty input");
+        peers::deliver(&d);
+        wait("typed in", &|| typed().contains("hello\r"));
         s.pane.kill();
     }
 
