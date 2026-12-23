@@ -372,10 +372,10 @@ pub(crate) struct Bot {
     pending: Option<Pending>,
     /// Who keeps this running, said first in `/status`.
     kept: Option<&'static str>,
-    /// When whatspipe last said whether a part went, and that it's being stopped for saying nothing
-    /// (`stuck`) and its run hasn't ended yet.
+    /// When whatspipe last said whether a part went; and, while it's being stopped for saying
+    /// nothing (`stuck`) and its run hasn't ended, since when (`stopped`).
     heard: Option<Instant>,
-    stopping: bool,
+    stopping: Option<Instant>,
     /// The receiver's latest message, by its id, that whatspipe said a part of its answer went
     /// for: what of one before it is sent after that says what it answers.
     went: HashMap<String, u64>,
@@ -719,7 +719,7 @@ impl Bot {
     /// Every part of the receiver's answers given to whatspipe and not said to have gone, as not
     /// sent (`why`): its run ended.
     pub(crate) fn on_failed_all(&mut self, why: &str, now: Instant, dino: &mut dyn Dino) {
-        self.stopping = false;
+        self.stopping = None;
         let written = self.sending.iter().flat_map(|((id, n), w)| w.state.iter().enumerate().filter(|(_, p)| matches!(p, Went::Written(_))).map(move |(i, _)| format!("{id}/{n}/{i}")));
         for r in written.collect::<Vec<_>>() {
             self.on_failed(&r, why, now, dino);
@@ -814,7 +814,10 @@ impl Bot {
 
     /// When the next held ping may go.
     pub(crate) fn next_due(&self) -> Option<Instant> {
-        let stuck = self.waiting_since().filter(|_| !self.stopping).map(|t| t + STUCK);
+        let stuck = match self.stopping {
+            Some(since) => Some(since + ENDS),
+            None => self.waiting_since().map(|t| t + STUCK),
+        };
         self.held.values().copied().chain(self.pending.as_ref().map(Pending::due)).chain(self.sending.values().filter_map(|w| w.again)).chain(stuck).min()
     }
 
@@ -835,12 +838,25 @@ impl Bot {
     /// and what it didn't say went is sent again when it's ready again (`on_failed_all`,
     /// `on_ready`).
     pub(crate) fn stuck(&mut self, now: Instant) -> bool {
-        if self.stopping || self.waiting_since().is_none_or(|t| now < t + STUCK) {
+        if self.stopping.is_some() || self.waiting_since().is_none_or(|t| now < t + STUCK) {
             return false;
         }
         log(&format!("whatspipe hasn't said for {}s whether the receiver's answers went: it's stopped and started again, and what didn't go is sent again", STUCK.as_secs()));
-        self.stopping = true;
+        self.stopping = Some(now);
         true
+    }
+
+    /// whatspipe, stuck, has ended (`stop`): its run ends with its output, else `ENDS` from now.
+    pub(crate) fn stopped(&mut self, now: Instant) {
+        if self.stopping.is_some() {
+            self.stopping = Some(now);
+        }
+    }
+
+    /// Whether the run of a whatspipe stopped for being stuck is over though its output hasn't
+    /// ended (something else holds it open): its process is gone, so nothing more comes from it.
+    pub(crate) fn run_over(&self, now: Instant) -> bool {
+        self.stopping.is_some_and(|since| now >= since + ENDS)
     }
 }
 
@@ -854,6 +870,9 @@ const RETRY: [Duration; 3] = [Duration::from_secs(30), Duration::from_secs(120),
 
 /// whatspipe saying nothing this long of a part given to it is stuck (see `Bot::stuck`).
 const STUCK: Duration = Duration::from_secs(120);
+
+/// How long after a stuck whatspipe has ended its run waits for its output to end.
+const ENDS: Duration = Duration::from_secs(5);
 
 /// Why the receiver's answer waits while one before it hasn't all gone.
 const HELD: &str = "what of the answer before it didn't go is tried again first";
@@ -1326,6 +1345,11 @@ fn serve() -> anyhow::Result<()> {
                 },
             };
             let now = Instant::now();
+            // Stopped and gone, its output still open: what it didn't say went is sent again.
+            if bot.run_over(now) {
+                bot.on_failed_all("whatspipe stopped", now, &mut dino);
+                break;
+            }
             let outs = match event {
                 None => bot.on_tick(now, &mut dino),
                 Some(Event::State(sessions)) => bot.on_state(sessions, now, now_ms(), &mut dino),
@@ -1418,6 +1442,7 @@ fn serve() -> anyhow::Result<()> {
                 if let Err(e) = stop(&mut child, STOP_GRACE) {
                     eprintln!("dino whatsapp: couldn't stop whatspipe: {e}");
                 }
+                bot.stopped(Instant::now());
                 stdin = Box::new(std::io::sink());
             }
         }
@@ -2366,7 +2391,12 @@ mod tests {
         assert!(bot.on_tick(stuck, &mut fake).is_empty());
         assert!(bot.stuck(stuck));
         assert!(!bot.stuck(stuck + STUCK), "said once");
-        assert_eq!(bot.next_due(), None, "nothing due while it's stopped");
+        // Ended 3 s later; its output, held open, never ends: its run is over 5 s after that.
+        let ended = stuck + STOP_GRACE;
+        bot.stopped(ended);
+        assert_eq!(bot.next_due(), Some(ended + ENDS), "only when its run is over");
+        assert!(!bot.run_over(ended + ENDS - Duration::from_millis(1)));
+        assert!(bot.run_over(ended + ENDS));
         let logged = LOGGED.with(|l| l.borrow().iter().filter(|l| l.contains("whatspipe hasn't said for 120s")).count());
         assert_eq!(logged, 1);
         // Its run ends; the next is ready: the parts it said nothing of go, in order, as they are
