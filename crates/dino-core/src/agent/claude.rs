@@ -640,7 +640,7 @@ impl Agent for Claude {
     }
 
     fn turns(&self, text: &str, path: &Path, start: u64) -> Vec<Turn> {
-        history::claude_turns(text, history::is_subagent(path).then_some(start == 0))
+        history::claude_turns_at(text, history::is_subagent(path).then_some(start == 0), Some(start))
     }
 
     /// As `recent` lists them, each in the file a page of it is read from (`transcript`: the

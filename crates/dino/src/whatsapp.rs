@@ -62,6 +62,8 @@ const HELP: &str = "dino, on WhatsApp: anything you write goes to the receiver, 
 const LATE_MS: i64 = 10 * 60 * 1000;
 /// The receiver's answer is sent once it reads the same this long apart (see `Bot::answer`).
 const SETTLE: Duration = Duration::from_secs(1);
+/// Messages to the receiver whose senders are kept, the latest.
+const ASKED_KEPT: usize = 50;
 /// A receiver's turn over and saying nothing for this long said nothing.
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// At most one message about a session this often; one held back goes out when it's up.
@@ -289,6 +291,19 @@ pub(crate) enum Out {
     Others(String, String),
 }
 
+/// A prompt in the receiver's conversation and what its agent said to it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Reply {
+    /// Where the prompt is in its conversation (`Turn::at`): which one it is.
+    pub(crate) prompt: u64,
+    /// The last of what its agent said to it; empty when it said nothing (yet).
+    pub(crate) text: String,
+    /// Another prompt comes after it: what was said to this one is final.
+    pub(crate) next: bool,
+    /// The prompt itself: whose message it was.
+    pub(crate) asked: String,
+}
+
 #[derive(Debug)]
 pub(crate) enum Error {
     /// dinod isn't running.
@@ -302,9 +317,12 @@ pub(crate) trait Dino {
     fn sessions(&mut self) -> Result<Vec<SessionInfo>, Error>;
     /// The end of its agent's latest reply, or of its screen: for a ping.
     fn latest(&mut self, s: &SessionInfo) -> Result<String, Error>;
-    /// Its agent's reply to the latest prompt, whole: the receiver's answer. Empty when it said
-    /// nothing since that prompt.
-    fn reply(&mut self, s: &SessionInfo) -> Result<String, Error>;
+    /// The first prompt in its conversation after the one at byte `after` (from its start when
+    /// `None`) and what its agent said to it, whole: the receiver's answer. `None` when there's
+    /// no such prompt yet.
+    fn reply(&mut self, s: &SessionInfo, after: Option<u64>) -> Result<Option<Reply>, Error>;
+    /// Where the latest prompt in its conversation is (`None`: there's none yet).
+    fn last_prompt(&mut self, s: &SessionInfo) -> Result<Option<u64>, Error>;
     /// Type `text` into it and submit it, from the user `from`: `None` when it went in now, else
     /// queued in dinod, and why it waits.
     fn message(&mut self, id: &str, text: &str, from: &str) -> Result<Option<(Queued, String)>, Error>;
@@ -347,9 +365,14 @@ pub(crate) struct Bot {
     /// Who last wrote to the receiver: its answer goes to them when dinod doesn't say whose
     /// message started its turn (to everyone allowed, before anyone has).
     asker: Option<String>,
-    /// The receiver's turn last answered, by its id and turn number: a turn's end seen twice
-    /// (back to work after a permission) isn't answered twice.
-    answered: Option<(String, u64)>,
+    /// The receiver, by id, and where in its conversation the last prompt answered is (`None`:
+    /// none yet): each prompt after it is answered once, in turn, however many came meanwhile.
+    /// A receiver first seen starts at its latest prompt (what came before isn't news).
+    answered: Option<(String, Option<u64>)>,
+    /// Why the receiver's answer waits, as last logged.
+    waits: &'static str,
+    /// What was written to the receiver lately, and by whom: its answer to each goes to them.
+    asked_by: std::collections::VecDeque<(String, String)>,
     /// The receiver's turn that's over, its answer not sent yet: what it said at the last look.
     pending: Option<Pending>,
     /// Who keeps this running, said first in `/status`.
@@ -357,9 +380,25 @@ pub(crate) struct Bot {
 }
 
 impl Bot {
-    /// A bot keeping what it's told in `dir` (`muted`), as it was left there.
+    /// A bot keeping what it's told (`muted`) and where the receiver's answers have got to
+    /// (`answered`) in `dir`, as it was left there.
     pub(crate) fn in_dir(dir: &Path) -> Bot {
-        Bot { muted: dir.join("muted").exists(), dir: Some(dir.to_path_buf()), ..Bot::default() }
+        let answered = std::fs::read_to_string(dir.join("answered")).ok().and_then(|t| {
+            let (id, at) = t.trim().split_once(' ')?;
+            Some((id.to_string(), if at == "-" { None } else { Some(at.parse().ok()?) }))
+        });
+        Bot { muted: dir.join("muted").exists(), answered, dir: Some(dir.to_path_buf()), ..Bot::default() }
+    }
+
+    /// Where the receiver's answers have got to, kept in `dir` (an `answered` file) so a bot
+    /// started again (an update, a restart) goes on from there rather than from the latest prompt.
+    fn set_answered(&mut self, id: &str, at: Option<u64>) {
+        self.answered = Some((id.to_string(), at));
+        if let Some(dir) = &self.dir
+            && let Err(e) = std::fs::write(dir.join("answered"), format!("{id} {}\n", at.map_or("-".into(), |a| a.to_string())))
+        {
+            log(&format!("couldn't keep where the receiver's answers have got to: {e}"));
+        }
     }
 
     fn set_muted(&mut self, on: bool) {
@@ -422,8 +461,9 @@ impl Bot {
             }),
             Ask::NewReceiver => reply(match dino.receiver(true) {
                 Ok(id) => {
+                    // A new conversation: its every prompt is answered.
+                    self.set_answered(&id, None);
                     self.receiver = Some(id);
-                    self.answered = None;
                     self.pending = None;
                     "Started a new receiver: it remembers nothing of the last one's conversation.".into()
                 }
@@ -434,8 +474,17 @@ impl Bot {
                     Ok(id) => id,
                     Err(e) => return reply(format!("Not sent. {}", said(e))),
                 };
+                // One not seen before was just started: its every prompt is answered.
+                if self.answered.as_ref().is_none_or(|(a, _)| *a != id) {
+                    self.set_answered(&id, None);
+                    self.pending = None;
+                }
                 self.receiver = Some(id.clone());
                 self.asker = Some(m.from.clone());
+                self.asked_by.push_back((text.trim().to_string(), m.from.clone()));
+                if self.asked_by.len() > ASKED_KEPT {
+                    self.asked_by.pop_front();
+                }
                 match dino.message(&id, text, &m.from) {
                     // Its answer is the reply.
                     Ok(None) => vec![],
@@ -527,7 +576,7 @@ impl Bot {
         self.turned.clear();
         self.turns_seen.clear();
         // dinod's turn counts may start again from 0.
-        self.answered = None;
+        // Where its answers have got to stays: a conversation's places outlive dinod.
         self.pending = None;
     }
 
@@ -540,76 +589,102 @@ impl Bot {
         )]
     }
 
-    /// The receiver's answer, whole, to whoever sent what started its turn, once a turn (no ping
-    /// about it): once its turn is over, nothing out to its model, and what it said is the same
-    /// read `SETTLE` apart. Claude reports its turn over before its last model call is done
-    /// and its last words are in its conversation: answered then, the answer was what it said
-    /// before its last tool, or nothing, and the turn's real answer was taken as sent.
+    /// The receiver's answers, each whole, once, to whoever sent what started its turn (no ping
+    /// about it): for each prompt after the last answered, what it said to that one, once another
+    /// prompt follows it (then it's final), or once its turn is over, nothing out to its model,
+    /// and it reads the same `SETTLE` apart. Claude says its turn is over before its last model
+    /// call is done and its last words are written; and the next message can go in a moment
+    /// later. Read by its own prompt, neither takes an answer from it.
     fn answer(&mut self, s: &SessionInfo, now: Instant, out: &mut Vec<Out>, dino: &mut dyn Dino) {
-        if !self.turned.contains(&s.id) || !over(s) {
-            // Looked at again once dinod says it's over.
-            self.pending = None;
+        if !self.turned.contains(&s.id) {
             return;
         }
-        let turn = (s.id.clone(), s.turns);
-        if self.answered.as_ref() == Some(&turn) {
-            self.turned.remove(&s.id);
-            self.pending = None;
-            return;
-        }
-        let mut pending = self.pending.take().filter(|p| p.turn == turn).unwrap_or(Pending { turn: turn.clone(), text: None, since: now, at: now, said: "" });
-        let wait = |p: &mut Pending, why: &'static str| {
-            if p.said != why {
-                log(&format!("the receiver's answer to its turn {} waits: {why}", s.turns));
-                p.said = why;
-            }
+        let mut after = match &self.answered {
+            Some((id, at)) if *id == s.id => *at,
+            // Not seen before: from its latest prompt on.
+            _ => match dino.last_prompt(s) {
+                Ok(at) => {
+                    self.set_answered(&s.id, at);
+                    at
+                }
+                Err(e) => return self.wait(s, None, now, why(&e)),
+            },
         };
-        match dino.reply(s) {
-            Err(e) => {
-                pending.at = now;
-                wait(&mut pending, if matches!(e, Error::Down) { "dino isn't running" } else { "its conversation couldn't be read" });
-            }
-            Ok(text) if text.trim().is_empty() => {
-                if now.duration_since(pending.since) >= GIVE_UP {
-                    log(&format!("the receiver's turn {} said nothing: no answer sent", s.turns));
-                    self.turned.remove(&s.id);
+        loop {
+            let r = match dino.reply(s, after) {
+                Err(e) => return self.wait(s, None, now, why(&e)),
+                Ok(None) if over(s) => return self.wait(s, None, now, "its prompt isn't in its conversation yet"),
+                Ok(None) => {
+                    self.pending = None;
                     return;
                 }
-                pending.text = None;
-                pending.at = now;
-                wait(&mut pending, "nothing said since its prompt yet");
+                Ok(Some(r)) => r,
+            };
+            if !r.next {
+                if !over(s) {
+                    // Still on it: looked at again once dinod says it's over.
+                    self.pending = None;
+                    return;
+                }
+                let pending = self.pending.take().filter(|p| p.prompt == Some(r.prompt));
+                let since = pending.as_ref().map_or(now, |p| p.since);
+                if r.text.is_empty() && now.duration_since(since) < GIVE_UP {
+                    return self.wait(s, Some((r.prompt, None, since)), now, "nothing said to its prompt yet");
+                }
+                if !r.text.is_empty() {
+                    match pending {
+                        Some(p) if p.text.as_deref() == Some(r.text.as_str()) && now.duration_since(p.at) >= SETTLE => {}
+                        Some(p) if p.text.as_deref() == Some(r.text.as_str()) => {
+                            self.pending = Some(p);
+                            return;
+                        }
+                        Some(_) => return self.wait(s, Some((r.prompt, Some(r.text), since)), now, "what it said changed since the last look"),
+                        None => {
+                            self.pending = Some(Pending { prompt: Some(r.prompt), text: Some(r.text), at: now, since });
+                            return;
+                        }
+                    }
+                }
             }
-            Ok(text) if pending.text.as_deref() == Some(text.as_str()) && now.duration_since(pending.at) >= SETTLE => {
-                let to = s.messaged_from.clone().filter(|f| f.starts_with('+')).or_else(|| self.asker.clone());
-                let parts = parts(&text);
-                log(&format!(
-                    "the receiver's answer to its turn {}: {} characters in {} messages to {}",
-                    s.turns,
-                    text.chars().count(),
-                    parts.len(),
-                    to.as_deref().map_or("everyone allowed".into(), number_end)
-                ));
+            self.pending = None;
+            self.waits = "";
+            self.set_answered(&s.id, Some(r.prompt));
+            after = Some(r.prompt);
+            if r.text.is_empty() {
+                log(&format!("the receiver said nothing to its prompt at byte {}: no answer sent", r.prompt));
+            } else {
+                // Whoever sent its prompt; else whoever dinod says sent what started its turn.
+                let sender = self.asked_by.iter().rev().find(|(text, _)| *text == r.asked).map(|(_, from)| from.clone());
+                let to = sender.or_else(|| s.messaged_from.clone().filter(|f| f.starts_with('+'))).or_else(|| self.asker.clone());
+                let parts = parts(&r.text);
+                let whom = to.as_deref().map_or("everyone allowed".into(), number_end);
+                log(&format!("the receiver's answer to its prompt at byte {}: {} characters in {} messages to {whom}", r.prompt, r.text.chars().count(), parts.len()));
                 for part in parts {
                     out.push(match &to {
                         Some(to) => Out::To(to.clone(), part),
                         None => Out::Ping(part),
                     });
                 }
-                self.answered = Some(turn);
+            }
+            if !r.next {
                 self.turned.remove(&s.id);
                 return;
             }
-            Ok(text) => {
-                if pending.text.as_deref() != Some(text.as_str()) {
-                    if pending.text.is_some() {
-                        wait(&mut pending, "what it said changed since the last look");
-                    }
-                    pending.text = Some(text);
-                    pending.at = now;
-                }
-            }
         }
-        self.pending = Some(pending);
+    }
+
+    /// The receiver's answer waits, `why` (logged once for each reason in a row), and is looked at
+    /// again in `SETTLE`: on the prompt at `prompt`, what it said then, since when.
+    fn wait(&mut self, s: &SessionInfo, prompt: Option<(u64, Option<String>, Instant)>, now: Instant, why: &'static str) {
+        if self.waits != why {
+            log(&format!("the receiver's answer to its turn {} waits: {why}", s.turns));
+            self.waits = why;
+        }
+        let (prompt, text, since) = match prompt {
+            Some((p, text, since)) => (Some(p), text, since),
+            None => (None, None, self.pending.as_ref().map_or(now, |p| p.since)),
+        };
+        self.pending = Some(Pending { prompt, text, at: now, since });
     }
 
     fn ping(&mut self, s: &SessionInfo, now: Instant, out: &mut Vec<Out>, dino: &mut dyn Dino) {
@@ -663,17 +738,23 @@ fn over(s: &SessionInfo) -> bool {
     matches!(Status::of(s), Status::Done | Status::Idle) && s.in_flight == 0
 }
 
-/// The receiver's turn that's over, its answer not sent yet (see `Bot::answer`).
+/// The receiver's answer not sent yet (see `Bot::answer`).
 struct Pending {
-    /// Its id and turn number.
-    turn: (String, u64),
-    /// What it said at the last look, and when that was read.
+    /// Where its prompt is, when it's been read.
+    prompt: Option<u64>,
+    /// What it said at the last look, and when that was.
     text: Option<String>,
     at: Instant,
     /// When it was first seen over.
     since: Instant,
-    /// Why it waits, as last logged.
-    said: &'static str,
+}
+
+/// Why the receiver's answer couldn't be read, in a few words.
+fn why(e: &Error) -> &'static str {
+    match e {
+        Error::Down => "dino isn't running",
+        Error::Said(_) => "its conversation couldn't be read",
+    }
 }
 
 impl Pending {
@@ -877,11 +958,18 @@ impl Dino for Dinod {
         }
     }
 
-    fn reply(&mut self, s: &SessionInfo) -> Result<String, Error> {
-        match self.answer(s) {
-            Some(text) => Ok(text),
-            None => self.latest(s),
-        }
+    fn reply(&mut self, s: &SessionInfo, after: Option<u64>) -> Result<Option<Reply>, Error> {
+        let turns = self.conversation(s)?;
+        let prompts: Vec<usize> = turns.iter().enumerate().filter(|(_, t)| t.role == "user" && t.at.is_some()).map(|(i, _)| i).collect();
+        let Some(k) = prompts.iter().position(|&i| after.is_none_or(|a| turns[i].at.is_some_and(|at| at > a))) else { return Ok(None) };
+        let (from, to) = (prompts[k], prompts.get(k + 1).copied());
+        let said = &turns[from + 1..to.unwrap_or(turns.len())];
+        let text = said.iter().rev().find(|t| t.role == "assistant" && !t.text.trim().is_empty()).map_or(String::new(), |t| t.text.trim().to_string());
+        Ok(Some(Reply { prompt: turns[from].at.unwrap_or_default(), text, next: to.is_some(), asked: turns[from].text.trim().to_string() }))
+    }
+
+    fn last_prompt(&mut self, s: &SessionInfo) -> Result<Option<u64>, Error> {
+        Ok(self.conversation(s)?.iter().rev().find(|t| t.role == "user").and_then(|t| t.at))
     }
 
     fn message(&mut self, id: &str, text: &str, from: &str) -> Result<Option<(Queued, String)>, Error> {
@@ -916,14 +1004,14 @@ impl Dinod {
         page.turns.iter().rev().find(|t| t.role == "assistant" && !t.text.trim().is_empty()).map(|t| t.text.trim().to_string())
     }
 
-    /// Its agent's reply to the latest prompt in its conversation: empty if it said nothing since
-    /// (an earlier turn's isn't this one's).
-    fn answer(&mut self, s: &SessionInfo) -> Option<String> {
+    /// The latest part of its conversation (Claude's, each turn with where it is in the file).
+    fn conversation(&mut self, s: &SessionInfo) -> Result<Vec<dino_core::history::Turn>, Error> {
         let agent = s.inside.as_ref().map_or(s.agent_id.clone(), |f| f.agent.clone());
-        let conversation = s.conversation.clone().filter(|c| !c.is_empty() && s.host.is_none())?;
-        let Ok(Response::Conversation { page }) = self.ask(&Request::Conversation { agent, session_id: conversation, before: None }) else { return None };
-        let since = page.turns.iter().rposition(|t| t.role == "user").map_or(0, |i| i + 1);
-        Some(page.turns[since..].iter().rev().find(|t| t.role == "assistant" && !t.text.trim().is_empty()).map_or(String::new(), |t| t.text.trim().to_string()))
+        let Some(conversation) = s.conversation.clone().filter(|c| !c.is_empty() && s.host.is_none()) else { return Err(Error::Said("no conversation on this Mac yet".into())) };
+        match self.ask(&Request::Conversation { agent, session_id: conversation, before: None })? {
+            Response::Conversation { page } => Ok(page.turns),
+            _ => Err(unexpected()),
+        }
     }
 }
 
@@ -1220,7 +1308,12 @@ mod tests {
         /// Receivers started, and started again.
         started: u32,
         resumed: u32,
+        /// What the receiver said to its latest prompt, and to the ones before; how many it's had.
         answer: String,
+        said: Vec<String>,
+        prompts: u64,
+        /// Each prompt: the last message typed into it by then.
+        asked: Vec<String>,
     }
 
     impl Dino for Fake {
@@ -1230,8 +1323,20 @@ mod tests {
         fn latest(&mut self, s: &SessionInfo) -> Result<String, Error> {
             Ok(format!("latest of {}", s.name))
         }
-        fn reply(&mut self, _: &SessionInfo) -> Result<String, Error> {
-            Ok(self.answer.clone())
+        /// Its `k`th prompt is at byte `k * 100`.
+        fn reply(&mut self, _: &SessionInfo, after: Option<u64>) -> Result<Option<Reply>, Error> {
+            if self.down {
+                return Err(Error::Down);
+            }
+            let k = after.map_or(1, |a| a / 100 + 1);
+            if k > self.prompts {
+                return Ok(None);
+            }
+            let text = if k == self.prompts { self.answer.clone() } else { self.said[k as usize - 1].clone() };
+            Ok(Some(Reply { prompt: k * 100, text, next: k < self.prompts, asked: self.asked[k as usize - 1].clone() }))
+        }
+        fn last_prompt(&mut self, _: &SessionInfo) -> Result<Option<u64>, Error> {
+            Ok((self.prompts > 0).then_some(self.prompts * 100))
         }
         fn message(&mut self, id: &str, text: &str, from: &str) -> Result<Option<(Queued, String)>, Error> {
             if self.down {
@@ -1289,10 +1394,24 @@ mod tests {
             self.sessions.iter().position(|s| s.receiver).unwrap()
         }
 
+        /// The receiver given its next prompt: a turn begins.
+        fn turn(&mut self) {
+            let r = self.receiver_at();
+            self.sessions[r].turns += 1;
+            // What it said to the one before is all it said to it.
+            let said = std::mem::take(&mut self.answer);
+            if self.prompts > 0 {
+                self.said.push(said);
+            }
+            self.prompts += 1;
+            let id = &self.sessions[r].id;
+            self.asked.push(self.sent.iter().rev().find(|(to, _)| to == id).map_or(String::new(), |(_, t)| t.clone()));
+        }
+
         /// The receiver on a new turn, and done with `answer`.
         fn answers(&mut self, bot: &mut Bot, answer: &str, at: Instant) -> Vec<Out> {
             let r = self.receiver_at();
-            self.sessions[r].turns += 1;
+            self.turn();
             self.sessions[r].activity = Some("working".into());
             assert!(state(bot, self, at).is_empty(), "nothing while it works");
             self.sessions[r].activity = Some("done".into());
@@ -1364,13 +1483,13 @@ mod tests {
         assert!(fake.answers(&mut bot, "", t0).is_empty());
         // A turn over between two of dinod's states, never seen working: its count says it was.
         let at = fake.receiver_at();
-        fake.sessions[at].turns += 1;
+        fake.turn();
         fake.answer = "quick".into();
         assert!(state(&mut bot, &mut fake, t0).is_empty());
         assert_eq!(state(&mut bot, &mut fake, t0 + SETTLE), [Out::To(ME.into(), "quick".into())]);
         assert!(state(&mut bot, &mut fake, t0 + SETTLE * 2).is_empty(), "once");
         // One seen only asking, then done: answered when it's done.
-        fake.sessions[at].turns += 1;
+        fake.turn();
         fake.sessions[at].activity = Some("needs:Bash".into());
         fake.answer = "asked first".into();
         state(&mut bot, &mut fake, t0);
@@ -1380,7 +1499,7 @@ mod tests {
         // Claude says its turn is over before its last model call is done and its last words are
         // in its conversation (a turn with tools, as dinod's state showed it live): what it said
         // before its last tool isn't the answer, nor is nothing, and the real one isn't dropped.
-        fake.sessions[at].turns += 1;
+        fake.turn();
         fake.sessions[at].in_flight = 1;
         fake.answer = "Let me check the sessions.".into();
         assert!(state(&mut bot, &mut fake, t0).is_empty());
@@ -1397,7 +1516,7 @@ mod tests {
         assert_eq!(bot.on_tick(t0 + SETTLE * 6, &mut fake), [Out::To(ME.into(), "claude is done.".into())]);
         assert_eq!(bot.next_due(), None);
         // What it said changing between two looks: the later, once it holds.
-        fake.sessions[at].turns += 1;
+        fake.turn();
         fake.answer = "Checking…".into();
         assert!(state(&mut bot, &mut fake, t0).is_empty());
         fake.answer = "all quiet.".into();
@@ -1414,7 +1533,7 @@ mod tests {
         fake.sessions[at].activity = Some("working".into());
         state(&mut bot, &mut fake, t0);
         assert!(from(&mut bot, &mut fake, OTHER, "second", NOW_MS)[0] == Out::To(OTHER.into(), "Queued: claude-9 is working. The receiver gets it once it's ready.".into()));
-        fake.sessions[at].turns += 1;
+        fake.turn();
         fake.sessions[at].activity = Some("done".into());
         fake.answer = "to the first".into();
         assert!(state(&mut bot, &mut fake, t0).is_empty());
@@ -1453,6 +1572,43 @@ mod tests {
         // dinod not running.
         fake.down = true;
         assert_eq!(says(&mut bot, &mut fake, "hi"), "Not sent. dino isn't running.");
+    }
+
+    /// The next message going in while the receiver's answer settles (dinod types a queued one
+    /// once it's ready; or someone writes again) takes nothing from it: each prompt's answer is
+    /// read by its own prompt, sent once the next prompt shows it's final, to whoever sent it.
+    #[test]
+    fn an_answer_isnt_lost_to_the_next_message() {
+        let mut fake = Fake::default();
+        let mut bot = Bot::default();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        state(&mut bot, &mut fake, t0);
+        assert!(from(&mut bot, &mut fake, ME, "first", NOW_MS).is_empty());
+        let r = fake.receiver_at();
+        fake.turn();
+        fake.answer = "answer A".into();
+        assert!(state(&mut bot, &mut fake, ms(0)).is_empty(), "settling");
+        // The next one goes in half a second later, from another number.
+        assert!(from(&mut bot, &mut fake, OTHER, "second", NOW_MS).is_empty());
+        fake.turn();
+        fake.sessions[r].activity = Some("working".into());
+        assert_eq!(state(&mut bot, &mut fake, ms(500)), [Out::To(ME.into(), "answer A".into())], "final: another prompt came after it");
+        assert!(bot.on_tick(ms(2000), &mut fake).is_empty());
+        fake.sessions[r].activity = Some("done".into());
+        fake.answer = "answer B".into();
+        assert!(state(&mut bot, &mut fake, ms(3000)).is_empty());
+        assert_eq!(state(&mut bot, &mut fake, ms(4000)), [Out::To(OTHER.into(), "answer B".into())]);
+        assert!(state(&mut bot, &mut fake, ms(5000)).is_empty(), "each once");
+        // Both in before the bot looks: both answered, in turn, each to its sender.
+        assert!(from(&mut bot, &mut fake, ME, "third", NOW_MS).is_empty());
+        fake.turn();
+        fake.answer = "answer C".into();
+        assert!(from(&mut bot, &mut fake, OTHER, "fourth", NOW_MS).is_empty());
+        fake.turn();
+        fake.answer = "answer D".into();
+        assert_eq!(state(&mut bot, &mut fake, ms(6000)), [Out::To(ME.into(), "answer C".into())]);
+        assert_eq!(state(&mut bot, &mut fake, ms(7000)), [Out::To(OTHER.into(), "answer D".into())]);
     }
 
     /// The bot's own commands start with /: the list, dropping what waits, mute, help.
@@ -1635,6 +1791,34 @@ mod tests {
         fake.sessions[0].activity = Some("needs:Bash".into());
         assert!(state(&mut bot, &mut fake, at(800)).is_empty());
         assert!(state(&mut bot, &mut fake, at(801)).is_empty());
+    }
+
+    /// A bot started again (an update, a restart) mid-turn answers that turn: where the
+    /// receiver's answers had got to outlives it.
+    #[test]
+    fn a_bot_started_again_goes_on_where_its_answers_had_got_to() {
+        let dir = std::env::temp_dir().join(format!("dino-wa-answered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut fake = Fake::default();
+        let t0 = Instant::now();
+        let mut bot = Bot::in_dir(&dir);
+        state(&mut bot, &mut fake, t0);
+        assert!(from(&mut bot, &mut fake, ME, "first", NOW_MS).is_empty());
+        assert_eq!(fake.answers(&mut bot, "one", t0), [Out::To(ME.into(), "one".into())]);
+        // Restarted while it works on the next.
+        assert!(from(&mut bot, &mut fake, ME, "second", NOW_MS).is_empty());
+        let r = fake.receiver_at();
+        fake.turn();
+        fake.sessions[r].activity = Some("working".into());
+        let mut bot = Bot::in_dir(&dir);
+        state(&mut bot, &mut fake, t0);
+        state(&mut bot, &mut fake, t0);
+        fake.sessions[r].activity = Some("done".into());
+        fake.answer = "two".into();
+        assert!(state(&mut bot, &mut fake, t0).is_empty());
+        assert_eq!(state(&mut bot, &mut fake, t0 + SETTLE), [Out::To(ME.into(), "two".into())]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// /mute outlives the bot: one started again (an update, a restart) is still muted, until

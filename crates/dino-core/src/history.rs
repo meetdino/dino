@@ -557,6 +557,10 @@ fn named(f: &FoundSession, query: &str) -> bool {
 pub struct Turn {
     pub role: String,
     pub text: String,
+    /// Where in its file the line it was read from starts, when read from a page of one (Claude's):
+    /// which turn it is, however the conversation has grown since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 /// Part of a conversation, oldest first. `start` is where it begins in the file: pass it as
@@ -603,7 +607,7 @@ pub(crate) fn is_subagent(path: &Path) -> bool {
 }
 
 pub(crate) fn turn(role: &str, text: impl Into<String>) -> Turn {
-    Turn { role: role.into(), text: text.into() }
+    Turn { role: role.into(), text: text.into(), at: None }
 }
 
 /// Longer lines are tool results carrying images or files, never something shown.
@@ -614,9 +618,22 @@ const LONGEST_SHOWN_LINE: usize = 256 << 10;
 /// file. `subagent`: this is a subagent's own file; `Some(true)` when read from its start, where
 /// its first message is its task (a fork's comes after the boilerplate that says it's a fork).
 pub(crate) fn claude_turns(jsonl: &str, subagent: Option<bool>) -> Vec<Turn> {
-    let mut out = vec![];
+    claude_turns_at(jsonl, subagent, None)
+}
+
+/// `claude_turns`, each turn with where its line starts (`Turn::at`), `jsonl` being its file from
+/// byte `start` on.
+pub(crate) fn claude_turns_at(jsonl: &str, subagent: Option<bool>, start: Option<u64>) -> Vec<Turn> {
+    let mut out: Vec<Turn> = vec![];
     let mut tasked = subagent != Some(true);
-    for line in jsonl.lines().filter(|l| l.len() <= LONGEST_SHOWN_LINE) {
+    let mut offset = 0u64;
+    for raw in jsonl.split_inclusive('\n') {
+        let (line, at) = (raw.trim_end_matches(['\n', '\r']), start.map(|s| s + offset));
+        offset += raw.len() as u64;
+        let before = out.len();
+        if line.len() > LONGEST_SHOWN_LINE {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         if v["isMeta"] == true || (subagent.is_none() && v["isSidechain"] == true) {
             continue;
@@ -658,6 +675,9 @@ pub(crate) fn claude_turns(jsonl: &str, subagent: Option<bool>) -> Vec<Turn> {
                 }
             }
             _ => {}
+        }
+        for t in &mut out[before..] {
+            t.at = at;
         }
     }
     out.retain(|t| !t.text.is_empty());
@@ -743,6 +763,21 @@ pub(crate) fn short(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each turn of a Claude page says where its line is in the file: which prompt it is, however
+    /// the conversation grows (WhatsApp's receiver reads each prompt's answer by it).
+    #[test]
+    fn claudes_turns_say_where_they_are() {
+        let user = r#"{"type":"user","message":{"role":"user","content":"hi"}}"#;
+        let said = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"},{"type":"tool_use","name":"Bash","input":{}}]}}"#;
+        let jsonl = format!("{user}\n{said}\r\n{user}\n");
+        let turns = claude_turns_at(&jsonl, None, Some(1000));
+        let at: Vec<(&str, Option<u64>)> = turns.iter().map(|t| (t.role.as_str(), t.at)).collect();
+        let second = 1000 + user.len() as u64 + 1;
+        let third = second + said.len() as u64 + 2;
+        assert_eq!(at, [("user", Some(1000)), ("assistant", Some(second)), ("tool", Some(second)), ("user", Some(third))]);
+        assert!(claude_turns(&jsonl, None).iter().all(|t| t.at.is_none()), "read from no file");
+    }
 
     /// As Claude Code 2.1.289's `/branch` and Codex 0.160's `/fork` write them (from real ones).
     #[test]
