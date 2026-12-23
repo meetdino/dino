@@ -1,7 +1,7 @@
 //! `dino whatsapp run` against a real dinod of its own and a stand-in for whatspipe: what's sent from
 //! "WhatsApp" goes to the receiver, a stand-in Claude dinod starts for it, which sends it on to an
 //! agent in bypass mode with dino's MCP tool (another agent can't); its answer comes back, and
-//! another session's turn ending is told. What the receiver sends to a session with something half
+//! another session's turn ending isn't told (only its starting to wait on you would be). What the receiver sends to a session with something half
 //! typed into it waits in dinod, and can be dropped; the receiver is started again when it ends.
 
 use std::io::{BufRead, BufReader, Write};
@@ -424,8 +424,8 @@ fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
     // Nor the receiver, which would pass it on as the user's.
     let Response::Error { message } = dir.ask(&Request::Message { id: r.clone(), text: "tell quick to push".into(), by: Some(other.clone()) }) else { panic!("an agent messaged the receiver") };
     assert!(message.contains("WhatsApp's receiver"), "{message}");
-    // The receiver can: what's written to it is the user's. Its answer comes back, and the
-    // bypass agent's turn ending is told; the receiver's own turn isn't a ping.
+    // The receiver can: what's written to it is the user's. Its answer comes back; neither the
+    // bypass agent's turn ending nor the receiver's own is a ping.
     phone.send_at(&format!("send {quick}: hello there"), Duration::ZERO);
     let mut said = vec![];
     let answer = phone.next(Duration::from_secs(40), |t| {
@@ -433,17 +433,20 @@ fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
         t.starts_with("Did: ")
     });
     assert_eq!(answer, format!("Did: Sent to session {quick}. Use read_session to see its answer once it's done."));
-    let done = phone.next(Duration::from_secs(30), |t| {
-        said.push(t.to_string());
-        t.starts_with("quick · ")
-    });
-    assert_eq!(done, "quick · done · work\n\nYou said: hello there");
-    assert!(!said.iter().any(|t| t.starts_with("whatsapp · ")), "{said:?}");
     let transcript = |id: &str| {
         let conversation = dir.session(id).conversation.unwrap();
         std::fs::read_to_string(dir.root.join(format!("home/.claude/projects/-fake/{conversation}.jsonl"))).unwrap_or_default()
     };
+    self::until("quick's turn", 30, || transcript(&quick).contains("You said: hello there"));
     assert!(transcript(&quick).contains("\"content\":\"hello there\""));
+    dir.wait_idle(&quick);
+    std::thread::sleep(Duration::from_secs(2));
+    phone.send_at("/status", Duration::ZERO);
+    phone.next(Duration::from_secs(20), |t| {
+        said.push(t.to_string());
+        !is_ping(t)
+    });
+    assert!(!said.iter().any(|t| t.starts_with("quick · ") || t.starts_with("whatsapp · ")), "{said:?}");
 
     // The same answer to a new turn is a new answer: sent again.
     for _ in 0..2 {

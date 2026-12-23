@@ -7,7 +7,7 @@
 //! passes those messages to one Claude session dinod keeps for it, the receiver
 //! (`Request::Receiver`), and the receiver's answers back; the receiver checks on and messages the
 //! other sessions with dino's tools. A few commands starting with `/` are the bot's own, and it
-//! says itself when another session is done or needs you. The other subcommands are whatspipe's own,
+//! says itself when another session starts waiting on you. The other subcommands are whatspipe's own,
 //! run on dino's folder for it (`$DINO_HOME/whatsapp`). Messages that wait for an agent's turn to
 //! end wait in dinod (`Request::UserMessage`), so they outlive this.
 
@@ -40,8 +40,8 @@ restarts, it's back once dino is opened or a dino command runs.
   allowed            list the numbers allowed
   unlink             unlink the spare number from dino
   run                pass the allowed numbers' messages to the receiver, a Claude session that
-                     checks on and messages your other sessions, and tell them when one is done
-                     or needs them, until stopped (Ctrl-C); what dino runs while it's on
+                     checks on and messages your other sessions, and tell them when one starts
+                     waiting on them, until stopped (Ctrl-C); what dino runs while it's on
 
 On WhatsApp, send `/help` for what it answers. It needs whatspipe (`go install
 github.com/larstalian/whatspipe@latest`, or DINO_WHATSPIPE set to where it is). What to know before
@@ -55,7 +55,7 @@ or set DINO_WHATSPIPE to where it is.";
 const HELP: &str = "dino, on WhatsApp: anything you write goes to the receiver, a Claude session that checks on, messages and starts your other sessions, and answers here.
 /status — your sessions: waiting on you, working, idle
 /cancel <name> — drop what's waiting to be sent to it
-/mute, /unmute — messages when one is done or needs you
+/mute, /unmute — messages when a session starts waiting on you
 /receiver new — a fresh receiver, its conversation forgotten";
 
 /// A message older than this when it arrives isn't carried out: it was meant for then.
@@ -332,6 +332,9 @@ pub(crate) struct Bot {
     /// Each session's messages up to this number were dropped with `cancel`: not news.
     cancelled: HashMap<String, u64>,
     muted: bool,
+    /// The folder `muted` is kept in (a `muted` file there), so it outlives the bot: an update
+    /// or restart doesn't unmute it.
+    dir: Option<PathBuf>,
     pinged: HashMap<String, Instant>,
     /// Pings held back by `PING_GAP`, and when they may go.
     held: HashMap<String, Instant>,
@@ -348,6 +351,20 @@ pub(crate) struct Bot {
 }
 
 impl Bot {
+    /// A bot keeping what it's told in `dir` (`muted`), as it was left there.
+    pub(crate) fn in_dir(dir: &Path) -> Bot {
+        Bot { muted: dir.join("muted").exists(), dir: Some(dir.to_path_buf()), ..Bot::default() }
+    }
+
+    fn set_muted(&mut self, on: bool) {
+        self.muted = on;
+        let Some(mark) = self.dir.as_ref().map(|d| d.join("muted")) else { return };
+        let kept = if on { std::fs::write(&mark, "") } else { std::fs::remove_file(&mark).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) };
+        if let Err(e) = kept {
+            eprintln!("dino whatsapp: couldn't keep /mute or /unmute for after a restart: {e}");
+        }
+    }
+
     /// The answer to a message.
     pub(crate) fn on_message(&mut self, m: &Incoming, now_ms: i64, dino: &mut dyn Dino) -> Vec<Out> {
         let reply = |text: String| vec![Out::To(m.from.clone(), text)];
@@ -364,13 +381,13 @@ impl Bot {
             Ask::Help => reply(HELP.into()),
             Ask::Unknown(what) => reply(format!("There's no {what}: /help lists what there is. Anything not starting with / goes to the receiver.")),
             Ask::Mute => {
-                self.muted = true;
+                self.set_muted(true);
                 self.held.clear();
-                reply("Muted: no messages when sessions are done or need you, until you send /unmute. The receiver still answers.".into())
+                reply("Muted: no messages when a session starts waiting on you, until you send /unmute (it stays muted if dino restarts). The receiver still answers.".into())
             }
             Ask::Unmute => {
-                self.muted = false;
-                reply("Unmuted: I'll message you when a session is done or needs you.".into())
+                self.set_muted(false);
+                reply("Unmuted: I'll message you when a session starts waiting on you.".into())
             }
             Ask::Status => reply(match (dino.sessions().map_or_else(said, |s| list(&s)), self.kept) {
                 (list, Some(kept)) => format!("{kept}\n\n{list}"),
@@ -423,8 +440,9 @@ impl Bot {
         }
     }
 
-    /// dinod's sessions now: the receiver's answers, pings for what changed in the others, and word
-    /// of queued messages that went in.
+    /// dinod's sessions now: the receiver's answers, pings for others that start waiting on you
+    /// (not for their turns ending: one per session per turn was too many), and word of queued
+    /// messages that went in.
     pub(crate) fn on_state(&mut self, sessions: Vec<SessionInfo>, now: Instant, now_ms: i64, dino: &mut dyn Dino) -> Vec<Out> {
         let mut out = vec![];
         let first = !self.up;
@@ -461,7 +479,7 @@ impl Bot {
                     }
                     self.answered = turn;
                 }
-            } else if ended || asks {
+            } else if asks {
                 self.ping(s, now, &mut out, dino);
             }
         }
@@ -542,15 +560,15 @@ impl Bot {
         }
     }
 
-    /// Held pings whose minute is up: about the session as it is now, unless it's working again
-    /// (its next turn's end pings).
+    /// Held pings whose minute is up: about the session as it is now, if it's still waiting on you
+    /// (answered at the Mac meanwhile, it's not news).
     pub(crate) fn on_tick(&mut self, now: Instant, dino: &mut dyn Dino) -> Vec<Out> {
         let due: Vec<String> = self.held.iter().filter(|(_, t)| **t <= now).map(|(id, _)| id.clone()).collect();
         let mut out = vec![];
         for id in due {
             self.held.remove(&id);
             let Some(s) = self.sessions.iter().find(|s| s.id == id).cloned() else { continue };
-            if self.muted || s.exited || Status::of(&s) == Status::Working {
+            if self.muted || s.exited || Status::of(&s) != Status::NeedsYou {
                 continue;
             }
             out.push(Out::Ping(about(&s, dino)));
@@ -871,7 +889,7 @@ fn serve() -> anyhow::Result<()> {
     } else {
         "This runs by hand on the Mac and stops with it; `dino whatsapp on` there has dino keep it running."
     };
-    let mut bot = Bot { kept: Some(kept), ..Bot::default() };
+    let mut bot = Bot { kept: Some(kept), ..Bot::in_dir(&dir) };
     let mut dino = Dinod::default();
     // Ready before the first message, if dinod is running; else the first message starts it.
     match dino.receiver(false) {
@@ -1396,7 +1414,7 @@ mod tests {
     }
 
     #[test]
-    fn pings_when_a_turn_ends_or_it_waits_on_you_at_most_once_a_minute() {
+    fn pings_only_when_a_session_starts_waiting_on_you_at_most_once_a_minute() {
         let mut fake =
             Fake { sessions: vec![session("1", "claude", "claude", Some("working")), session("2", "asks", "claude", Some("needs:Bash")), session("3", "zsh", "shell", None)], ..Default::default() };
         let mut bot = Bot::default();
@@ -1418,35 +1436,33 @@ mod tests {
         assert!(state(&mut bot, &mut fake, t0).is_empty());
         fake.sessions.pop();
 
-        // A turn already on at the start, over.
+        // A turn ending isn't news (one a session a turn was too many), nor one too short to be
+        // seen working.
         fake.sessions[0].activity = Some("done".into());
-        assert_eq!(state(&mut bot, &mut fake, t0), [Out::Ping("claude · done · app\n\nlatest of claude".into())]);
-        assert!(state(&mut bot, &mut fake, at(1)).is_empty(), "once");
-        // Again within the minute: held, and sent when it's up, as it is then.
+        assert!(state(&mut bot, &mut fake, t0).is_empty());
+        fake.sessions[0].turns += 1;
+        assert!(state(&mut bot, &mut fake, at(1)).is_empty());
+        // Starting to wait on you: one ping, once.
+        fake.sessions[0].activity = Some("needs:Run: ls?".into());
+        assert_eq!(state(&mut bot, &mut fake, at(2)), [Out::Ping("claude · needs you: Run: ls? · app\n\nlatest of claude".into())]);
+        assert!(state(&mut bot, &mut fake, at(3)).is_empty(), "once");
+        // Again within the minute: held, and sent when it's up if it's still waiting, as it is then.
         fake.sessions[0].activity = Some("working".into());
         state(&mut bot, &mut fake, at(10));
-        fake.sessions[0].activity = Some("needs:Run: ls?".into());
+        fake.sessions[0].activity = Some("needs:Run: rm?".into());
         assert!(state(&mut bot, &mut fake, at(20)).is_empty());
-        assert_eq!(bot.next_due(), Some(t0 + PING_GAP));
+        assert_eq!(bot.next_due(), Some(at(2) + PING_GAP));
         assert!(bot.on_tick(at(59), &mut fake).is_empty());
-        fake.sessions[0].activity = Some("done".into());
-        state(&mut bot, &mut fake, at(59));
-        assert_eq!(bot.on_tick(t0 + PING_GAP, &mut fake), [Out::Ping("claude · done · app\n\nlatest of claude".into())]);
+        assert_eq!(bot.on_tick(at(62), &mut fake), [Out::Ping("claude · needs you: Run: rm? · app\n\nlatest of claude".into())]);
         assert_eq!(bot.next_due(), None);
-        // One held back that's working again by then isn't sent: its turn's end will be.
-        fake.sessions[0].activity = Some("working".into());
-        state(&mut bot, &mut fake, at(61));
-        fake.sessions[0].activity = Some("done".into());
-        state(&mut bot, &mut fake, at(62));
+        // One held back that was answered at the Mac by then isn't sent.
         fake.sessions[0].activity = Some("working".into());
         state(&mut bot, &mut fake, at(63));
-        assert!(bot.on_tick(at(120), &mut fake).is_empty());
-        // A turn begun and over between two states, never seen working: its count says it was.
+        fake.sessions[0].activity = Some("needs:Bash".into());
+        assert!(state(&mut bot, &mut fake, at(64)).is_empty());
         fake.sessions[0].activity = Some("done".into());
-        state(&mut bot, &mut fake, at(130));
-        fake.sessions[0].turns += 1;
-        assert_eq!(state(&mut bot, &mut fake, at(200)), [Out::Ping("claude · done · app\n\nlatest of claude".into())]);
-        assert!(state(&mut bot, &mut fake, at(201)).is_empty(), "once");
+        assert!(state(&mut bot, &mut fake, at(65)).is_empty());
+        assert!(bot.on_tick(at(130), &mut fake).is_empty());
         fake.sessions[0].activity = Some("working".into());
         state(&mut bot, &mut fake, at(202));
 
@@ -1474,8 +1490,36 @@ mod tests {
         fake.sessions[0].activity = Some("working".into());
         state(&mut bot, &mut fake, at(700));
         bot.on_down();
-        fake.sessions[0].activity = Some("done".into());
+        fake.sessions[0].activity = Some("needs:Bash".into());
         assert!(state(&mut bot, &mut fake, at(800)).is_empty());
         assert!(state(&mut bot, &mut fake, at(801)).is_empty());
+    }
+
+    /// /mute outlives the bot: one started again (an update, a restart) is still muted, until
+    /// /unmute, which outlives it too.
+    #[test]
+    fn mute_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("dino-wa-mute-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut fake = Fake { sessions: vec![session("1", "claude", "claude", Some("working"))], ..Default::default() };
+        let t0 = Instant::now();
+        let asks = |bot: &mut Bot, fake: &mut Fake, at: u64| {
+            fake.sessions[0].activity = Some("working".into());
+            state(bot, fake, t0 + Duration::from_secs(at));
+            fake.sessions[0].activity = Some("needs:Bash".into());
+            state(bot, fake, t0 + Duration::from_secs(at + 1))
+        };
+        let mut bot = Bot::in_dir(&dir);
+        state(&mut bot, &mut fake, t0);
+        assert!(says(&mut bot, &mut fake, "/mute").starts_with("Muted"));
+        let mut bot = Bot::in_dir(&dir);
+        state(&mut bot, &mut fake, t0);
+        assert!(asks(&mut bot, &mut fake, 100).is_empty(), "still muted");
+        assert!(says(&mut bot, &mut fake, "/unmute").starts_with("Unmuted"));
+        let mut bot = Bot::in_dir(&dir);
+        state(&mut bot, &mut fake, t0);
+        assert_eq!(asks(&mut bot, &mut fake, 200).len(), 1, "unmuted");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

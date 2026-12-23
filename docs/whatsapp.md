@@ -4,7 +4,7 @@
 messaging apps through, say. You message a spare WhatsApp number linked to dino, in plain words.
 What you write goes to the **receiver**, a Claude session dino starts and keeps for this, which
 checks on your other sessions, messages them and starts new ones for you, and answers you there.
-dino itself tells you when another session is done or needs you.
+dino itself tells you when another session starts waiting on you.
 
 ## Before you use it
 
@@ -102,7 +102,7 @@ whatever the receiver is doing, in any case:
 | --- | --- |
 | `/status` | Your sessions, one line each: waiting on you first, then working, then idle, with how many messages are queued for each |
 | `/cancel <name>` | Drops what's queued for that session: its whole name as dino shows it, the name it started with, or its id |
-| `/mute`, `/unmute` | Stops or starts the messages below (the receiver still answers) |
+| `/mute`, `/unmute` | Stops or starts the messages below (the receiver still answers); kept when dino or the bot restarts or updates |
 | `/receiver new` | Closes the receiver and starts a fresh one, its conversation forgotten |
 | `/help` | This list, short |
 
@@ -111,11 +111,11 @@ restarts meanwhile, and you're told when they go in once it's running again; the
 restarting or updating too. A message queued for a session that ends is dropped, and you're
 told.
 
-While not muted, each allowed number gets a message when a session's agent (not the receiver's)
-finishes a turn its hooks told dino of, or starts waiting on you, with what it said last: at most
-one a minute for each session, the next one sent when the minute is up. An agent drawing its
-screen as it starts isn't a turn. What's already done or waiting when `dino whatsapp run` starts
-isn't sent; `/status` shows it.
+While not muted, each allowed number gets a message when a session's agent starts waiting on you
+(a permission prompt, a question only on its screen), with what it said last: at most one a minute
+for each session, the next one sent when the minute is up if it's still waiting. A turn ending
+isn't messaged: ask the receiver, or send `/status`. What's already waiting when
+`dino whatsapp run` starts isn't sent; `/status` shows it.
 
 A message that reaches the Mac more than 10 minutes after you sent it (your phone was offline, the
 Mac was asleep) isn't passed to the receiver or carried out: you're told, and can send it again.
