@@ -22,7 +22,8 @@ use dino_core::whatsapp as wa;
 /// The bot's process id, 0 for none: what a signal stopping dinod stops too.
 pub(crate) static PID: AtomicI32 = AtomicI32::new(0);
 
-static KEPT: Mutex<Kept> = Mutex::new(Kept { pid: None, since: None, stopping: false, ended: None, backoff: FIRST, next: None, held: None, frozen: false, build: None, stale: false });
+static KEPT: Mutex<Kept> =
+    Mutex::new(Kept { pid: None, since: None, stopping: false, ended: None, backoff: FIRST, next: None, held: None, frozen: false, build: None, stale: false, quiet_since: None });
 
 /// Whether WhatsApp's receiver is working on something (see `keep`).
 static BUSY: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = std::sync::OnceLock::new();
@@ -32,6 +33,9 @@ static BUSY: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = std::syn
 const FIRST: Duration = Duration::from_secs(1);
 const LAST: Duration = Duration::from_secs(60);
 const STEADY: Duration = Duration::from_secs(60);
+/// How long the receiver is to have stayed off work before a bot of another build is started again:
+/// longer than the bot takes to send an answer once the turn is over.
+const QUIET: Duration = Duration::from_secs(5);
 /// The bot's log is kept under this, the part before it in `bot.log.1`.
 const LOG_CAP: u64 = 1 << 20;
 
@@ -55,6 +59,8 @@ struct Kept {
     build: Option<String>,
     /// That's not this dinod's: it's started again on this one's once the receiver isn't working.
     stale: bool,
+    /// Since when the receiver hasn't been working, while it's `stale`.
+    quiet_since: Option<Instant>,
 }
 
 /// The bot handed on from the dinod before in this process: its id, when it started (ms since the
@@ -97,7 +103,7 @@ pub(crate) fn look() {
         if !want && !k.stopping {
             k.stopping = true;
             stop(pid);
-        } else if let Some(pid) = renew(&mut k, || BUSY.get().is_some_and(|busy| busy())) {
+        } else if let Some(pid) = renew(&mut k, Instant::now(), || BUSY.get().is_some_and(|busy| busy())) {
             let _ = std::fs::OpenOptions::new()
                 .append(true)
                 .open(wa::log(&dir))
@@ -121,14 +127,19 @@ pub(crate) fn look() {
     start(&dir, &mut k);
 }
 
-/// A bot of another build, while the receiver isn't working (`busy`): stopped (the process to stop),
-/// to be started again at the next look. Working, its turn's answer would wait for the next bot.
-fn renew(k: &mut Kept, busy: impl FnOnce() -> bool) -> Option<u32> {
+/// A bot of another build, once the receiver has stayed off work (`busy`) for `QUIET`: stopped
+/// (the process to stop), to be started again at the next look. Sooner, the bot may still be
+/// sending the answer to the turn just over.
+fn renew(k: &mut Kept, now: Instant, busy: impl FnOnce() -> bool) -> Option<u32> {
     let pid = k.pid.filter(|_| k.stale && !k.stopping && !k.frozen)?;
     if busy() {
+        k.quiet_since = None;
         return None;
     }
-    (k.stale, k.stopping, k.next) = (false, true, None);
+    if now.duration_since(*k.quiet_since.get_or_insert(now)) < QUIET {
+        return None;
+    }
+    (k.stale, k.stopping, k.next, k.quiet_since) = (false, true, None, None);
     Some(pid)
 }
 
@@ -367,17 +378,26 @@ mod tests {
     /// one of this build, nor while it's stopping or dinod is handing it on.
     #[test]
     fn a_bot_of_another_build_is_started_again_once_the_receiver_isnt_working() {
-        let kept = |stale| Kept { pid: Some(7), since: None, stopping: false, ended: None, backoff: FIRST, next: Some(Instant::now()), held: None, frozen: false, build: None, stale };
+        let t0 = Instant::now();
+        let kept = |stale| Kept { pid: Some(7), since: None, stopping: false, ended: None, backoff: FIRST, next: Some(t0), held: None, frozen: false, build: None, stale, quiet_since: None };
         let mut k = kept(true);
-        assert_eq!(renew(&mut k, || true), None);
+        assert_eq!(renew(&mut k, t0, || true), None);
         assert!(k.stale && !k.stopping);
-        assert_eq!(renew(&mut k, || false), Some(7));
+        // Off work, but not for long yet: the bot may be sending its answer.
+        assert_eq!(renew(&mut k, t0, || false), None);
+        assert_eq!(renew(&mut k, t0 + QUIET / 2, || false), None);
+        // Back on it: counted again from when it's off.
+        assert_eq!(renew(&mut k, t0 + QUIET / 2, || true), None);
+        assert_eq!(renew(&mut k, t0 + QUIET, || false), None);
+        assert_eq!(renew(&mut k, t0 + QUIET * 3 / 2, || false), None);
+        assert_eq!(renew(&mut k, t0 + QUIET * 2, || false), Some(7));
         assert!(!k.stale && k.stopping && k.next.is_none());
-        assert_eq!(renew(&mut k, || false), None);
-        assert_eq!(renew(&mut kept(false), || false), None);
+        assert_eq!(renew(&mut k, t0 + QUIET * 3, || false), None);
+        let mut ours = kept(false);
+        assert_eq!((renew(&mut ours, t0, || false), renew(&mut ours, t0 + QUIET, || false)), (None, None));
         let mut handing = kept(true);
         handing.frozen = true;
-        assert_eq!(renew(&mut handing, || false), None);
+        assert_eq!((renew(&mut handing, t0, || false), renew(&mut handing, t0 + QUIET, || false)), (None, None));
     }
 
     /// The build changes with the file: replaced by an update, or another elsewhere.
