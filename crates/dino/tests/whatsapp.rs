@@ -1,4 +1,4 @@
-//! `dino whatsapp run` against a real dinod of its own and a stand-in for wapipe: what's sent
+//! `dino whatsapp run` against a real dinod of its own and a stand-in for renraku: what's sent
 //! from "WhatsApp" is answered from dinod's sessions, an agent in bypass mode takes the user's
 //! message, a busy one or one with something half typed into it gets it later from dinod (the bot
 //! restarted meanwhile too), and a turn's end is told.
@@ -64,16 +64,16 @@ while (sysread(STDIN, my $c, 1)) {
 }
 "#;
 
-/// wapipe as `dino whatsapp` runs it: `allowed` lists two numbers, and `run` relays its stdin and
+/// renraku as `dino whatsapp` runs it: `allowed` lists two numbers, and `run` relays its stdin and
 /// stdout to the test's socket, ending when the test hangs up. Each run's arguments are logged.
-const FAKE_WAPIPE: &str = r#"#!/usr/bin/perl
+const FAKE_RENRAKU: &str = r#"#!/usr/bin/perl
 use strict;
 use IO::Socket::UNIX;
-open(my $log, ">>", $ENV{FAKE_WAPIPE_LOG}); print $log "@ARGV\n"; close $log;
+open(my $log, ">>", $ENV{FAKE_RENRAKU_LOG}); print $log "@ARGV\n"; close $log;
 my $cmd = $ARGV[2] // "";
 if ($cmd eq "allowed") { print "+4711111111\n+4722222222\n"; exit 0; }
 exit 0 unless $cmd eq "run";
-my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM(), Peer => $ENV{FAKE_WAPIPE_SOCK}) or die "connect: $!";
+my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM(), Peer => $ENV{FAKE_RENRAKU_SOCK}) or die "connect: $!";
 $| = 1;
 my $pid = fork();
 if ($pid == 0) { while (my $l = <STDIN>) { print $s $l; } shutdown($s, 1); exit 0; }
@@ -107,7 +107,7 @@ impl Dir {
         // Claude trusts the folder its sessions start in, as it would once asked.
         let work = root.join("work").display().to_string();
         std::fs::write(root.join("home/.claude.json"), serde_json::json!({ "projects": { work: { "hasTrustDialogAccepted": true } } }).to_string()).unwrap();
-        for (name, body) in [("claude", FAKE_CLAUDE), ("wapipe", FAKE_WAPIPE)] {
+        for (name, body) in [("claude", FAKE_CLAUDE), ("renraku", FAKE_RENRAKU)] {
             use std::os::unix::fs::PermissionsExt;
             let p = root.join("bin").join(name);
             std::fs::write(&p, body).unwrap();
@@ -135,9 +135,9 @@ impl Dir {
             .env("PATH", format!("{}:/usr/bin:/bin", self.root.join("bin").display()))
             .env("SHELL", "/bin/sh")
             .env("TERM", "xterm-256color")
-            .env("DINO_WAPIPE", self.root.join("bin/wapipe"))
-            .env("FAKE_WAPIPE_SOCK", self.root.join("wa.sock"))
-            .env("FAKE_WAPIPE_LOG", self.root.join("wapipe.log"))
+            .env("DINO_RENRAKU", self.root.join("bin/renraku"))
+            .env("FAKE_RENRAKU_SOCK", self.root.join("wa.sock"))
+            .env("FAKE_RENRAKU_LOG", self.root.join("renraku.log"))
             .current_dir(self.root.join("home"))
             .stdin(Stdio::null());
         cmd
@@ -235,9 +235,9 @@ impl Drop for Dir {
     }
 }
 
-/// The phone's side of one wapipe run: what's sent to WhatsApp, and messages from it.
+/// The phone's side of one renraku run: what's sent to WhatsApp, and messages from it.
 struct Phone {
-    to_wapipe: UnixStream,
+    to_renraku: UnixStream,
     sent: mpsc::Receiver<serde_json::Value>,
     n: u32,
 }
@@ -250,7 +250,7 @@ impl Phone {
             match listener.accept() {
                 Ok((s, _)) => break s,
                 Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
-                Err(e) => panic!("wapipe never ran: {e}"),
+                Err(e) => panic!("renraku never ran: {e}"),
             }
         };
         stream.set_nonblocking(false).unwrap();
@@ -263,13 +263,13 @@ impl Phone {
                 }
             }
         });
-        let mut phone = Phone { to_wapipe: stream, sent, n: 0 };
+        let mut phone = Phone { to_renraku: stream, sent, n: 0 };
         phone.line(serde_json::json!({ "type": "ready", "me": "+4799999999" }));
         phone
     }
 
     fn line(&mut self, v: serde_json::Value) {
-        writeln!(self.to_wapipe, "{v}").unwrap();
+        writeln!(self.to_renraku, "{v}").unwrap();
     }
 
     /// Send `text` from the allowed number, sent `ago` before now.
@@ -319,10 +319,10 @@ fn is_ping(text: &str) -> bool {
     text.split_once("\n\n").is_some_and(|(head, _)| head.contains(" · "))
 }
 
-/// Hung up: that wapipe run's output ends (its reader holds a copy of the socket open).
+/// Hung up: that renraku run's output ends (its reader holds a copy of the socket open).
 impl Drop for Phone {
     fn drop(&mut self) {
-        let _ = self.to_wapipe.shutdown(std::net::Shutdown::Both);
+        let _ = self.to_renraku.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -351,16 +351,16 @@ fn rfc3339_is_utc() {
 #[test]
 fn whatsapp_answers_from_dinods_sessions() {
     let mut dir = Dir::new();
-    // wapipe's own commands, on dino's folder for it.
+    // renraku's own commands, on dino's folder for it.
     let allowed = dir.dino(&["whatsapp", "allowed"]);
     assert!(allowed.status.success(), "{}", String::from_utf8_lossy(&allowed.stderr));
     assert_eq!(String::from_utf8_lossy(&allowed.stdout), format!("{ME}\n{OTHER}\n"));
     let wa_dir = dir.root.join("dino/whatsapp").display().to_string();
-    assert_eq!(std::fs::read_to_string(dir.root.join("wapipe.log")).unwrap(), format!("--dir {wa_dir} allowed\n"));
-    // Without wapipe: how to get it.
-    let missing = dir.command(&["whatsapp", "run"]).env_remove("DINO_WAPIPE").env("PATH", "/usr/bin:/bin").output().unwrap();
+    assert_eq!(std::fs::read_to_string(dir.root.join("renraku.log")).unwrap(), format!("--dir {wa_dir} allowed\n"));
+    // Without renraku: how to get it.
+    let missing = dir.command(&["whatsapp", "run"]).env_remove("DINO_RENRAKU").env("PATH", "/usr/bin:/bin").output().unwrap();
     assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("go install github.com/larstalian/wapipe@latest"), "{}", String::from_utf8_lossy(&missing.stderr));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("go install github.com/larstalian/renraku@latest"), "{}", String::from_utf8_lossy(&missing.stderr));
 
     assert!(dir.dino(&["ping"]).status.success());
     let quick = dir.claude("quick", Some("bypass"));
@@ -464,13 +464,13 @@ fn whatsapp_answers_from_dinods_sessions() {
     assert_eq!(dir.sessions().len(), 3);
 
     // A number whose WhatsApp identity changed: the others are told; and what this doesn't know
-    // of wapipe saying is passed over.
+    // of renraku saying is passed over.
     phone.line(serde_json::json!({ "type": "something_new", "x": 1 }));
     phone.line(serde_json::json!({ "type": "identity_changed", "from": ME }));
     let told = phone.next_to(OTHER, Duration::from_secs(10), |_| true);
     assert!(told.contains(&format!("dino whatsapp allow {ME}")), "{told}");
 
-    // wapipe ending by itself is started again.
+    // renraku ending by itself is started again.
     drop(phone);
     let mut phone = Phone::accept(&listener);
     assert!(phone.say("?").contains("quick · "));
@@ -499,6 +499,6 @@ fn whatsapp_answers_from_dinods_sessions() {
     let out = std::fs::read_to_string(dir.root.join("bot.log")).unwrap();
     assert!(out.contains("Linked as +4799999999") && out.contains("dino whatsapp link"), "{out}");
     assert!(out.contains(&format!("{ME}'s WhatsApp identity changed")), "{out}");
-    let runs = std::fs::read_to_string(dir.root.join("wapipe.log")).unwrap();
+    let runs = std::fs::read_to_string(dir.root.join("renraku.log")).unwrap();
     assert!(runs.lines().filter(|l| *l == format!("--dir {wa_dir} run")).count() >= 3, "{runs}");
 }
