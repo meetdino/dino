@@ -356,13 +356,12 @@ impl Draft {
         self.pending = false;
     }
 
-    /// Keys a client typed, the session having started `turns` turns. Only Enter submits. Only
-    /// keys that can put text in the input count: text (typed, an IME's, pasted), a new line
-    /// (Shift+Enter, Alt+Enter, Ctrl-J), and an earlier prompt brought back (Up, Down, Ctrl-P,
-    /// Ctrl-N) or killed text yanked (Ctrl-Y). Moving the cursor, Tab (it toggles or completes
-    /// what's typed already), Esc, Ctrl-C, Backspace, a Ctrl key that shows or toggles something
-    /// (Ctrl-O, Ctrl-T), and what the terminal reports rather than the user types (focus, the
-    /// mouse, its answers to queries) leave it as it was.
+    /// Keys a client typed, the session having started `turns` turns. Only Enter submits. Every
+    /// key may have put text in the input (typed, pasted, an image pasted with Ctrl-V, an editor's
+    /// with Ctrl-G, history with Up or Ctrl-R) except those known not to: moving the cursor, Page
+    /// Up and Down, function keys, Tab, Shift+Tab, Esc, Ctrl-C, Backspace, Delete, Ctrl-U, Ctrl-K,
+    /// Ctrl-W, Ctrl-L, Ctrl-O, Ctrl-T, Ctrl-B, and what the terminal reports rather than the user
+    /// types (focus, the mouse, the cursor's place, answers to queries). A key not known is a draft.
     pub(crate) fn keys(&mut self, keys: &[u8], turns: u64) {
         let mut i = 0;
         while i < keys.len() {
@@ -388,98 +387,107 @@ impl Draft {
                         let end = (0..rest.len()).find(|&j| rest[j] == 0x07 || (rest[j] == 0x1b && rest.get(j + 1) == Some(&b'\\')));
                         i += 1 + end.map_or(rest.len(), |j| j + if rest[j] == 0x07 { 1 } else { 2 });
                     }
-                    // Up or Down as SS3, in the terminal's application mode; other SS3 keys move or
-                    // are function keys.
+                    // SS3, in the terminal's application mode: Left, Right, Home, End and F1-F4
+                    // aren't text; Up and Down bring back an earlier prompt.
                     Some(b'O') => {
-                        if matches!(keys.get(i + 1), Some(b'A' | b'B')) {
+                        if !matches!(keys.get(i + 1), Some(b'C' | b'D' | b'H' | b'F' | b'P' | b'Q' | b'R' | b'S')) {
                             self.text(turns);
                         }
                         i += 2;
                     }
-                    // Alt+Enter: a new line. Alt and another key moves or deletes by word.
-                    Some(b'\r' | b'\n') => {
-                        i += 1;
-                        self.text(turns);
-                    }
                     // Esc itself.
                     Some(0x1b) | None => {}
-                    Some(_) => i += 1,
+                    // Alt and a key: by a word back or on (Alt+B, Alt+F), a word deleted
+                    // (Alt+Backspace); others may be text (Alt+Enter, a new line).
+                    Some(&k) => {
+                        i += 1;
+                        if !matches!(k, b'b' | b'f' | 0x7f | 0x08) {
+                            self.text(turns);
+                        }
+                    }
                 }
                 continue;
             }
             match b {
                 _ if self.pasting => self.text(turns),
                 b'\r' => self.submitted(),
-                // Ctrl-J, Ctrl-P, Ctrl-N, Ctrl-Y.
-                b'\n' | 0x10 | 0x0e | 0x19 => self.text(turns),
-                // Tab and the other Ctrl keys.
-                _ if b < 0x20 || b == 0x7f => {}
-                // Text, the rest of a character's UTF-8 included.
+                // Ctrl-A and Ctrl-E (the line's start and end), Ctrl-B, Ctrl-C, Tab, Ctrl-K, Ctrl-L,
+                // Ctrl-O, Ctrl-T, Ctrl-U, Ctrl-W, Backspace.
+                0x01 | 0x05 | 0x02 | 0x03 | 0x09 | 0x0b | 0x0c | 0x0f | 0x14 | 0x15 | 0x17 | 0x08 | 0x7f => {}
                 _ => self.text(turns),
             }
         }
     }
 
     /// A control sequence: a bracketed paste's start or end, a key (legacy, or as the kitty
-    /// keyboard protocol sends it: `13u` Enter, `13;2u` Shift+Enter, `97u` a), or the terminal
-    /// reporting something.
+    /// keyboard protocol or xterm's modifyOtherKeys send it: `13u` Enter, `13;2u` Shift+Enter,
+    /// `97u` a), or the terminal reporting something.
     fn csi(&mut self, params: &[u8], last: Option<u8>, turns: u64) {
-        // The terminal's reports: answers to queries (`?…c`, `?…u`, `>…c`), SGR mouse (`<…M`).
-        if params.first().is_some_and(|c| b"?<>=".contains(c)) {
+        // The terminal's reports: answers to queries (`?…c`, `?…u`, `>…c`, `…$y`, `…t`), SGR mouse
+        // (`<…M`), the cursor's place (`…R`), focus (`I`, `O`).
+        if params.first().is_some_and(|c| b"?<>=".contains(c)) || matches!(last, Some(b'c' | b'n' | b't' | b'y' | b'I' | b'O') | None) {
             return;
         }
         let params = std::str::from_utf8(params).unwrap_or_default();
         let num = |p: &str| p.split(':').next().and_then(|n| n.parse::<u32>().ok());
         let mut parts = params.split(';');
         let (first, second, third) = (parts.next().unwrap_or(""), parts.next(), parts.next());
-        match last {
-            // Up and Down, with modifiers or not.
-            Some(b'A' | b'B') => self.text(turns),
+        // Modifiers as these keys carry them: 1 Shift, 2 Alt, 4 Ctrl, and Caps and Num Lock (64,
+        // 128), which change nothing here.
+        let mods = |m: Option<&str>| m.and_then(num).unwrap_or(1).saturating_sub(1) & !(64 | 128);
+        let harmless = match last {
+            // Right, Left, Home, End, F1-F4 (F3 as the cursor's place), Shift+Tab.
+            Some(b'C' | b'D' | b'H' | b'F' | b'P' | b'Q' | b'R' | b'S' | b'Z') => true,
             Some(b'~') => match (params, num(first)) {
-                ("200", _) => self.pasting = true,
-                ("201", _) => self.pasting = false,
-                // xterm's modifyOtherKeys: `27;mods;key~`.
-                (_, Some(27)) => {
-                    let mods = second.and_then(num).unwrap_or(1).saturating_sub(1);
-                    if third.and_then(num).is_some_and(|key| typed_key(key, mods)) {
-                        self.text(turns);
-                    }
+                ("200", _) => {
+                    self.pasting = true;
+                    true
                 }
-                // Home, End, Insert, Delete, Page Up and Down, function keys.
-                _ => {}
+                ("201", _) => {
+                    self.pasting = false;
+                    true
+                }
+                // modifyOtherKeys: `27;mods;key~`.
+                (_, Some(27)) => third.and_then(num).is_some_and(|key| harmless_key(key, mods(second))),
+                // Home, Delete, End, Page Up and Down, F5-F12.
+                (_, Some(1 | 3 | 4 | 5 | 6 | 7 | 8 | 11..=24)) => true,
+                _ => false,
             },
             Some(b'u') => {
                 let key = num(first).unwrap_or(0);
-                let (mods, event) = second.map_or((1, 1), |m| {
-                    let mut m = m.split(':').map(|n| n.parse::<u32>().unwrap_or(1));
-                    (m.next().unwrap_or(1), m.next().unwrap_or(1))
-                });
-                let mods = mods.saturating_sub(1);
+                let event = second.and_then(|m| m.split(':').nth(1)).and_then(|e| e.parse::<u32>().ok()).unwrap_or(1);
                 match key {
                     // A key let go.
-                    _ if event == 3 => {}
-                    13 if mods == 0 && !self.pasting => self.submitted(),
-                    _ if typed_key(key, mods) => self.text(turns),
-                    _ => {}
+                    _ if event == 3 => true,
+                    13 if mods(second) == 0 && !self.pasting => {
+                        self.submitted();
+                        true
+                    }
+                    _ => harmless_key(key, mods(second)),
                 }
             }
-            // The cursor moved, focus, the cursor's place reported, Shift+Tab, function keys.
-            _ => {}
+            _ => false,
+        };
+        if !harmless {
+            self.text(turns);
         }
     }
 }
 
 /// Whether key `key` (a Unicode code point, as the kitty protocol and modifyOtherKeys name keys)
-/// with modifiers `mods` (1 Shift, 2 Alt, 4 Ctrl) can put text in an input: a character with or
-/// without Shift, Enter with any (a new line), Ctrl-J, Ctrl-P, Ctrl-N or Ctrl-Y.
-fn typed_key(key: u32, mods: u32) -> bool {
-    let ctrl = mods & 4 != 0;
+/// with modifiers `mods` (1 Shift, 2 Alt, 4 Ctrl) is known not to put text in an input.
+fn harmless_key(key: u32, mods: u32) -> bool {
+    let (ctrl, alt) = (mods == 4, mods == 2);
     match key {
-        13 => mods != 0,
-        106 | 112 | 110 | 121 if ctrl && mods & !4 == 0 => true,
-        // The kitty protocol's own keys (arrows, F keys, keypad) are in the Private Use Area.
-        57344..=63743 => false,
-        32..=126 | 160.. => mods & !1 == 0,
+        // Esc, Backspace, Tab (Shift+Tab too).
+        27 | 127 | 8 => true,
+        9 => mods & !1 == 0,
+        // The kitty protocol's own keys: arrows of the keypad, F keys, media, modifiers.
+        57344..=63743 => true,
+        // Ctrl-A, Ctrl-B, Ctrl-C, Ctrl-E, Ctrl-K, Ctrl-L, Ctrl-O, Ctrl-T, Ctrl-U, Ctrl-W.
+        97 | 98 | 99 | 101 | 107 | 108 | 111 | 116 | 117 | 119 if ctrl => true,
+        // Alt+B, Alt+F: by a word.
+        98 | 102 if alt => true,
         _ => false,
     }
 }
@@ -544,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_is_any_key_that_can_put_text_in_the_input_until_it_was_sent() {
+    fn a_draft_is_any_key_not_known_to_leave_the_input_as_it_was_until_it_was_sent() {
         let typed = |keys: &[&[u8]]| {
             let mut d = Draft::default();
             for k in keys {
@@ -557,21 +565,52 @@ mod tests {
         assert!(!typed(&[b"run it\r"]));
         assert!(typed(&[b"run it\r", b"and"]));
         assert!(typed(&["ø".as_bytes()]), "an IME's text, or any not ASCII");
-        // An earlier prompt brought back, or killed text yanked: no character typed, text in the input.
-        for keys in [&b"\x1b[A"[..], b"\x1b[B", b"\x1bOA", b"\x1bOB", b"\x1b[1;2A", b"\x10", b"\x0e", b"\x19", b"\x1b[112;5u"] {
+        // No character typed, but text in the input: an earlier prompt brought back (Up, Down,
+        // Ctrl-P, Ctrl-N, Ctrl-R's search), killed text yanked (Ctrl-Y), an image pasted (Ctrl-V's
+        // "[Image #1]"), an editor's text (Ctrl-G); raw, as modifyOtherKeys and as kitty keys.
+        for keys in [
+            &b"\x1b[A"[..],
+            b"\x1b[B",
+            b"\x1bOA",
+            b"\x1bOB",
+            b"\x1b[1;2A",
+            b"\x10",
+            b"\x0e",
+            b"\x19",
+            b"\x12",
+            b"\x16",
+            b"\x07",
+            b"\x1b[112;5u",
+            b"\x1b[118;5u",
+            b"\x1b[103;5u",
+            b"\x1b[114;5u",
+            b"\x1b[27;5;118~",
+        ] {
             assert!(typed(&[keys]), "{keys:?}");
         }
+        // A key not known to leave the input as it was is taken to have put text there: a Ctrl key
+        // with no meaning here, an Alt key, an unknown sequence.
+        for keys in [&b"\x1d"[..], b"\x1b[120;5u", b"\x1bd", b"\x1b[200;9u", b"\x1b[2~", b"\x1b[5X"] {
+            assert!(typed(&[keys]), "{keys:?}");
+        }
+        // Caps or Num Lock on: a letter is still a letter, Ctrl-O still harmless.
+        assert!(typed(&[b"\x1b[97;65u"]), "Caps Lock");
+        assert!(typed(&[b"\x1b[65;66u"]), "Caps Lock and Shift");
+        assert!(typed(&[b"\x1b[97;129u"]), "Num Lock");
+        assert!(!typed(&[b"\x1b[111;69u"]), "Ctrl-O with Caps Lock");
+        assert!(!typed(&[b"\x1b[13;65u"]), "Enter with Caps Lock submits");
         // Shift+Enter, Alt+Enter, Ctrl-J: a new line, not sent.
-        for keys in [&b"\x1b[13;2u"[..], b"\x1b\r", b"\n", b"\x1b[27;2;13~", b"\x1b[106;5u"] {
+        for keys in [&b"\x1b[13;2u"[..], b"\x1b\r", b"\n", b"\x1b[27;2;13~", b"\x1b[106;5u", b"\x1b[13;66u"] {
             assert!(typed(&[keys]), "{keys:?}");
         }
         assert!(!typed(&[b"abc\x1b[13u"]), "the kitty protocol's Enter");
         // Only a submit empties it: what Backspace or Ctrl-C left isn't known.
         assert!(typed(&[b"ab", b"\x7f\x7f"]));
         assert!(typed(&[b"abc\x03"]));
-        // Keys that can't put text there: Backspace, Ctrl-C, Esc, Shift+Tab, Delete, Ctrl-U, Tab,
-        // the cursor moved (Left, Right, Home, End, by word with Alt), Ctrl-O (Claude's "ctrl+o to
-        // expand"), Ctrl-T, Ctrl-B, Page Up, F5, and their kitty forms.
+        // Keys known not to put text there: Backspace, Ctrl-C, Esc, Shift+Tab, Delete, Ctrl-U,
+        // Ctrl-K, Ctrl-W, Ctrl-L, Tab, the cursor moved (Left, Right, Home, End, Ctrl-A, Ctrl-E, by
+        // a word with Alt or Ctrl), Ctrl-O (Claude's "ctrl+o to expand"), Ctrl-T, Ctrl-B, Page Up
+        // and Down, F keys, the kitty protocol's own keys, and their kitty forms.
         for keys in [
             &b"\x7f"[..],
             b"\x03",
@@ -602,6 +641,24 @@ mod tests {
             b"\x1b[9;2u",
             b"\x1b[57399u",
             b"\x1b[27;5;111~",
+            b"\x01",
+            b"\x05",
+            b"\x0b",
+            b"\x0c",
+            b"\x17",
+            b"\x08",
+            b"\x1b\x7f",
+            b"\x1b[6~",
+            b"\x1b[1~",
+            b"\x1b[4~",
+            b"\x1b[24~",
+            b"\x1bOP",
+            b"\x1b[1;2P",
+            b"\x1b[98;3u",
+            b"\x1b[116;5u",
+            b"\x1b[98;5u",
+            b"\x1b[127;5u",
+            b"\x1b[57441u",
         ] {
             assert!(!typed(&[keys]), "{keys:?}");
         }
