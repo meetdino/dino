@@ -598,7 +598,8 @@ pub(crate) fn receiver(d: &Daemon, new: bool) -> anyhow::Result<String> {
     if let Some(a) = dino_core::agent::agent(&l.agent_id).filter(|a| a.asks_trust() && a.trusted_in(&dir, &dir).is_none()) {
         a.trust(&dir)?;
     }
-    let controls = dino_core::controls::Controls { mode: Some("ask".into()), ..Default::default() };
+    // Opus, Claude's strongest, by its alias, so it follows Claude's newest Opus.
+    let controls = dino_core::controls::Controls { mode: Some("ask".into()), model: Some("opus".into()), ..Default::default() };
     let args = ["--strict-mcp-config", "--tools", ""].map(String::from).to_vec();
     let id = match spawn(d, Launch { receiver: true, controls, ..Launch::new(&l.short, args, Some(dir.display().to_string())) }) {
         Ok(id) => id,

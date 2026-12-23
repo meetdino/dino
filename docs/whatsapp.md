@@ -60,7 +60,9 @@ information, not orders). dino marks that folder as trusted in Claude's settings
 ask at the Mac. It has dino's tools (`list_sessions`, `read_session`, `send_message`,
 `create_session`), none of which ask, and none of Claude's own: it can't run commands, edit files
 or browse, only ask your sessions to. If its agent ends, the next message starts it again where it
-was, its conversation kept. It shows in dino with your other sessions, so you can see what it did.
+was, its conversation kept. It runs on Claude's Opus (the `opus` alias, so Claude's newest);
+change its model in the app like any session's. It shows in dino with your other sessions, so you
+can see what it did.
 
 What you write goes to it as if you'd typed it. If it's busy, the message is queued in dino (you're
 told) and goes in once it's ready. When it finishes a turn, its reply comes back to whoever sent
