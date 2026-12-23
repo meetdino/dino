@@ -600,6 +600,22 @@ pub enum Request {
         text: String,
         by: Option<String>,
     },
+    /// `Message` from the user rather than another session's agent (`dino whatsapp` sends it):
+    /// an agent in bypass mode takes it too, as it takes what the user types. Never a shell. Typed
+    /// in now (`Ok`) when its turn is over, nobody types into it and nothing unsent is in its
+    /// input; else queued (`Queued`), and dinod types each in, in order, once that's so. `from`
+    /// names who sent it, as the client names them, kept with it while it waits (see
+    /// `SessionInfo::queued`). `dino mcp` never sends this.
+    UserMessage {
+        id: String,
+        text: String,
+        #[serde(default)]
+        from: Option<String>,
+    },
+    /// Drop the messages queued for session `id` (`Cancelled`).
+    CancelQueued {
+        id: String,
+    },
     /// Answer a question about session `id` (side chat); Claude reads it without disturbing it.
     /// Takes up to minutes; `AskCancel` stops it.
     Ask {
@@ -689,6 +705,18 @@ pub enum Response {
     },
     Conversation {
         page: crate::history::Page,
+    },
+    /// A `UserMessage` waits its turn, and why it does.
+    Queued {
+        queued: Queued,
+        why: String,
+    },
+    /// How many queued messages `CancelQueued` dropped, and the `n` of the last queued by then
+    /// (numbers aren't used again): any up to it that are gone weren't sent.
+    Cancelled {
+        count: usize,
+        #[serde(default)]
+        upto: u64,
     },
     Stats {
         report: Box<crate::usage::Report>,
@@ -1271,6 +1299,30 @@ pub struct SessionInfo {
     /// one the agent forked itself (Claude's `/branch`, Codex's `/fork`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkedFrom>,
+    /// The user's messages waiting for its turn to end (`UserMessage`), first first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<Queued>,
+    /// The `n` of the last queued message typed in; a queued one gone from `queued` with an `n`
+    /// past it was dropped (`CancelQueued`, or the session ended), not sent.
+    #[serde(default)]
+    pub queued_sent: u64,
+    /// Something typed into it since it was last sent may still be in its input: the user's
+    /// messages wait for it to be sent or a turn to start, and other agents' are refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsent: bool,
+}
+
+/// A message from the user waiting for its session's turn to end (`Request::UserMessage`).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct Queued {
+    /// Counts up in its session, across dinod restarts.
+    pub n: u64,
+    pub text: String,
+    /// Who sent it, as the client that queued it named them.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// When it was queued, in ms since the epoch.
+    pub at: u64,
 }
 
 /// The session a fork was made from.

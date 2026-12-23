@@ -33,6 +33,7 @@ const COMMANDS: &[&str] = &[
     "shell",
     "ai",
     "mcp",
+    "whatsapp",
     "ping",
     "stop",
     "restart",

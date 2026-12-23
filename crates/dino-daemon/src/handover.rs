@@ -79,6 +79,9 @@ pub(crate) struct Terminal {
     /// The folder its shell said it is in.
     #[serde(default)]
     pub shell_cwd: Option<String>,
+    /// Something typed into it may be in its input, unsent (see `peers::Draft`).
+    #[serde(default)]
+    pub draft: bool,
 }
 
 /// A session closed with time left to undo it: where it was in the list, and how long is left.
@@ -247,7 +250,8 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         let (Some(master), Some(pid)) = (s.pane.master_fd(), s.pane.pid()) else { continue };
         let (cols, rows) = s.pane.size();
         let shell_cwd = s.pane.shared.cwd.lock().unwrap().clone();
-        terminals.push(Terminal { id: s.id.clone(), master, pid, cols, rows, cwd: s.cwd.clone(), server: s.server.clone(), reach: s.reach.clone(), shell_cwd });
+        let draft = s.draft.lock().unwrap().is_pending();
+        terminals.push(Terminal { id: s.id.clone(), master, pid, cols, rows, cwd: s.cwd.clone(), server: s.server.clone(), reach: s.reach.clone(), shell_cwd, draft });
     }
     // Their screens, scrollback and all, each on a thread of its own: that's most of the wait.
     let screens = std::thread::scope(|scope| {
@@ -463,7 +467,7 @@ mod tests {
         let now = [fields(&record), fields(&record["terminals"][0]), fields(&record["kept"]), fields(&closed)];
         let known = [
             "format from unread_since socket lock proxy remote kept launchd terminals closed leftovers",
-            "id master pid cols rows cwd server reach shell_cwd",
+            "id master pid cols rows cwd server reach shell_cwd draft",
             "secret tokens sessions limited quotas",
             "session at left_ms",
         ];

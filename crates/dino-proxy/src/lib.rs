@@ -122,6 +122,10 @@ pub enum Activity {
 #[serde(default)]
 pub struct SessionStats {
     pub activity: Option<Activity>,
+    /// Turns started: times its activity became `Working` from none or a finished turn, not from
+    /// a permission prompt answered (the same turn going on).
+    #[serde(default)]
+    pub turns: u64,
     /// Counts the questions its hooks asked (a permission prompt), so the same words asked again
     /// are told apart from the last time.
     pub questions: u64,
@@ -691,7 +695,13 @@ impl Stats {
     }
 
     pub(crate) fn update(&self, id: &str, f: impl FnOnce(&mut SessionStats)) {
-        f(self.sessions.lock().unwrap().entry(id.to_string()).or_default());
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions.entry(id.to_string()).or_default();
+        let going = matches!(s.activity, Some(Activity::Working | Activity::NeedsPermission(_)));
+        f(s);
+        if !going && s.activity == Some(Activity::Working) {
+            s.turns += 1;
+        }
     }
 }
 
@@ -2815,6 +2825,27 @@ mod tests {
         s.limit_error = None;
         s.turn_hook("Stop", &json!({}));
         assert_eq!(s.last_error, None);
+    }
+
+    /// A turn starts when it goes to work from nothing or a finished turn; a permission prompt
+    /// answered is the same turn going on.
+    #[test]
+    fn turns_count_starts_not_prompts_answered() {
+        let stats = Stats::default();
+        let turns = || stats.session("1").turns;
+        stats.report("1", Activity::Working);
+        assert_eq!(turns(), 1);
+        stats.report("1", Activity::Working);
+        stats.report("1", Activity::NeedsPermission("Bash".into()));
+        stats.report("1", Activity::Working);
+        assert_eq!(turns(), 1, "approved: the same turn");
+        stats.report("1", Activity::Done);
+        stats.report("1", Activity::Working);
+        assert_eq!(turns(), 2);
+        stats.report("1", Activity::NeedsPermission("Bash".into()));
+        stats.report("1", Activity::Done);
+        stats.report("1", Activity::Working);
+        assert_eq!(turns(), 3, "declined, then a new one");
     }
 
     /// Over real connections: a coding plan gets its own key and never the agent's credentials (a

@@ -1,8 +1,13 @@
 //! Sessions seeing and driving each other, through `dino mcp`: start one, read one, message one.
 //! Also the side chat, which reads a session through the same tools.
 
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
 
 use dino_core::ipc::{self, LauncherInfo};
 use dino_proxy::Activity;
@@ -88,29 +93,74 @@ pub(crate) fn status(d: &Daemon, s: &Session) -> String {
     }
 }
 
-/// Send `text` to session `id` as a message from session `by`, if it's between turns.
+/// Send `text` to session `id` as a message from session `by`'s agent, if it's ready for one.
 pub(crate) fn message(d: &Daemon, id: &str, text: &str, by: Option<String>) -> anyhow::Result<()> {
     let s = find(d, id)?;
     anyhow::ensure!(by.as_deref() != Some(id), "that's this session; message another one");
-    anyhow::ensure!(!text.trim().is_empty(), "the message is empty");
-    anyhow::ensure!(!s.pane.is_exited(), "{} has exited", s.name);
-    // Its mode as dino started it, as the agent says it is now (Claude's Shift+Tab), and as
-    // it's about to become.
-    let now = super::mode::now(&s, d.proxy.stats.session(&s.id).agent_mode.as_deref());
-    let pending = s.pending.lock().unwrap().as_ref().and_then(|c| c.mode.clone());
-    check_messageable(&s.name, &s.agent_id, &[s.controls.mode.as_deref(), now.as_deref(), pending.as_deref()])?;
-    // Typed into a permission prompt or mid-turn, the text would answer the wrong question.
-    anyhow::ensure!(idle(d, &s), "{} is {}; message it once it's idle", s.name, status(d, &s));
-    // Hand over only once nobody is typing into it, so the text doesn't join a half-written prompt.
-    anyhow::ensure!(s.attached.load(Ordering::Relaxed) == 0 || s.poked.lock().unwrap().is_none_or(|t| t.elapsed() > USER_TYPING), "the user is typing in {}; try again shortly", s.name);
+    check(d, &s, text, false)?;
+    match not_ready(d, &s) {
+        Some(NotReady::Busy(why)) => anyhow::bail!("{why}; message it once that's over"),
+        Some(NotReady::Draft) => anyhow::bail!("{} has unsent text at the Mac; message it once that's sent", called(&s)),
+        None => {}
+    }
     *s.messaged_by.lock().unwrap() = by;
     send_input(&s, text.trim(), true);
     Ok(())
 }
 
-/// Another session's agent may only message an agent that still asks the user before acting: not
-/// a shell, which would run the message as a command, nor an agent in bypass mode (`modes`).
-fn check_messageable(name: &str, agent_id: &str, modes: &[Option<&str>]) -> anyhow::Result<()> {
+/// What the user calls session `s`: the name they gave it, else dino's.
+fn called(s: &Session) -> String {
+    s.label.lock().unwrap().clone().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| s.name.clone())
+}
+
+/// Whether session `s` takes a message from the user (`user`) or another session's agent at all.
+fn check(d: &Daemon, s: &Session, text: &str, user: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(!text.trim().is_empty(), "the message is empty");
+    anyhow::ensure!(!s.pane.is_exited(), "{} has exited", called(s));
+    // Its mode as dino started it, as the agent says it is now (Claude's Shift+Tab), and as
+    // it's about to become.
+    let now = super::mode::now(s, d.proxy.stats.session(&s.id).agent_mode.as_deref());
+    let pending = s.pending.lock().unwrap().as_ref().and_then(|c| c.mode.clone());
+    check_messageable(&called(s), &s.agent_id, &[s.controls.mode.as_deref(), now.as_deref(), pending.as_deref()], user)
+}
+
+/// Why session `s` can't take a message this moment, if it can't: typed into a permission prompt
+/// or mid-turn, it would answer the wrong question; while someone types into it, or after what
+/// they typed and haven't sent, it would join their words and be sent with them.
+fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
+    let busy = |why: String| Some(NotReady::Busy(why));
+    // A question on its screen too (Claude's folder trust, its bypass warning, Codex's
+    // approvals): Enter would answer it with its default.
+    if let Some(what) = super::asking(d, s) {
+        return busy(format!("{} is waiting on you at the Mac ({})", called(s), what.trim_end_matches(['.', '?', ':'])));
+    }
+    if !idle(d, s) {
+        return busy(format!("{} is {}", called(s), status(d, s)));
+    }
+    if s.attached.load(Ordering::Relaxed) > 0 && s.poked.lock().unwrap().is_some_and(|t| t.elapsed() < USER_TYPING) {
+        return busy(format!("someone is typing in {}", called(s)));
+    }
+    if s.draft.lock().unwrap().unsent(d.proxy.stats.session(&s.id).turns) {
+        return Some(NotReady::Draft);
+    }
+    None
+}
+
+enum NotReady {
+    /// Mid-turn, asking, or being typed into: why.
+    Busy(String),
+    /// Something typed into it may be in its input, unsent.
+    Draft,
+}
+
+/// Only an agent can be messaged, not a shell, which would run the message as a command. Another
+/// session's agent may only message one that still asks the user before acting, not one in bypass
+/// mode (`modes`); the user, any.
+fn check_messageable(name: &str, agent_id: &str, modes: &[Option<&str>], user: bool) -> anyhow::Result<()> {
+    if user {
+        anyhow::ensure!(agent_id != "shell", "{name} is a shell: only agents take messages");
+        return Ok(());
+    }
     anyhow::ensure!(agent_id != "shell", "{name} is a shell: another session's agent can't type commands into it");
     anyhow::ensure!(!modes.contains(&Some("bypass")), "{name} is in bypass mode, running whatever it's told without asking: another session's agent can't message it");
     Ok(())
@@ -118,6 +168,353 @@ fn check_messageable(name: &str, agent_id: &str, modes: &[Option<&str>]) -> anyh
 
 /// Recent enough a keystroke that the user may be mid-sentence.
 const USER_TYPING: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A session's messages from the user waiting for its turn to end, kept in `queued.json` so they
+/// outlive a client that leaves and dinod's own restarts.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Queue {
+    pub(crate) items: VecDeque<ipc::Queued>,
+    /// The `n` of the last one typed in.
+    pub(crate) sent: u64,
+    /// The `n` of the last one queued: numbers aren't used again, dropped ones' neither.
+    #[serde(default)]
+    pub(crate) last: u64,
+    /// The last message typed in, until the agent is seen taking it: the next waits for that.
+    #[serde(skip)]
+    handed: Option<Handed>,
+}
+
+#[derive(Clone)]
+struct Handed {
+    at: Instant,
+    /// Its model calls and turns by then.
+    requests: u64,
+    turns: u64,
+}
+
+fn queues_path(home: &Path) -> PathBuf {
+    home.join("queued.json")
+}
+
+pub(crate) fn load_queues(home: &Path) -> HashMap<String, Queue> {
+    std::fs::read(queues_path(home)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Written whole through a rename, private: they're the user's words.
+fn save_queues(home: &Path, queues: &HashMap<String, Queue>) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let kept: HashMap<&String, &Queue> = queues.iter().filter(|(_, q)| !q.items.is_empty() || q.sent > 0).collect();
+    let tmp = home.join(".queued.json.tmp");
+    let wrote = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(&serde_json::to_vec(&kept).unwrap_or_default())
+    });
+    if let Err(e) = wrote.and_then(|()| std::fs::rename(&tmp, queues_path(home))) {
+        eprintln!("dinod: couldn't keep the queued messages: {e}");
+    }
+}
+
+/// Type `text` into `s` and submit it, for the user, and wait for it to be taken.
+fn hand(d: &Daemon, s: &Session, q: &mut Queue, text: &str) {
+    *s.messaged_by.lock().unwrap() = None;
+    send_input(s, text, true);
+    let st = d.proxy.stats.session(&s.id);
+    q.handed = Some(Handed { at: Instant::now(), requests: st.requests, turns: st.turns });
+}
+
+/// The agent has started on what was typed in at `h`: a turn began since (its hooks or its record
+/// say so, however short it was), it called its model, or it wrote something.
+fn taken(d: &Daemon, s: &Session, h: &Handed) -> bool {
+    let st = d.proxy.stats.session(&s.id);
+    st.turns > h.turns || st.in_flight > 0 || st.requests > h.requests || s.last_output.lock().unwrap().is_some_and(|t| t > h.at)
+}
+
+/// A message from the user to session `id`: typed in now when it's ready for one (`None`), else
+/// queued, and why it waits. `from` is kept with it, as the client names who sent it.
+pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String>) -> anyhow::Result<Option<(ipc::Queued, String)>> {
+    let s = find(d, id)?;
+    check(d, &s, text, true)?;
+    let text = text.trim();
+    let mut queues = d.queues.lock().unwrap();
+    let q = queues.entry(s.id.clone()).or_default();
+    if q.handed.as_ref().is_some_and(|h| taken(d, &s, h)) {
+        q.handed = None;
+    }
+    let why = match q.items.len() {
+        0 if q.handed.is_some() => Some(format!("{} hasn't started on the last message yet", called(&s))),
+        0 => not_ready(d, &s).map(|n| match n {
+            NotReady::Busy(why) => why,
+            NotReady::Draft => format!("there's unsent text in {}'s input at the Mac; it goes once something is sent there (Enter)", called(&s)),
+        }),
+        1 => Some("a message before it waits too".to_string()),
+        n => Some(format!("{n} messages before it wait too")),
+    };
+    let Some(why) = why else {
+        hand(d, &s, q, text);
+        return Ok(None);
+    };
+    let n = q.last.max(q.sent) + 1;
+    q.last = n;
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() as u64);
+    let queued = ipc::Queued { n, text: text.to_string(), from, at };
+    q.items.push_back(queued.clone());
+    save_queues(&d.home, &queues);
+    Ok(Some((queued, why)))
+}
+
+/// Each session's next queued message typed in, once it's ready for one and has taken the one
+/// before. Dropped when the session ends or is gone.
+pub(crate) fn deliver(d: &Daemon) {
+    let mut queues = d.queues.lock().unwrap();
+    if queues.values().all(|q| q.items.is_empty()) {
+        return;
+    }
+    let sessions = d.sessions.lock().unwrap().clone();
+    let mut changed = false;
+    for (id, q) in queues.iter_mut().filter(|(_, q)| !q.items.is_empty()) {
+        let Some(s) = sessions.iter().find(|s| &s.id == id).filter(|s| !s.pane.is_exited()) else {
+            q.items.clear();
+            changed = true;
+            continue;
+        };
+        if let Some(h) = &q.handed {
+            if !taken(d, s, h) {
+                continue;
+            }
+            q.handed = None;
+        }
+        if not_ready(d, s).is_some() {
+            continue;
+        }
+        let m = q.items.pop_front().unwrap();
+        hand(d, s, q, &m.text);
+        q.sent = m.n;
+        changed = true;
+    }
+    if changed {
+        save_queues(&d.home, &queues);
+    }
+}
+
+/// Drop session `id`'s queued messages: how many, and the `n` of the last queued by then.
+pub(crate) fn cancel(d: &Daemon, id: &str) -> (usize, u64) {
+    let mut queues = d.queues.lock().unwrap();
+    let Some(q) = queues.get_mut(id) else { return (0, 0) };
+    let (count, upto) = (std::mem::take(&mut q.items).len(), q.last.max(q.sent));
+    if count > 0 {
+        save_queues(&d.home, &queues);
+    }
+    (count, upto)
+}
+
+/// Whether something typed into a session since it was last sent (Enter) may still be in its
+/// input: a message typed in now would join it, and be sent with it. Its keys can't say what's in
+/// the input (the up arrow brings back an earlier prompt, a key may delete a word or not), so any
+/// key that could put text there counts; only a submit empties it, or a turn starting since.
+#[derive(Default)]
+pub(crate) struct Draft {
+    pending: bool,
+    /// Inside a bracketed paste: Enter there is text.
+    pasting: bool,
+    /// The session's turns (`SessionStats::turns`) when it was typed, if known: one started since
+    /// took what was in the input. Not known for a draft carried over from the dinod before.
+    turns: Option<u64>,
+}
+
+impl Draft {
+    /// As the dinod before had it (see `handover`): there until a turn starts.
+    pub(crate) fn carried(pending: bool) -> Draft {
+        Draft { pending, ..Draft::default() }
+    }
+
+    /// Whether it may still be there, the session having started `turns` turns.
+    pub(crate) fn unsent(&mut self, turns: u64) -> bool {
+        if self.pending && *self.turns.get_or_insert(turns) != turns {
+            self.pending = false;
+        }
+        self.pending
+    }
+
+    /// As it is, for handing over.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    fn text(&mut self, turns: u64) {
+        self.pending = true;
+        self.turns = Some(turns);
+    }
+
+    /// Text pasted in, as `SendInput` does: what Enter there may be in it is text.
+    pub(crate) fn pasted(&mut self, text: &str, turns: u64) {
+        if !text.is_empty() {
+            self.text(turns);
+        }
+    }
+
+    pub(crate) fn submitted(&mut self) {
+        self.pending = false;
+    }
+
+    /// Keys a client typed, the session having started `turns` turns. Only Enter submits. Every
+    /// key may have put text in the input (typed, pasted, an image pasted with Ctrl-V, an editor's
+    /// with Ctrl-G, history with Up or Ctrl-R) except those known not to: moving the cursor, Page
+    /// Up and Down, function keys, Shift+Tab, Esc, Ctrl-C, Backspace, Delete, Ctrl-U, Ctrl-K,
+    /// Ctrl-W, Ctrl-L, Ctrl-O, Ctrl-T, Ctrl-B, and what the terminal reports rather than the user
+    /// types (focus, the mouse, the cursor's place, answers to queries). A key not known is a draft.
+    pub(crate) fn keys(&mut self, keys: &[u8], turns: u64) {
+        let mut i = 0;
+        while i < keys.len() {
+            let b = keys[i];
+            i += 1;
+            if b == 0x1b {
+                match keys.get(i) {
+                    Some(b'[') => {
+                        let start = i + 1;
+                        let end = keys[start.min(keys.len())..].iter().position(|c| (0x40..=0x7e).contains(c)).map_or(keys.len(), |p| start + p);
+                        let (params, last) = (&keys[start.min(end)..end], keys.get(end).copied());
+                        i = end + 1;
+                        if last == Some(b'M') && params.is_empty() {
+                            // An X10 mouse report: three bytes of its own follow.
+                            i += 3;
+                        } else {
+                            self.csi(params, last, turns);
+                        }
+                    }
+                    // A string the terminal answers with (OSC, DCS, APC, PM), to BEL or ESC \.
+                    Some(b']' | b'P' | b'_' | b'^') => {
+                        let rest = &keys[i + 1..];
+                        let end = (0..rest.len()).find(|&j| rest[j] == 0x07 || (rest[j] == 0x1b && rest.get(j + 1) == Some(&b'\\')));
+                        i += 1 + end.map_or(rest.len(), |j| j + if rest[j] == 0x07 { 1 } else { 2 });
+                    }
+                    // SS3, in the terminal's application mode: Left, Right, Home, End and F1-F4
+                    // aren't text; Up and Down bring back an earlier prompt.
+                    Some(b'O') => {
+                        if !matches!(keys.get(i + 1), Some(b'C' | b'D' | b'H' | b'F' | b'P' | b'Q' | b'R' | b'S')) {
+                            self.text(turns);
+                        }
+                        i += 2;
+                    }
+                    // Esc itself.
+                    Some(0x1b) | None => {}
+                    // Alt and a key: by a word back or on (Alt+B, Alt+F), a word deleted
+                    // (Alt+Backspace); others may be text (Alt+Enter, a new line).
+                    Some(&k) => {
+                        i += 1;
+                        if !matches!(k, b'b' | b'f' | 0x7f | 0x08) {
+                            self.text(turns);
+                        }
+                    }
+                }
+                continue;
+            }
+            match b {
+                _ if self.pasting => self.text(turns),
+                b'\r' => self.submitted(),
+                // Ctrl-A and Ctrl-E (the line's start and end), Ctrl-B, Ctrl-C, Ctrl-K, Ctrl-L,
+                // Ctrl-O, Ctrl-T, Ctrl-U, Ctrl-W, Backspace.
+                0x01 | 0x05 | 0x02 | 0x03 | 0x0b | 0x0c | 0x0f | 0x14 | 0x15 | 0x17 | 0x08 | 0x7f => {}
+                _ => self.text(turns),
+            }
+        }
+    }
+
+    /// A control sequence: a bracketed paste's start or end, a key (legacy, or as the kitty
+    /// keyboard protocol or xterm's modifyOtherKeys send it: `13u` Enter, `13;2u` Shift+Enter,
+    /// `97u` a), or the terminal reporting something.
+    fn csi(&mut self, params: &[u8], last: Option<u8>, turns: u64) {
+        // The terminal's reports: answers to queries (`?…c`, `?…u`, `>…c`, `…$y`, `…t`), SGR mouse
+        // (`<…M`), the cursor's place (`…R`), focus (`I`, `O`).
+        if params.first().is_some_and(|c| b"?<>=".contains(c)) || matches!(last, Some(b'c' | b'n' | b't' | b'y' | b'I' | b'O') | None) {
+            return;
+        }
+        let params = std::str::from_utf8(params).unwrap_or_default();
+        let num = |p: &str| p.split(':').next().and_then(|n| n.parse::<u32>().ok());
+        let mut parts = params.split(';');
+        let (first, second, third) = (parts.next().unwrap_or(""), parts.next(), parts.next());
+        // Modifiers as these keys carry them: 1 Shift, 2 Alt, 4 Ctrl, and Caps and Num Lock (64,
+        // 128), which change nothing here.
+        let mods = |m: Option<&str>| m.and_then(num).unwrap_or(1).saturating_sub(1) & !(64 | 128);
+        let harmless = match last {
+            // Right, Left, Home, End, F1-F4 (F3 as the cursor's place), Shift+Tab.
+            Some(b'C' | b'D' | b'H' | b'F' | b'P' | b'Q' | b'R' | b'S' | b'Z') => true,
+            Some(b'~') => match (params, num(first)) {
+                ("200", _) => {
+                    self.pasting = true;
+                    true
+                }
+                ("201", _) => {
+                    self.pasting = false;
+                    true
+                }
+                // modifyOtherKeys: `27;mods;key~`.
+                (_, Some(27)) => third.and_then(num).is_some_and(|key| harmless_key(key, mods(second))),
+                // Home, Delete, End, Page Up and Down, F5-F12.
+                (_, Some(1 | 3 | 4 | 5 | 6 | 7 | 8 | 11..=24)) => true,
+                _ => false,
+            },
+            Some(b'u') => {
+                let key = num(first).unwrap_or(0);
+                let event = second.and_then(|m| m.split(':').nth(1)).and_then(|e| e.parse::<u32>().ok()).unwrap_or(1);
+                match key {
+                    // A key let go.
+                    _ if event == 3 => true,
+                    13 if mods(second) == 0 && !self.pasting => {
+                        self.submitted();
+                        true
+                    }
+                    _ => harmless_key(key, mods(second)),
+                }
+            }
+            _ => false,
+        };
+        if !harmless {
+            self.text(turns);
+        }
+    }
+}
+
+/// Whether key `key` (a Unicode code point, as the kitty protocol and modifyOtherKeys name keys)
+/// with modifiers `mods` (1 Shift, 2 Alt, 4 Ctrl) is known not to put text in an input.
+fn harmless_key(key: u32, mods: u32) -> bool {
+    let (ctrl, alt) = (mods == 4, mods == 2);
+    match key {
+        // Esc, Backspace, Shift+Tab. Tab itself may be text: Claude takes its suggested prompt into
+        // an empty input with it.
+        27 | 127 | 8 => true,
+        9 => mods == 1,
+        // The keypad's keys (its digits, decimal point and operators text, as crossterm in Codex reads
+        // them; its arrows too, to be safe).
+        57399..=57427 => false,
+        // The kitty protocol's other keys of its own: F keys, media, modifiers.
+        57344..=63743 => true,
+        // Ctrl-A, Ctrl-B, Ctrl-C, Ctrl-E, Ctrl-K, Ctrl-L, Ctrl-O, Ctrl-T, Ctrl-U, Ctrl-W.
+        97 | 98 | 99 | 101 | 107 | 108 | 111 | 116 | 117 | 119 if ctrl => true,
+        // Alt+B, Alt+F: by a word.
+        98 | 102 if alt => true,
+        _ => false,
+    }
+}
+
+/// Keys a client typed into `s`. Those answering a question on its screen aren't left in its
+/// input: they're no draft.
+pub(crate) fn keys(d: &Daemon, s: &Session, keys: &[u8]) {
+    if keys.is_empty() || super::asking(d, s).is_some() {
+        return;
+    }
+    let turns = d.proxy.stats.session(&s.id).turns;
+    s.draft.lock().unwrap().keys(keys, turns);
+}
+
+/// Text pasted into `s` for a client (`SendInput`), and submitted if `submit`.
+pub(crate) fn pasted(d: &Daemon, s: &Session, text: &str, submit: bool) {
+    let mut draft = s.draft.lock().unwrap();
+    if submit {
+        draft.submitted();
+    } else {
+        draft.pasted(text, d.proxy.stats.session(&s.id).turns);
+    }
+}
 
 /// Side chat: answer `question` about session `id`.
 pub(crate) fn ask(d: &Daemon, id: &str, question: &str) -> anyhow::Result<String> {
@@ -146,15 +543,192 @@ mod tests {
 
     #[test]
     fn only_agents_that_still_ask_can_be_messaged() {
-        assert!(check_messageable("claude", "claude", &[Some("ask"), None, None]).is_ok());
-        assert!(check_messageable("codex", "codex", &[None, None, None]).is_ok());
-        assert!(check_messageable("zsh", "shell", &[None, None, None]).is_err());
+        assert!(check_messageable("claude", "claude", &[Some("ask"), None, None], false).is_ok());
+        assert!(check_messageable("codex", "codex", &[None, None, None], false).is_ok());
+        assert!(check_messageable("zsh", "shell", &[None, None, None], false).is_err());
         // Set by dino, switched to in the agent, or about to be.
         for i in 0..3 {
             let mut modes = [Some("ask"), None, None];
             modes[i] = Some("bypass");
-            let e = check_messageable("claude", "claude", &modes).unwrap_err().to_string();
+            let e = check_messageable("claude", "claude", &modes, false).unwrap_err().to_string();
             assert!(e.contains("bypass"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_draft_is_any_key_not_known_to_leave_the_input_as_it_was_until_it_was_sent() {
+        let typed = |keys: &[&[u8]]| {
+            let mut d = Draft::default();
+            for k in keys {
+                d.keys(k, 0);
+            }
+            d.unsent(0)
+        };
+        assert!(!typed(&[]));
+        assert!(typed(&[b"please delete the old"]));
+        assert!(!typed(&[b"run it\r"]));
+        assert!(typed(&[b"run it\r", b"and"]));
+        assert!(typed(&["ø".as_bytes()]), "an IME's text, or any not ASCII");
+        // No character typed, but text in the input: an earlier prompt brought back (Up, Down,
+        // Ctrl-P, Ctrl-N, Ctrl-R's search), killed text yanked (Ctrl-Y), an image pasted (Ctrl-V's
+        // "[Image #1]"), an editor's text (Ctrl-G); raw, as modifyOtherKeys and as kitty keys.
+        for keys in [
+            &b"\x1b[A"[..],
+            b"\x1b[B",
+            b"\x1bOA",
+            b"\x1bOB",
+            b"\x1b[1;2A",
+            b"\x10",
+            b"\x0e",
+            b"\x19",
+            b"\x12",
+            b"\x16",
+            b"\x07",
+            b"\x1b[112;5u",
+            b"\x1b[118;5u",
+            b"\x1b[103;5u",
+            b"\x1b[114;5u",
+            b"\x1b[27;5;118~",
+        ] {
+            assert!(typed(&[keys]), "{keys:?}");
+        }
+        // A key not known to leave the input as it was is taken to have put text there: a Ctrl key
+        // with no meaning here, an Alt key, an unknown sequence.
+        for keys in [&b"\x1d"[..], b"\x1b[120;5u", b"\x1bd", b"\x1b[200;9u", b"\x1b[2~", b"\x1b[5X"] {
+            assert!(typed(&[keys]), "{keys:?}");
+        }
+        // Tab: Claude takes its suggested prompt into an empty input with it.
+        assert!(typed(&[b"\t"]));
+        assert!(typed(&[b"\x1b[9u"]));
+        // The keypad's digits and operators, as the kitty protocol sends them: text to Codex.
+        for keys in [&b"\x1b[57399u"[..], b"\x1b[57408u", b"\x1b[57409u", b"\x1b[57427u"] {
+            assert!(typed(&[keys]), "{keys:?}");
+        }
+        // Caps or Num Lock on: a letter is still a letter, Ctrl-O still harmless.
+        assert!(typed(&[b"\x1b[97;65u"]), "Caps Lock");
+        assert!(typed(&[b"\x1b[65;66u"]), "Caps Lock and Shift");
+        assert!(typed(&[b"\x1b[97;129u"]), "Num Lock");
+        assert!(!typed(&[b"\x1b[111;69u"]), "Ctrl-O with Caps Lock");
+        assert!(!typed(&[b"\x1b[13;65u"]), "Enter with Caps Lock submits");
+        // Shift+Enter, Alt+Enter, Ctrl-J: a new line, not sent.
+        for keys in [&b"\x1b[13;2u"[..], b"\x1b\r", b"\n", b"\x1b[27;2;13~", b"\x1b[106;5u", b"\x1b[13;66u"] {
+            assert!(typed(&[keys]), "{keys:?}");
+        }
+        assert!(!typed(&[b"abc\x1b[13u"]), "the kitty protocol's Enter");
+        // Only a submit empties it: what Backspace or Ctrl-C left isn't known.
+        assert!(typed(&[b"ab", b"\x7f\x7f"]));
+        assert!(typed(&[b"abc\x03"]));
+        // Keys known not to put text there: Backspace, Ctrl-C, Esc, Shift+Tab, Delete, Ctrl-U,
+        // Ctrl-K, Ctrl-W, Ctrl-L, the cursor moved (Left, Right, Home, End, Ctrl-A, Ctrl-E, by
+        // a word with Alt or Ctrl), Ctrl-O (Claude's "ctrl+o to expand"), Ctrl-T, Ctrl-B, Page Up
+        // and Down, F keys, the kitty protocol's own keys, and their kitty forms.
+        for keys in [
+            &b"\x7f"[..],
+            b"\x03",
+            b"\x1b",
+            b"\x1b\x1b",
+            b"\x1b[Z",
+            b"\x1b[3~",
+            b"\x15",
+            b"\x1b[C",
+            b"\x1b[D",
+            b"\x1b[H",
+            b"\x1b[F",
+            b"\x1bOC",
+            b"\x1bOH",
+            b"\x1b[1;5C",
+            b"\x1bb",
+            b"\x1bf",
+            b"\x0f",
+            b"\x14",
+            b"\x02",
+            b"\x1b[5~",
+            b"\x1b[15~",
+            b"\x1b[27u",
+            b"\x1b[99;5u",
+            b"\x1b[111;5u",
+            b"\x1b[9;2u",
+            b"\x1b[57376u",
+            b"\x1b[27;5;111~",
+            b"\x01",
+            b"\x05",
+            b"\x0b",
+            b"\x0c",
+            b"\x17",
+            b"\x08",
+            b"\x1b\x7f",
+            b"\x1b[6~",
+            b"\x1b[1~",
+            b"\x1b[4~",
+            b"\x1b[24~",
+            b"\x1bOP",
+            b"\x1b[1;2P",
+            b"\x1b[98;3u",
+            b"\x1b[116;5u",
+            b"\x1b[98;5u",
+            b"\x1b[127;5u",
+            b"\x1b[57441u",
+        ] {
+            assert!(!typed(&[keys]), "{keys:?}");
+        }
+        // What the terminal reports: focus, the mouse, the cursor, answers to queries, key releases.
+        for keys in [
+            &b"\x1b[I\x1b[O"[..],
+            b"\x1b[<0;10;5M\x1b[<0;10;5m",
+            b"\x1b[M !!",
+            b"\x1b[12;1R",
+            b"\x1b[?62;22c",
+            b"\x1b[>1;10;0c",
+            b"\x1b]11;rgb:0000/0000/0000\x07",
+            b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\",
+            b"\x1b[?1u",
+            b"\x1b[97;1:3u",
+            b"\x1b[?2026;2$y",
+        ] {
+            assert!(!typed(&[keys]), "{keys:?}");
+        }
+        // A paste, Enter in it included, is text until Enter after it.
+        assert!(typed(&[b"\x1b[200~line one\rline two\x1b[201~"]));
+        assert!(!typed(&[b"\x1b[200~line one\rline two\x1b[201~", b"\r"]));
+        // The kitty keyboard protocol's text, Shift or not.
+        assert!(typed(&[b"\x1b[97u"]));
+        assert!(typed(&[b"\x1b[65;2u"]));
+        assert!(!typed(&[b"\x1b[97u\x1b[13u"]));
+
+        // A turn started since it was typed took it.
+        let mut d = Draft::default();
+        d.keys(b"half", 4);
+        assert!(d.unsent(4) && d.unsent(4));
+        assert!(!d.unsent(5));
+        assert!(!d.unsent(5));
+        // Typed mid-turn: still there once the turn is over.
+        d.keys(b"next", 5);
+        assert!(d.unsent(5));
+        // Carried over a handover: there until a turn starts.
+        let mut d = Draft::carried(true);
+        assert!(d.is_pending() && d.unsent(9) && d.unsent(9));
+        assert!(!d.unsent(10));
+        assert!(!Draft::carried(false).unsent(0));
+        // Pasted in for a client, and sent.
+        let mut d = Draft::default();
+        d.pasted("", 0);
+        assert!(!d.unsent(0));
+        d.pasted("a\rb", 0);
+        assert!(d.unsent(0));
+        d.submitted();
+        assert!(!d.unsent(0));
+    }
+
+    /// The user messages any agent, bypass mode too, as at its terminal; still never a shell.
+    #[test]
+    fn the_user_messages_any_agent_but_not_a_shell() {
+        for i in 0..3 {
+            let mut modes = [Some("ask"), None, None];
+            modes[i] = Some("bypass");
+            assert!(check_messageable("claude", "claude", &modes, true).is_ok());
+        }
+        assert!(check_messageable("codex", "codex", &[None, None, None], true).is_ok());
+        let e = check_messageable("zsh", "shell", &[None, None, None], true).unwrap_err().to_string();
+        assert!(e.contains("is a shell"), "{e}");
     }
 }
