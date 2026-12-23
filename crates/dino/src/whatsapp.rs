@@ -203,9 +203,13 @@ pub(crate) struct Bot {
     /// The sessions as last seen, and how each was then: pings are for changes from it.
     sessions: Vec<SessionInfo>,
     seen: HashMap<String, Status>,
-    /// Sessions whose agent has said it's on a turn since they were last told about: a turn's end
-    /// is only one dino saw start, not an agent going quiet after drawing its screen.
+    /// Sessions whose agent has said it's on a turn since they were last told about, or whose turn
+    /// count went up: a turn's end is only one dino saw start, not an agent going quiet after
+    /// drawing its screen.
     turned: HashSet<String>,
+    /// Each session's turn count as last seen: a turn short enough to start and end between two
+    /// of dinod's states (the receiver's often are) is only seen in its count going up.
+    turns_seen: HashMap<String, u64>,
     /// Whether dinod's state has been seen since the bot started or dinod came back: the first
     /// is how things are, nothing to ping about.
     up: bool,
@@ -314,7 +318,9 @@ impl Bot {
         for s in &sessions {
             let now_is = Status::of(s);
             let was = self.seen.insert(s.id.clone(), now_is);
-            if s.activity.as_deref().is_some_and(|a| a == "working" || a.starts_with("waiting:")) {
+            // Its count up since the last state: a turn began, whether or not it was seen working.
+            let rose = self.turns_seen.insert(s.id.clone(), s.turns).is_some_and(|before| s.turns > before);
+            if rose || s.activity.as_deref().is_some_and(|a| a == "working" || a.starts_with("waiting:")) {
                 self.turned.insert(s.id.clone());
             }
             if first || !status::is_agent(s) {
@@ -344,6 +350,7 @@ impl Bot {
         }
         self.seen.retain(|id, _| sessions.iter().any(|s| &s.id == id));
         self.turned.retain(|id| sessions.iter().any(|s| &s.id == id));
+        self.turns_seen.retain(|id, _| sessions.iter().any(|s| &s.id == id));
         let mut ids: Vec<&String> = self.queued.keys().collect();
         ids.sort();
         for id in ids {
@@ -388,6 +395,7 @@ impl Bot {
     pub(crate) fn on_down(&mut self) {
         self.up = false;
         self.turned.clear();
+        self.turns_seen.clear();
         // dinod's turn counts may start again from 0.
         self.answered = None;
     }
@@ -1094,6 +1102,19 @@ mod tests {
         // A new turn saying the same: sent, it's a new answer. One saying nothing: nothing.
         assert_eq!(fake.answers(&mut bot, "claude is done: the tests pass.", t0), [Out::To(ME.into(), "claude is done: the tests pass.".into())]);
         assert!(fake.answers(&mut bot, "", t0).is_empty());
+        // A turn over between two of dinod's states, never seen working: its count says it was.
+        let at = fake.receiver_at();
+        fake.sessions[at].turns += 1;
+        fake.answer = "quick".into();
+        assert_eq!(state(&mut bot, &mut fake, t0), [Out::To(ME.into(), "quick".into())]);
+        assert!(state(&mut bot, &mut fake, t0).is_empty(), "once");
+        // One seen only asking, then done: answered when it's done.
+        fake.sessions[at].turns += 1;
+        fake.sessions[at].activity = Some("needs:Bash".into());
+        fake.answer = "asked first".into();
+        state(&mut bot, &mut fake, t0);
+        fake.sessions[at].activity = Some("done".into());
+        assert_eq!(state(&mut bot, &mut fake, t0), [Out::To(ME.into(), "asked first".into())]);
         // Another number writes: the answer goes there.
         assert!(from(&mut bot, &mut fake, OTHER, "and now?", NOW_MS).is_empty());
         let long = format!("{}\n\n{}", "a".repeat(1000), "b".repeat(1000));
@@ -1291,6 +1312,14 @@ mod tests {
         fake.sessions[0].activity = Some("working".into());
         state(&mut bot, &mut fake, at(63));
         assert!(bot.on_tick(at(120), &mut fake).is_empty());
+        // A turn begun and over between two states, never seen working: its count says it was.
+        fake.sessions[0].activity = Some("done".into());
+        state(&mut bot, &mut fake, at(130));
+        fake.sessions[0].turns += 1;
+        assert_eq!(state(&mut bot, &mut fake, at(200)), [Out::Ping("claude · done · app\n\nlatest of claude".into())]);
+        assert!(state(&mut bot, &mut fake, at(201)).is_empty(), "once");
+        fake.sessions[0].activity = Some("working".into());
+        state(&mut bot, &mut fake, at(202));
 
         // Muted: nothing, nothing saved up for after; the receiver still answers.
         assert!(says(&mut bot, &mut fake, "/mute").starts_with("Muted"));
