@@ -437,9 +437,16 @@ fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
     };
     assert!(transcript(&quick).contains("\"content\":\"hello there\""));
 
+    // The same answer to a new turn is a new answer: sent again.
+    for _ in 0..2 {
+        dir.wait_idle(&r);
+        assert_eq!(phone.say("same"), "You said: same");
+    }
+
     // Something half typed into it at the Mac: what the receiver sends waits rather than joining
     // it (not refused), and /cancel drops it.
     dir.wait_idle(&quick);
+    dir.wait_idle(&r);
     assert!(matches!(dir.ask(&Request::SendInput { id: quick.clone(), text: "half typed".into(), submit: false }), Response::Ok));
     assert_eq!(
         phone.say(&format!("send {quick}: two")),

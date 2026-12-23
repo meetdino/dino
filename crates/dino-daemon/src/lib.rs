@@ -3338,6 +3338,7 @@ fn state(d: &Daemon) -> Response {
                 queued: queues.get(&s.id).map(|q| q.items.iter().cloned().collect()).unwrap_or_default(),
                 queued_sent: queues.get(&s.id).map_or(0, |q| q.sent),
                 unsent: s.draft.lock().unwrap().unsent(st.turns),
+                turns: st.turns,
                 receiver: peers::is_receiver(d, &s.id),
             }
         })

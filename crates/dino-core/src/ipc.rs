@@ -1322,6 +1322,9 @@ pub struct SessionInfo {
     /// messages wait for it to be sent or a turn to start, and other agents' are refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsent: bool,
+    /// Turns its agent has started, as dino counts them: a prompt taken, not a permission answered.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turns: u64,
     /// It's the session WhatsApp talks to (`Request::Receiver`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub receiver: bool,
@@ -1871,6 +1874,10 @@ pub struct ModelRow {
     #[serde(flatten)]
     pub model: crate::providers::ProviderModel,
     pub agents: Vec<crate::compat::Verdict>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[cfg(test)]

@@ -186,7 +186,8 @@ pub(crate) trait Dino {
     fn sessions(&mut self) -> Result<Vec<SessionInfo>, Error>;
     /// The end of its agent's latest reply, or of its screen: for a ping.
     fn latest(&mut self, s: &SessionInfo) -> Result<String, Error>;
-    /// Its agent's latest reply, whole: the receiver's answer.
+    /// Its agent's reply to the latest prompt, whole: the receiver's answer. Empty when it said
+    /// nothing since that prompt.
     fn reply(&mut self, s: &SessionInfo) -> Result<String, Error>;
     /// Type `text` into it and submit it, from the user `from`: `None` when it went in now, else
     /// queued in dinod, and why it waits.
@@ -222,8 +223,9 @@ pub(crate) struct Bot {
     receiver: Option<String>,
     /// Who last wrote to the receiver: its answers go to them (to everyone allowed, before anyone has).
     asker: Option<String>,
-    /// The receiver's answer last sent, not sent again for a turn that said nothing new.
-    answered: Option<String>,
+    /// The receiver's turn last answered, by its id and turn number: a turn's end seen twice
+    /// (back to work after a permission) isn't answered twice.
+    answered: Option<(String, u64)>,
 }
 
 impl Bot {
@@ -320,10 +322,10 @@ impl Bot {
             let ended = matches!(now_is, Status::Done | Status::Idle) && self.turned.remove(&s.id);
             let asks = now_is == Status::NeedsYou && was.is_some_and(|w| w != Status::NeedsYou);
             if ended && self.receiver.as_deref() == Some(s.id.as_str()) {
-                // Its answer, whole, to whoever asked: no ping about it.
-                if let Ok(text) = dino.reply(s)
-                    && !text.trim().is_empty()
-                    && self.answered.as_deref() != Some(text.as_str())
+                // Its answer, whole, to whoever asked, once a turn: no ping about it.
+                let turn = Some((s.id.clone(), s.turns));
+                if self.answered != turn
+                    && let Ok(text) = dino.reply(s)
                 {
                     for part in parts(&text) {
                         out.push(match &self.asker {
@@ -331,7 +333,7 @@ impl Bot {
                             None => Out::Ping(part),
                         });
                     }
-                    self.answered = Some(text);
+                    self.answered = turn;
                 }
             } else if ended || asks {
                 self.ping(s, now, &mut out, dino);
@@ -618,7 +620,7 @@ impl Dino for Dinod {
     }
 
     fn reply(&mut self, s: &SessionInfo) -> Result<String, Error> {
-        match self.said(s) {
+        match self.answer(s) {
             Some(text) => Ok(text),
             None => self.latest(s),
         }
@@ -654,6 +656,16 @@ impl Dinod {
         let conversation = s.conversation.clone().filter(|c| !c.is_empty() && s.host.is_none())?;
         let Ok(Response::Conversation { page }) = self.ask(&Request::Conversation { agent, session_id: conversation, before: None }) else { return None };
         page.turns.iter().rev().find(|t| t.role == "assistant" && !t.text.trim().is_empty()).map(|t| t.text.trim().to_string())
+    }
+
+    /// Its agent's reply to the latest prompt in its conversation: empty if it said nothing since
+    /// (an earlier turn's isn't this one's).
+    fn answer(&mut self, s: &SessionInfo) -> Option<String> {
+        let agent = s.inside.as_ref().map_or(s.agent_id.clone(), |f| f.agent.clone());
+        let conversation = s.conversation.clone().filter(|c| !c.is_empty() && s.host.is_none())?;
+        let Ok(Response::Conversation { page }) = self.ask(&Request::Conversation { agent, session_id: conversation, before: None }) else { return None };
+        let since = page.turns.iter().rposition(|t| t.role == "user").map_or(0, |i| i + 1);
+        Some(page.turns[since..].iter().rev().find(|t| t.role == "assistant" && !t.text.trim().is_empty()).map_or(String::new(), |t| t.text.trim().to_string()))
     }
 }
 
@@ -1004,9 +1016,10 @@ mod tests {
             self.sessions.iter().position(|s| s.receiver).unwrap()
         }
 
-        /// The receiver on a turn, and done with `answer`.
+        /// The receiver on a new turn, and done with `answer`.
         fn answers(&mut self, bot: &mut Bot, answer: &str, at: Instant) -> Vec<Out> {
             let r = self.receiver_at();
+            self.sessions[r].turns += 1;
             self.sessions[r].activity = Some("working".into());
             assert!(state(bot, self, at).is_empty(), "nothing while it works");
             self.sessions[r].activity = Some("done".into());
@@ -1065,8 +1078,15 @@ mod tests {
         let r = fake.sessions[fake.receiver_at()].id.clone();
         assert_eq!(fake.sent, [(r.clone(), "how's claude doing?".to_string())]);
         assert_eq!(fake.answers(&mut bot, "claude is done: the tests pass.", t0), [Out::To(ME.into(), "claude is done: the tests pass.".into())]);
-        // Its turn ending again with nothing new to say isn't sent again.
-        assert!(fake.answers(&mut bot, "claude is done: the tests pass.", t0).is_empty());
+        // The same turn's end seen again (back to work after a permission): not sent again.
+        let at = fake.receiver_at();
+        fake.sessions[at].activity = Some("working".into());
+        state(&mut bot, &mut fake, t0);
+        fake.sessions[at].activity = Some("done".into());
+        assert!(state(&mut bot, &mut fake, t0).is_empty());
+        // A new turn saying the same: sent, it's a new answer. One saying nothing: nothing.
+        assert_eq!(fake.answers(&mut bot, "claude is done: the tests pass.", t0), [Out::To(ME.into(), "claude is done: the tests pass.".into())]);
+        assert!(fake.answers(&mut bot, "", t0).is_empty());
         // Another number writes: the answer goes there.
         assert!(from(&mut bot, &mut fake, OTHER, "and now?", NOW_MS).is_empty());
         let long = format!("{}\n\n{}", "a".repeat(1000), "b".repeat(1000));
