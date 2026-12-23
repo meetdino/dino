@@ -29,7 +29,8 @@ use dino_core::whatsapp as wa;
 pub const USAGE: &str = "Usage: dino whatsapp [status] | on | off | link | allow <number> | disallow <number> | allowed | unlink | run
 
 Talk to your agents from WhatsApp, through a spare number linked to dino. While it's linked, dino
-keeps it running (`dino whatsapp run`), after a restart of the Mac or dino too, until turned off.
+keeps it running (`dino whatsapp run`) for as long as dino runs, until turned off. After the Mac
+restarts, it's back once dino is opened or a dino command runs.
 
   status             whether dino keeps it running, and how it is (also with no command)
   on, off            keep it running, or stop it and don't (kept across restarts)
@@ -76,7 +77,18 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         Some("on") => keeping(Some(true)),
         Some("off") => keeping(Some(false)),
         Some("link" | "allow" | "disallow" | "allowed" | "unlink") => {
-            let status = Command::new(whatspipe()?).arg("--dir").arg(dir()).args(args).status()?;
+            // Linking and unlinking use the device store the bot dino keeps runs on: it's
+            // stopped, and none started, until they're done (and a link is complete).
+            let pausing = matches!(args[0].as_str(), "link" | "unlink");
+            let whatspipe = whatspipe()?;
+            if pausing {
+                pause(true)?;
+            }
+            let status = Command::new(whatspipe).arg("--dir").arg(dir()).args(args).status();
+            if pausing {
+                pause(false)?;
+            }
+            let status = status?;
             // Unlinked: the receiver speaks for nobody any more (if dinod is running; it's told
             // again when the bot sees the unlink).
             if status.success() && args[0] == "unlink" {
@@ -91,6 +103,25 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
 /// whatspipe's folder for dino: the linked account's keys and the numbers allowed.
 fn dir() -> PathBuf {
     wa::dir()
+}
+
+/// While `link` or `unlink` runs, the bot dinod keeps is stopped and none started: its mark, then
+/// dinod told to look, which answers once its bot is stopped. Once they're done, the mark goes, and
+/// dinod is told again (if it's running, it starts one now; else as it starts).
+fn pause(on: bool) -> anyhow::Result<()> {
+    let dir = dir();
+    let mark = wa::pause_mark(&dir);
+    if on {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        std::fs::write(&mark, std::process::id().to_string())?;
+    } else if let Err(e) = std::fs::remove_file(&mark)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e.into());
+    }
+    let _ = Dinod::default().ask(&Request::WhatsApp { on: None });
+    Ok(())
 }
 
 /// `dino whatsapp on`/`off`/`status`: dinod keeps the bot running; with dinod not running, only
@@ -136,15 +167,23 @@ fn end(code: i32, why: &str) -> ! {
     std::process::exit(code)
 }
 
-/// Run by dinod: once dinod isn't its parent any more (it crashed), it ends, whatspipe with it,
-/// rather than run on beside the bot the next dinod starts.
-fn ends_with_dinod() {
-    let Some(owner) = std::env::var(wa::OWNER).ok().and_then(|p| p.parse::<libc::pid_t>().ok()) else { return };
+/// Run by dinod: once dinod isn't its parent any more, it ends, whatspipe with it, rather than run
+/// on beside the bot the next dinod starts. dinod crashed (it left no mark of being stopped on
+/// purpose, as `dino stop` does): it's started again first, through launchd as a dino command
+/// would, so WhatsApp comes back with it.
+fn ends_with_dinod(owner: libc::pid_t) {
     std::thread::spawn(move || {
         loop {
             // SAFETY: plain queries of this process.
             if unsafe { libc::getppid() } != owner {
-                eprintln!("dino whatsapp: the dinod that ran it is gone; it ends, and the next dinod starts it again");
+                if dino_core::stopped_mark().exists() {
+                    eprintln!("dino whatsapp: dinod was stopped; it ends with it");
+                } else {
+                    eprintln!("dino whatsapp: the dinod that ran it is gone; starting dino again, which starts this again");
+                    if let Err(e) = Control::open() {
+                        eprintln!("dino whatsapp: dino didn't start: {e}");
+                    }
+                }
                 // Its process group, whatspipe in it, when dinod made it one's leader.
                 if unsafe { libc::getpgrp() == libc::getpid() } {
                     unsafe { libc::kill(0, libc::SIGTERM) };
@@ -809,7 +848,13 @@ fn only_one(dir: &Path) -> anyhow::Result<std::fs::File> {
 }
 
 fn serve() -> anyhow::Result<()> {
-    ends_with_dinod();
+    // Run by dinod, and which one: not passed on to the dinod it may start, or what that runs.
+    let owner = std::env::var(wa::OWNER).ok().and_then(|p| p.parse::<libc::pid_t>().ok());
+    // SAFETY: before this starts any thread.
+    unsafe { std::env::remove_var(wa::OWNER) };
+    if let Some(owner) = owner {
+        ends_with_dinod(owner);
+    }
     let whatspipe = whatspipe()?;
     let dir = dir();
     let _lock = only_one(&dir)?;
@@ -818,7 +863,7 @@ fn serve() -> anyhow::Result<()> {
         let tx = tx.clone();
         std::thread::spawn(move || watch(tx));
     }
-    let kept = if std::env::var_os(wa::OWNER).is_some() {
+    let kept = if owner.is_some() {
         "dino keeps this running; `dino whatsapp off` on the Mac stops it."
     } else {
         "This runs by hand on the Mac and stops with it; `dino whatsapp on` there has dino keep it running."

@@ -278,6 +278,13 @@ pub fn launchd_record() -> PathBuf {
 }
 
 /// `~/.config/dino`, or `$DINO_HOME` (a second, isolated dino: tests, development).
+/// Left when dinod stops because it was asked to (`dino stop`, quitting with Stop, an update, a
+/// signal) and removed when one starts: a client that loses dinod with no mark lost it to a crash,
+/// and may start it again.
+pub fn stopped_mark() -> PathBuf {
+    config_dir().join("dinod.stopped")
+}
+
 pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("DINO_HOME") {
         return PathBuf::from(dir);

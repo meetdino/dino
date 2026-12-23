@@ -1,13 +1,15 @@
 //! dinod keeps `dino whatsapp run` running while a WhatsApp account is linked and it isn't turned
-//! off (`dino whatsapp off`): started with dinod, after a reboot or a crash too, started again a
-//! little later each time it ends by itself, and stopped with dinod. dinod is up whenever the Mac
-//! is (its launch agent starts it at login), so nobody has to start the bot by hand and leave a
-//! shell open for it.
+//! off (`dino whatsapp off`): started with dinod, started again a little later each time it ends
+//! by itself, and stopped with dinod, so nobody has to start it by hand and leave a shell open for
+//! it. That's for as long as dinod runs: through its crashes, updates and restarts. dinod's launch
+//! agent doesn't start it at login, so after the Mac restarts the bot is back once dino is opened
+//! or any dino command runs (and with FileVault, only after someone logs in at the Mac).
 //!
 //! The bot is dinod's child, in a process group of its own with the whatspipe it runs. Becoming
 //! another dino in place (`handover`), dinod stays its parent: the next dinod is told its id and
-//! waits for it in turn, rather than start a second. One whose dinod crashed sees its parent gone
-//! and ends (`dino_core::whatsapp::OWNER`), so the next dinod's is the only one.
+//! waits for it in turn, rather than start a second. One whose dinod crashed sees its parent gone,
+//! starts dinod again unless it was stopped on purpose, and ends (`dino_core::whatsapp::OWNER`), so
+//! the next dinod's is the only one.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -31,7 +33,8 @@ const LOG_CAP: u64 = 1 << 20;
 
 struct Kept {
     pid: Option<u32>,
-    since: Option<Instant>,
+    /// When it started, kept across a handover.
+    since: Option<SystemTime>,
     /// Asked to stop: its end isn't a reason to start it again.
     stopping: bool,
     /// How its last run ended, if that's why it isn't running.
@@ -48,11 +51,11 @@ struct Kept {
 
 /// From dinod's start: the bot the dinod before it in this process ran, waited for as this one's,
 /// and a look every second at whether it should run.
-pub(crate) fn keep(handed: Option<u32>) {
-    if let Some(pid) = handed {
+pub(crate) fn keep(handed: Option<(u32, Option<u64>)>) {
+    if let Some((pid, since)) = handed {
         let mut k = KEPT.lock().unwrap();
         k.pid = Some(pid);
-        k.since = Some(Instant::now());
+        k.since = Some(since.map_or_else(SystemTime::now, |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms)));
         PID.store(pid as i32, Ordering::SeqCst);
         drop(k);
         wait(pid);
@@ -68,7 +71,7 @@ pub(crate) fn keep(handed: Option<u32>) {
 /// Start it if it should run and doesn't, stop it if it runs and shouldn't.
 pub(crate) fn look() {
     let dir = wa::dir();
-    let want = wa::linked(&dir) && !wa::off_mark(&dir).exists();
+    let want = wa::wanted(&dir);
     let mut k = KEPT.lock().unwrap();
     if k.frozen {
         return;
@@ -124,7 +127,7 @@ fn start(dir: &Path, k: &mut Kept) {
         Ok(child) => {
             let pid = child.id();
             k.pid = Some(pid);
-            k.since = Some(Instant::now());
+            k.since = Some(SystemTime::now());
             k.ended = None;
             PID.store(pid as i32, Ordering::SeqCst);
             wait(pid);
@@ -150,6 +153,9 @@ fn wait(pid: u32) {
                 break Some(-1);
             }
         };
+        // What it ran that's still there (its whatspipe, when it was killed and couldn't end it):
+        // stopped too, before another starts on the same account.
+        end_group(pid);
         let mut k = KEPT.lock().unwrap();
         if k.pid != Some(pid) {
             return;
@@ -159,7 +165,7 @@ fn wait(pid: u32) {
         if std::mem::take(&mut k.stopping) {
             return;
         }
-        let ran = k.since.map(|t| t.elapsed()).unwrap_or_default();
+        let ran = k.since.and_then(|t| t.elapsed().ok()).unwrap_or_default();
         match code {
             Some(wa::NOT_LINKED | wa::UNLINKED) => {
                 k.ended =
@@ -182,6 +188,25 @@ fn wait(pid: u32) {
 fn again(k: &mut Kept) {
     k.next = Some(Instant::now() + k.backoff);
     k.backoff = (k.backoff * 2).min(LAST);
+}
+
+/// The bot ended: what's left of its process group, SIGTERM, then SIGKILL if it's there a couple of
+/// seconds later. Waited for here, so nothing of it runs on when the next one starts.
+fn end_group(pid: u32) {
+    let group = -(pid as libc::pid_t);
+    // SAFETY: signals to the process group the bot led; signal 0 only asks.
+    let there = || unsafe { libc::kill(group, 0) } == 0;
+    if !there() {
+        return;
+    }
+    unsafe { libc::kill(group, libc::SIGTERM) };
+    let until = Instant::now() + Duration::from_secs(2);
+    while there() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if there() {
+        unsafe { libc::kill(group, libc::SIGKILL) };
+    }
 }
 
 /// SIGTERM to it and its whatspipe, SIGKILL if they're still there a few seconds later.
@@ -213,11 +238,13 @@ pub(crate) fn stop_for_good() {
     }
 }
 
-/// dinod is about to become another dino: the bot that one is to wait for, nothing started meanwhile.
-pub(crate) fn hand_over() -> Option<u32> {
+/// dinod is about to become another dino: the bot that one is to wait for, and when it started (ms
+/// since the epoch); nothing started meanwhile.
+pub(crate) fn hand_over() -> Option<(u32, Option<u64>)> {
     let mut k = KEPT.lock().unwrap();
     k.frozen = true;
-    k.pid
+    let since = k.since.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    k.pid.map(|pid| (pid, since))
 }
 
 /// It didn't: this dinod goes on keeping it.
@@ -242,12 +269,14 @@ pub(crate) fn status(on: Option<bool>) -> anyhow::Result<String> {
         } else {
             std::fs::write(&mark, b"")?;
         }
-        look();
-        if !on {
-            let until = Instant::now() + Duration::from_secs(5);
-            while KEPT.lock().unwrap().pid.is_some() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+    }
+    // As things are now (a `link` or `unlink` asks this as it starts and ends): one that shouldn't
+    // run is stopped before this answers.
+    look();
+    if !wa::wanted(&dir) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while KEPT.lock().unwrap().pid.is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     let k = KEPT.lock().unwrap();
@@ -260,7 +289,7 @@ pub(crate) fn status(on: Option<bool>) -> anyhow::Result<String> {
             None => "Off: dino doesn't run it. `dino whatsapp on` keeps it running.".into(),
         }
     } else if let Some(pid) = k.pid {
-        let mins = k.since.map_or(0, |t| t.elapsed().as_secs() / 60);
+        let mins = k.since.and_then(|t| t.elapsed().ok()).map_or(0, |t| t.as_secs() / 60);
         format!("On: running (process {pid}, for {mins} min), kept running by dino. Its log: {}", log.display())
     } else {
         let why = k.ended.clone().unwrap_or_else(|| "it's starting".into());

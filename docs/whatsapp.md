@@ -38,9 +38,15 @@ dino itself tells you when another session is done or needs you.
    Linked devices → Link a device, and scan the code it shows.
 3. `dino whatsapp allow +4712345678`, with your own number, in international form.
 4. That's all: once WhatsApp is linked, dino runs `dino whatsapp run` itself and keeps it
-   running for as long as dino runs (it starts at login): after the Mac restarts, after dino
-   crashes or updates, and a little later each time it stops by itself (up to a minute). Nothing
-   needs a shell left open, and dino adds nothing to launchd for it.
+   running for as long as dino's background service runs: through its crashes, updates and
+   restarts, and a little later each time it stops by itself (up to a minute). Nothing needs a
+   shell left open, and dino adds nothing to launchd for it.
+
+**After the Mac restarts, it isn't back by itself.** dino's background service doesn't start at
+login: the bot starts again once the dino app is opened or any dino command runs. With FileVault
+on, a restarted Mac also waits at its login screen until someone logs in there. So if you're away
+from the Mac, keep it from restarting (updates included), or have someone who can log in and open
+dino.
 
 `dino whatsapp` (or `dino whatsapp status`) says whether dino keeps it running and how it is.
 `dino whatsapp off` stops it and keeps it stopped, across restarts too, until `dino whatsapp on`.
@@ -48,6 +54,10 @@ It isn't started again after WhatsApp unlinks it, until it's linked again. What 
 errors included, goes to `whatsapp/bot.log` in dino's folder, kept under a megabyte (the part
 before in `bot.log.1`). You can still run `dino whatsapp run` yourself, in a shell, with dino's
 turned off; one runs at a time, and dino's waits while yours runs. `/status` says which it is.
+While `dino whatsapp link` or `unlink` runs, dino stops the bot it keeps and starts none, so the
+two never use the linked account at once; it starts again once linking is done. If dino's
+background service crashes, the bot it ran starts it again (unless it was stopped on purpose, with
+`dino stop` or by quitting dino) and ends, and the new one starts the bot.
 
 What whatspipe keeps (the linked account's keys and the numbers allowed) is in `whatsapp/` in dino's
 folder (`~/.config/dino`, or `DINO_HOME`), private to you. `dino whatsapp allowed` lists the

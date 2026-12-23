@@ -795,7 +795,7 @@ fn log_exits() {
 /// signal) and removed when one starts: a client that loses dinod with no mark lost it to a crash,
 /// and may start it again.
 fn stopped_mark() -> PathBuf {
-    dino_core::config_dir().join("dinod.stopped")
+    dino_core::stopped_mark()
 }
 
 static STOPPED_MARK: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();

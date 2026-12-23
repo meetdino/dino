@@ -96,6 +96,9 @@ use IO::Socket::UNIX;
 open(my $log, ">>", $ENV{FAKE_WHATSPIPE_LOG}); print $log "@ARGV\n"; close $log;
 my $cmd = $ARGV[2] // "";
 if ($cmd eq "allowed") { print "+4711111111\n+4722222222\n"; exit 0; }
+# Linking takes a while (the code scanned), then the device store is written; unlinking deletes it.
+if ($cmd eq "link") { select(undef, undef, undef, 3); open(my $f, ">>", "$ARGV[1]/device.db"); print $f "linked\n"; close $f; exit 0; }
+if ($cmd eq "unlink") { unlink "$ARGV[1]/device.db"; exit 0; }
 exit 0 unless $cmd eq "run";
 my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM(), Peer => $ENV{FAKE_WHATSPIPE_SOCK}) or die "connect: $!";
 $| = 1;
@@ -557,6 +560,12 @@ fn alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
+/// The processes in the process group `pid` leads.
+fn in_group(pid: u32) -> Vec<u32> {
+    let out = Command::new("pgrep").args(["-g", &pid.to_string()]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect()
+}
+
 /// Until `f`, within `secs`.
 fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     let t = Instant::now() + Duration::from_secs(secs);
@@ -621,9 +630,12 @@ fn dino_keeps_the_bot_running_while_whatsapp_is_linked() {
     let first = dir.bot_pid();
     assert!(phone.kept().starts_with("dino keeps this running; `dino whatsapp off` on the Mac stops it.\n\nwhatsapp · "));
 
-    // Killed: started again.
+    // Killed: what it ran is stopped too, and it's started again.
+    let group = in_group(first);
+    assert!(group.len() >= 2, "the bot and its whatspipe: {group:?}");
     // SAFETY: a signal to the bot this test's dinod runs.
     unsafe { libc::kill(first as libc::pid_t, libc::SIGKILL) };
+    until("its whatspipe stopped", 10, || group.iter().all(|p| !alive(*p)));
     drop(phone);
     let mut phone = Phone::accept(&listener);
     let second = dir.bot_pid();
@@ -660,6 +672,24 @@ fn dino_keeps_the_bot_running_while_whatsapp_is_linked() {
     // On: running again.
     let on = dir.dino(&["whatsapp", "on"]);
     assert!(String::from_utf8_lossy(&on.stdout).starts_with("On: running"), "{}", String::from_utf8_lossy(&on.stdout));
+    let phone = Phone::accept(&listener);
+    let running = dir.bot_pid();
+
+    // `dino whatsapp link`: the bot is stopped while it runs, and none started until the link is
+    // complete; `unlink` the same, and none after it.
+    let mut link = dir.command(&["whatsapp", "link"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    until("the bot stopped for link", 5, || !alive(running));
+    drop(phone);
+    none_connects(&listener, 2);
+    assert!(link.wait().unwrap().success());
+    let phone = Phone::accept(&listener);
+    let linked = dir.bot_pid();
+    assert!(dir.dino(&["whatsapp", "unlink"]).status.success());
+    assert!(!alive(linked));
+    drop(phone);
+    none_connects(&listener, 3);
+    assert!(dir.status().starts_with("WhatsApp isn't linked"), "{}", dir.status());
+    assert!(dir.dino(&["whatsapp", "link"]).status.success());
     let mut phone = Phone::accept(&listener);
     let fourth = dir.bot_pid();
 
@@ -674,21 +704,23 @@ fn dino_keeps_the_bot_running_while_whatsapp_is_linked() {
     let phone = Phone::accept(&listener);
     let fifth = dir.bot_pid();
 
-    // dinod crashing: its bot ends by itself, and the next dinod's is the only one.
+    // dinod crashing: its bot starts dinod again and ends, and the new dinod's is the only one.
     let dinod = std::process::Command::new("ps").args(["-o", "ppid=", "-p", &fifth.to_string()]).output().unwrap();
     let dinod: i32 = String::from_utf8_lossy(&dinod.stdout).trim().parse().unwrap();
     // SAFETY: the test's own dinod.
     unsafe { libc::kill(dinod, libc::SIGKILL) };
-    until("the bot ended with dinod", 10, || !alive(fifth));
+    until("the bot ended with dinod", 20, || !alive(fifth));
     drop(phone);
-    assert!(dir.dino(&["ping"]).status.success());
+    until("dinod started again by the bot", 20, || UnixStream::connect(dir.socket()).is_ok());
     let _phone = Phone::accept(&listener);
     let sixth = dir.bot_pid();
     none_connects(&listener, 3);
 
-    // dinod stopping stops it.
+    // dinod stopped on purpose stops it, and stays stopped.
     assert!(dir.dino(&["stop"]).status.success());
     until("the bot stopped with dinod", 5, || !alive(sixth));
+    none_connects(&listener, 3);
+    assert!(UnixStream::connect(dir.socket()).is_err(), "dinod started again after dino stop");
     let log = std::fs::read_to_string(wa.join("bot.log")).unwrap();
     assert!(log.contains("WhatsApp unlinked dino") && log.contains("the dinod that ran it is gone"), "{log}");
 }
