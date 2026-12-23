@@ -96,7 +96,8 @@ else after 30 seconds, 2 minutes and 10 minutes, and if the bot stops before the
 gone is sent when it starts again. Until that part goes, or 30 seconds have passed, the next
 answer waits, so answers arrive in order; one sent later than the answer after it starts with the
 question it answers. A part that can never go (the number isn't allowed, or isn't one) is given up
-on at once. Other sessions' agents can't message the receiver: only you, from WhatsApp or at the
+on at once. If whatspipe says nothing for 2 minutes about what it was given to send, the bot
+stops it (said in `bot.log`) and starts it again, and what it didn't say went is sent again. Other sessions' agents can't message the receiver: only you, from WhatsApp or at the
 Mac, tell it things.
 
 What the receiver sends another session counts as yours: it reaches agents in bypass mode, which

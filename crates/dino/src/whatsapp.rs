@@ -11,7 +11,7 @@
 //! run on dino's folder for it (`$DINO_HOME/whatsapp`). Messages that wait for an agent's turn to
 //! end wait in dinod (`Request::UserMessage`), so they outlive this.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -359,8 +359,8 @@ pub(crate) struct Bot {
     receiver: Option<String>,
     /// Who last wrote to the receiver: what it queued for another session is told to them.
     asker: Option<String>,
-    /// The receiver's answers being sent, by its id and message (see `Sending`).
-    sending: HashMap<(String, u64), Sending>,
+    /// The receiver's answers being sent, by its id and message, in order (see `Sending`).
+    sending: BTreeMap<(String, u64), Sending>,
     /// Its answers sent or given up on that dinod's state may still list: not sent again.
     finished: HashSet<(String, u64)>,
     /// The receiver's `asked` as last seen, by its id: one gone that it didn't answer, dinod
@@ -372,6 +372,13 @@ pub(crate) struct Bot {
     pending: Option<Pending>,
     /// Who keeps this running, said first in `/status`.
     kept: Option<&'static str>,
+    /// When whatspipe last said whether a part went, and that it's being stopped for saying nothing
+    /// (`stuck`) and its run hasn't ended yet.
+    heard: Option<Instant>,
+    stopping: bool,
+    /// The receiver's latest message, by its id, that whatspipe said a part of its answer went
+    /// for: what of one before it is sent after that says what it answers.
+    went: HashMap<String, u64>,
 }
 
 impl Bot {
@@ -624,12 +631,7 @@ impl Bot {
             let mut sending = Sending { to: a.from.clone(), parts, state, asked: r.asked, ..Sending::default() };
             self.pending = None;
             self.waits = "";
-            // What of the answers before it hasn't gone yet goes after it, if at all: said which
-            // it answers.
-            for (_, w) in self.sending.iter_mut().filter(|((id, m), w)| *id == s.id && *m < a.n && !w.done()) {
-                w.late = true;
-            }
-            sending.send(&s.id, a.n, out);
+            sending.send(&s.id, a.n, now, out);
             self.sending.insert((s.id.clone(), a.n), sending);
             if self.sending.get(&(s.id.clone(), a.n)).is_some_and(Sending::done) {
                 self.finish(&s.id, a.n, dino);
@@ -646,6 +648,8 @@ impl Bot {
             Some(p) if *p != Went::Sent => *p = Went::Sent,
             _ => return,
         }
+        let went = self.went.entry(id.clone()).or_default();
+        *went = (*went).max(n);
         if let Err(e) = dino.answered(&id, n, Some(i as u32)) {
             log(&format!("couldn't tell dino part {} of message {n}'s answer was sent: {}", i + 1, why(&e)));
         }
@@ -693,19 +697,30 @@ impl Bot {
 
     /// whatspipe is connected (again): what of the receiver's answers didn't go is sent now, not
     /// at its next retry, and tried again after each of `RETRY` from here if it fails again.
-    pub(crate) fn on_ready(&mut self) -> Vec<Out> {
+    pub(crate) fn on_ready(&mut self, now: Instant) -> Vec<Out> {
         let mut out = vec![];
-        for ((id, n), w) in self.sending.iter_mut().filter(|(_, w)| w.again.is_some() || w.tries > RETRY.len()) {
-            (w.again, w.tries) = (None, 0);
-            w.send(id, *n, &mut out);
-        }
+        self.resend(now, &mut out, |w| w.again.is_some() || w.tries > RETRY.len(), true);
         out
+    }
+
+    /// What of the receiver's answers `which` takes didn't go, sent again, the earliest first (its
+    /// tries counted from none if `afresh`); one a later answer went before says what it answers.
+    fn resend(&mut self, now: Instant, out: &mut Vec<Out>, which: impl Fn(&Sending) -> bool, afresh: bool) {
+        for ((id, n), w) in self.sending.iter_mut().filter(|(_, w)| which(w)) {
+            w.late |= self.went.get(id).is_some_and(|m| m > n);
+            w.again = None;
+            if afresh {
+                w.tries = 0;
+            }
+            w.send(id, *n, now, out);
+        }
     }
 
     /// Every part of the receiver's answers given to whatspipe and not said to have gone, as not
     /// sent (`why`): its run ended.
     pub(crate) fn on_failed_all(&mut self, why: &str, now: Instant, dino: &mut dyn Dino) {
-        let written = self.sending.iter().flat_map(|((id, n), w)| w.state.iter().enumerate().filter(|(_, p)| **p == Went::Written).map(move |(i, _)| format!("{id}/{n}/{i}")));
+        self.stopping = false;
+        let written = self.sending.iter().flat_map(|((id, n), w)| w.state.iter().enumerate().filter(|(_, p)| matches!(p, Went::Written(_))).map(move |(i, _)| format!("{id}/{n}/{i}")));
         for r in written.collect::<Vec<_>>() {
             self.on_failed(&r, why, now, dino);
         }
@@ -777,10 +792,7 @@ impl Bot {
         let due: Vec<String> = self.held.iter().filter(|(_, t)| **t <= now).map(|(id, _)| id.clone()).collect();
         let mut out = vec![];
         // Parts of the receiver's answers not sent, tried again.
-        for ((id, n), w) in self.sending.iter_mut().filter(|(_, w)| w.again.is_some_and(|t| t <= now)) {
-            w.again = None;
-            w.send(id, *n, &mut out);
-        }
+        self.resend(now, &mut out, |w| w.again.is_some_and(|t| t <= now), false);
         // The receiver's answer, looked at again.
         if self.pending.as_ref().is_some_and(|p| p.due() <= now) {
             match self.receiver.clone().and_then(|r| self.sessions.iter().find(|s| s.id == r).cloned()) {
@@ -802,7 +814,33 @@ impl Bot {
 
     /// When the next held ping may go.
     pub(crate) fn next_due(&self) -> Option<Instant> {
-        self.held.values().copied().chain(self.pending.as_ref().map(Pending::due)).chain(self.sending.values().filter_map(|w| w.again)).min()
+        let stuck = self.waiting_since().filter(|_| !self.stopping).map(|t| t + STUCK);
+        self.held.values().copied().chain(self.pending.as_ref().map(Pending::due)).chain(self.sending.values().filter_map(|w| w.again)).chain(stuck).min()
+    }
+
+    /// whatspipe answered for a part of the receiver's answers (`sent` or `error`): it isn't stuck.
+    pub(crate) fn heard(&mut self, now: Instant) {
+        self.heard = Some(now);
+    }
+
+    /// Since when whatspipe has said nothing of the parts given to it: since the oldest of them
+    /// went to it, or it last said something of one, whichever is later.
+    fn waiting_since(&self) -> Option<Instant> {
+        let oldest = self.sending.values().flat_map(|w| &w.state).filter_map(|p| if let Went::Written(at) = p { Some(*at) } else { None }).min()?;
+        Some(self.heard.map_or(oldest, |h| h.max(oldest)))
+    }
+
+    /// Whether whatspipe is stuck: it has said nothing of the parts given to it for `STUCK` (each
+    /// send of its gives up in 30 s). Said once, and logged: it's to be stopped, so its run ends
+    /// and what it didn't say went is sent again when it's ready again (`on_failed_all`,
+    /// `on_ready`).
+    pub(crate) fn stuck(&mut self, now: Instant) -> bool {
+        if self.stopping || self.waiting_since().is_none_or(|t| now < t + STUCK) {
+            return false;
+        }
+        log(&format!("whatspipe hasn't said for {}s whether the receiver's answers went: it's stopped and started again, and what didn't go is sent again", STUCK.as_secs()));
+        self.stopping = true;
+        true
     }
 }
 
@@ -814,6 +852,9 @@ fn over(s: &SessionInfo) -> bool {
 /// A part of the receiver's answer not sent is tried again after each of these, then given up on.
 const RETRY: [Duration; 3] = [Duration::from_secs(30), Duration::from_secs(120), Duration::from_secs(600)];
 
+/// whatspipe saying nothing this long of a part given to it is stuck (see `Bot::stuck`).
+const STUCK: Duration = Duration::from_secs(120);
+
 /// Why the receiver's answer waits while one before it hasn't all gone.
 const HELD: &str = "what of the answer before it didn't go is tried again first";
 
@@ -823,7 +864,8 @@ const HELD: &str = "what of the answer before it didn't go is tried again first"
 #[derive(Clone, Copy, PartialEq)]
 enum Went {
     Owed,
-    Written,
+    /// When.
+    Written(Instant),
     Sent,
 }
 
@@ -845,11 +887,11 @@ struct Sending {
 impl Sending {
     /// What of the receiver `id`'s answer to message `n` is to send, sent; after a later answer,
     /// with what it answers.
-    fn send(&mut self, id: &str, n: u64, out: &mut Vec<Out>) {
+    fn send(&mut self, id: &str, n: u64, now: Instant, out: &mut Vec<Out>) {
         for (i, (part, p)) in self.parts.iter().zip(&mut self.state).enumerate().filter(|(_, (_, p))| **p == Went::Owed) {
             let text = if self.late { format!("Late, to {}:\n{part}", snippet(&self.asked)) } else { part.clone() };
             out.push(Out::Part(self.to.clone(), text, format!("{id}/{n}/{i}")));
-            *p = Went::Written;
+            *p = Went::Written(now);
         }
     }
 
@@ -1303,11 +1345,11 @@ fn serve() -> anyhow::Result<()> {
                     match v["type"].as_str().unwrap_or_default() {
                         "ready" => {
                             println!("Linked as {}. Answering the allowed numbers; Ctrl-C stops.", v["me"].as_str().unwrap_or("?"));
-                            bot.on_ready()
+                            bot.on_ready(now)
                         }
                         "connected" => {
                             println!("Connected to WhatsApp.");
-                            bot.on_ready()
+                            bot.on_ready(now)
                         }
                         "disconnected" => {
                             println!("Disconnected from WhatsApp; whatspipe connects again by itself.");
@@ -1318,10 +1360,12 @@ fn serve() -> anyhow::Result<()> {
                             vec![]
                         }
                         "sent" => {
+                            bot.heard(now);
                             bot.on_sent(v["ref"].as_str().unwrap_or_default(), &mut dino);
                             vec![]
                         }
                         "error" => {
+                            bot.heard(now);
                             let why = v["message"].as_str().unwrap_or("no reason given");
                             match v["ref"].as_str().filter(|r| part_ref(r).is_some()) {
                                 Some(r) => bot.on_failed(r, why, now, &mut dino),
@@ -1366,6 +1410,13 @@ fn serve() -> anyhow::Result<()> {
                 }
             }
             let _ = stdin.flush();
+            // Its run ends here, not when its output does (what it started may hold that open):
+            // what it didn't say went is sent again when the next is ready.
+            if bot.stuck(Instant::now()) {
+                let _ = child.kill();
+                bot.on_failed_all("whatspipe said nothing", Instant::now(), &mut dino);
+                break;
+            }
         }
         drop(stdin);
         let code = child.wait()?.code();
@@ -2165,7 +2216,7 @@ mod tests {
         assert!(bot.on_state(fake.sessions.clone(), t1 + SETTLE, NOW_MS, &mut fake).is_empty(), "held: the one before didn't go");
         assert!(ticks(&mut bot, &mut fake, t1 + Duration::from_secs(10)).0.is_empty(), "still held");
         // The part goes (whatspipe connected again): the next answer goes, as it is.
-        assert_eq!(parts_of(&bot.on_ready()), [("one".into(), "r1/1/0".into())]);
+        assert_eq!(parts_of(&bot.on_ready(t1)), [("one".into(), "r1/1/0".into())]);
         bot.on_sent("r1/1/0", &mut fake);
         let (out, at) = ticks(&mut bot, &mut fake, t1 + Duration::from_secs(20));
         assert_eq!(parts_of(&out), [("two".into(), "r1/2/0".into())]);
@@ -2207,8 +2258,8 @@ mod tests {
         let mut at = t0 + SETTLE;
         bot.on_failed("r1/1/0", "websocket not connected", at, &mut fake);
         at += Duration::from_secs(5);
-        assert_eq!(parts_of(&bot.on_ready()), hello, "connected again: sent now, not in 30 s");
-        assert_eq!(bot.next_due(), None, "and not again unless it fails");
+        assert_eq!(parts_of(&bot.on_ready(at)), hello, "connected again: sent now, not in 30 s");
+        assert_eq!(bot.next_due(), Some(at + STUCK), "and not again unless it fails, or whatspipe says nothing of it");
         // Fails each time it's tried, its retries from the start again, until it's given up on;
         // whatspipe stopping after doesn't say so again.
         bot.on_failed("r1/1/0", "websocket not connected", at, &mut fake);
@@ -2225,7 +2276,7 @@ mod tests {
         assert_eq!(gave_up(), 1, "said once");
         assert_eq!(bot.next_due(), None);
         // Given up on, and whatspipe is back: sent then.
-        assert_eq!(parts_of(&bot.on_ready()), hello);
+        assert_eq!(parts_of(&bot.on_ready(at)), hello);
         bot.on_sent("r1/1/0", &mut fake);
         assert!(fake.sessions[0].asked.is_empty());
 
@@ -2235,7 +2286,7 @@ mod tests {
         bot.on_failed("r1/2/0", "+4712345678 isn't on the allowlist", at + SETTLE, &mut fake);
         assert!(fake.sessions[0].asked.is_empty(), "not owed any more");
         assert_eq!(bot.next_due(), None, "not tried again");
-        assert!(bot.on_ready().is_empty());
+        assert!(bot.on_ready(at).is_empty());
         assert!(LOGGED.with(|l| l.borrow().iter().any(|l| l.contains("message 2 can't be sent (+4712345678 isn't on the allowlist): given up"))));
     }
 
@@ -2253,19 +2304,62 @@ mod tests {
         assert_eq!(refs(&bot.on_state(fake.sessions.clone(), t0 + SETTLE, NOW_MS, &mut fake)), ["r1/1/0", "r1/1/1", "r1/1/2"]);
         let at = t0 + SETTLE;
         bot.on_failed("r1/1/0", "websocket not connected", at, &mut fake);
-        assert_eq!(refs(&bot.on_ready()), ["r1/1/0"], "connected again: only what didn't go");
+        assert_eq!(refs(&bot.on_ready(at)), ["r1/1/0"], "connected again: only what didn't go");
         bot.on_failed("r1/1/0", "websocket not connected", at, &mut fake);
         bot.on_failed("r1/1/2", "websocket not connected", at, &mut fake);
-        assert_eq!(refs(&bot.on_ready()), ["r1/1/0", "r1/1/2"], "each that didn't go");
+        assert_eq!(refs(&bot.on_ready(at)), ["r1/1/0", "r1/1/2"], "each that didn't go");
         bot.on_failed("r1/1/0", "websocket not connected", at, &mut fake);
         assert_eq!(refs(&bot.on_tick(at + RETRY[0], &mut fake)), ["r1/1/0"], "its retry: the same");
         bot.on_sent("r1/1/1", &mut fake);
         // whatspipe stopped: what it had and didn't say went goes again with the next.
         bot.on_failed_all("whatspipe stopped", at + RETRY[0], &mut fake);
-        assert_eq!(refs(&bot.on_ready()), ["r1/1/0", "r1/1/2"]);
+        assert_eq!(refs(&bot.on_ready(at + RETRY[0])), ["r1/1/0", "r1/1/2"]);
         bot.on_sent("r1/1/0", &mut fake);
         bot.on_sent("r1/1/2", &mut fake);
         assert!(fake.sessions[0].asked.is_empty());
+    }
+
+    /// whatspipe saying nothing of the parts given to it for 2 minutes (each of its sends gives up
+    /// in 30 s) is stuck: said once, in the log, to be stopped; its run ending makes what it
+    /// didn't say went to send again, and that's sent when it's ready again. Saying something of
+    /// one, as it works through them, isn't stuck.
+    #[test]
+    fn a_whatspipe_that_says_nothing_is_stopped() {
+        let mut fake = Fake::default();
+        let mut bot = Bot::default();
+        let t0 = Instant::now();
+        let refs = |out: &[Out]| parts_of(out).into_iter().map(|(_, r)| r).collect::<Vec<_>>();
+        state(&mut bot, &mut fake, t0);
+        let long = format!("{}\n\n{}\n\n{}", "a".repeat(1000), "b".repeat(1000), "c".repeat(1000));
+        asks(&mut bot, &mut fake, "hi", &long, t0);
+        let at = t0 + SETTLE;
+        assert_eq!(refs(&bot.on_state(fake.sessions.clone(), at, NOW_MS, &mut fake)).len(), 3);
+        asks(&mut bot, &mut fake, "and?", "more", at);
+        assert_eq!(refs(&bot.on_state(fake.sessions.clone(), at + SETTLE, NOW_MS, &mut fake)), ["r1/2/0"], "not held: nothing failed");
+        // The first went a minute in: from then on, 2 minutes.
+        bot.heard(at + Duration::from_secs(60));
+        bot.on_sent("r1/1/0", &mut fake);
+        assert!(!bot.stuck(at + STUCK), "it said something a minute ago");
+        let stuck = at + Duration::from_secs(60) + STUCK;
+        assert_eq!(bot.next_due(), Some(stuck));
+        assert!(bot.on_tick(stuck, &mut fake).is_empty());
+        assert!(bot.stuck(stuck));
+        assert!(!bot.stuck(stuck + STUCK), "said once");
+        assert_eq!(bot.next_due(), None, "nothing due while it's stopped");
+        let logged = LOGGED.with(|l| l.borrow().iter().filter(|l| l.contains("whatspipe hasn't said for 120s")).count());
+        assert_eq!(logged, 1);
+        // Its run ends; the next is ready: the parts it said nothing of go, in order, as they are
+        // (none went after them).
+        bot.on_failed_all("whatspipe stopped", stuck, &mut fake);
+        let again = bot.on_ready(stuck + SETTLE);
+        assert_eq!(refs(&again), ["r1/1/1", "r1/1/2", "r1/2/0"]);
+        assert!(parts_of(&again).iter().all(|(t, _)| !t.starts_with("Late")), "{again:?}");
+        assert_eq!(bot.next_due(), Some(stuck + SETTLE + STUCK), "and watched again");
+        bot.on_sent("r1/2/0", &mut fake);
+        bot.on_sent("r1/1/1", &mut fake);
+        bot.on_sent("r1/1/2", &mut fake);
+        assert!(fake.sessions[0].asked.is_empty());
+        assert_eq!(bot.next_due(), None);
     }
 
     /// An answer dinod stops owing that the bot didn't send (the receiver in another conversation,
