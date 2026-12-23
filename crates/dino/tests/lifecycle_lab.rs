@@ -1,0 +1,718 @@
+//! The agent-session lifecycle, end to end, from the lifecycle lab: a dinod of its own, the real
+//! Claude Code, and a stand-in for Anthropic's API that answers each turn the same way, for free.
+//!
+//! Each test says what the user should get. The ones dino gets wrong today are ignored with
+//! `lifecycle-lab: <what goes wrong>`; the rest are ignored only because they need Claude Code
+//! installed (`claude` on the PATH, or `LAB_CLAUDE`) and tmux. Run them with
+//! `cargo test -p dino --test lifecycle_lab -- --ignored --test-threads=1`.
+//!
+//! The stand-in answers "pong <n>: <what was said>", n counting the user's turns in the
+//! conversation it was sent: a turn that comes back as pong 3 went on from the two before it, on
+//! the same conversation. "SLEEP <s>" asks for a Bash tool call of `sleep <s>`: a turn under way
+//! with no request out. Nothing here touches the user's own dino or Claude: each test has its own
+//! HOME, DINO_HOME, CLAUDE_CONFIG_DIR and tmux socket, under /tmp.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use dino_core::ipc;
+use serde_json::{Value, json};
+
+// ---- the stand-in for Anthropic's API ----
+
+/// Answers `/v1/messages` as described at the top, each on a thread of its own.
+fn fake_api() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let _ = answer(conn);
+            });
+        }
+    });
+    port
+}
+
+fn text_of(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .map(|b| match b["type"].as_str() {
+                Some("text") => b["text"].as_str().unwrap_or_default().to_string(),
+                Some("tool_result") => "<<tool_result>>".into(),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn answer(conn: TcpStream) -> std::io::Result<()> {
+    let mut r = BufReader::new(conn.try_clone()?);
+    let mut first = String::new();
+    r.read_line(&mut first)?;
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        r.read_line(&mut h)?;
+        if h == "\r\n" || h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0; len];
+    r.read_exact(&mut body)?;
+    let mut w = conn;
+    let path = first.split_whitespace().nth(1).unwrap_or_default().split('?').next().unwrap_or_default().to_string();
+    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if !path.ends_with("/v1/messages") {
+        let b = if path.ends_with("count_tokens") { r#"{"input_tokens":100}"# } else { "{}" };
+        return write!(w, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
+    }
+    let msgs = req["messages"].as_array().cloned().unwrap_or_default();
+    let last = msgs.iter().rev().find(|m| m["role"] == "user").map(|m| text_of(&m["content"])).unwrap_or_default();
+    let turns = msgs.iter().filter(|m| m["role"] == "user" && !text_of(&m["content"]).contains("<<tool_result>>")).count();
+    // Titles and the like: no tools, a message or two.
+    let side = req["tools"].is_null() && msgs.len() <= 2;
+    let words = last.trim().lines().last().unwrap_or_default().chars().take(60).collect::<String>();
+    let sleep = last.split("SLEEP ").nth(1).and_then(|s| s.split_whitespace().next()).filter(|_| !side && !last.contains("<<tool_result>>"));
+    let usage = json!({"input_tokens": 100, "output_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0});
+    let model = req["model"].as_str().unwrap_or("claude-lab").to_string();
+    let (block, stop) = match sleep {
+        Some(secs) => {
+            (json!({"type": "tool_use", "id": format!("toolu_lab{}", std::process::id()), "name": "Bash", "input": {"command": format!("sleep {secs}"), "description": "lab sleep"}}), "tool_use")
+        }
+        None if last.contains("<<tool_result>>") => (json!({"type": "text", "text": "tool done"}), "end_turn"),
+        None if side => (json!({"type": "text", "text": "lab conversation"}), "end_turn"),
+        None => (json!({"type": "text", "text": format!("pong {turns}: {words}")}), "end_turn"),
+    };
+    if req["stream"] != true {
+        let b = json!({"id": "msg_lab", "type": "message", "role": "assistant", "model": model, "content": [block], "stop_reason": stop, "stop_sequence": null, "usage": usage}).to_string();
+        return write!(w, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
+    }
+    write!(w, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n")?;
+    let mut ev = |name: &str, data: Value| write!(w, "event: {name}\ndata: {data}\n\n").and_then(|_| w.flush());
+    ev(
+        "message_start",
+        json!({"type": "message_start", "message": {"id": "msg_lab", "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": null, "stop_sequence": null, "usage": usage}}),
+    )?;
+    let (start, delta) = if block["type"] == "tool_use" {
+        (json!({"type": "tool_use", "id": block["id"], "name": "Bash", "input": {}}), json!({"type": "input_json_delta", "partial_json": block["input"].to_string()}))
+    } else {
+        (json!({"type": "text", "text": ""}), json!({"type": "text_delta", "text": block["text"]}))
+    };
+    ev("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": start}))?;
+    ev("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": delta}))?;
+    ev("content_block_stop", json!({"type": "content_block_stop", "index": 0}))?;
+    ev("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": null}, "usage": {"output_tokens": 10}}))?;
+    ev("message_stop", json!({"type": "message_stop"}))
+}
+
+// ---- the lab ----
+
+/// Claude Code to run: `LAB_CLAUDE`, else `claude` on the PATH, else `~/.local/bin/claude`.
+fn claude_bin() -> PathBuf {
+    if let Some(p) = std::env::var_os("LAB_CLAUDE") {
+        return p.into();
+    }
+    let on_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).map(|d| d.join("claude")).find(|p| p.is_file());
+    on_path
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/claude")).filter(|p| p.exists()))
+        .expect("Claude Code: set LAB_CLAUDE or put claude on the PATH")
+}
+
+fn tmux_bin() -> PathBuf {
+    ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"].iter().map(PathBuf::from).find(|p| p.exists()).expect("tmux")
+}
+
+struct Lab {
+    dir: PathBuf,
+    port: u16,
+    dinod: Option<Child>,
+}
+
+impl Lab {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from("/tmp").join(format!("dino-lifecycle-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["home/Library", "home/.claude", "dino", "bin", "work/proj", "work/other", "tmux"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let dir = dir.canonicalize().unwrap();
+        // Nothing started here registers with launchd.
+        std::fs::write(dir.join("home/Library/LaunchAgents"), "").unwrap();
+        std::fs::write(dir.join("home/.zshrc"), "").unwrap();
+        std::fs::write(dir.join("dino/settings.toml"), "[machine]\ncomputer_use = false\n").unwrap();
+        std::os::unix::fs::symlink(claude_bin(), dir.join("bin/claude")).unwrap();
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_dino"), dir.join("bin/dino")).unwrap();
+        // Claude set up, signed in with a placeholder, trusting the project folders.
+        let trusted = |p: &str| (dir.join(p).display().to_string(), json!({"hasTrustDialogAccepted": true, "hasCompletedProjectOnboarding": true}));
+        let projects: serde_json::Map<String, Value> = [trusted("work/proj"), trusted("work/other"), trusted("home")].into_iter().collect();
+        let config = json!({"hasCompletedOnboarding": true, "theme": "dark", "numStartups": 5, "autoUpdates": false, "bypassPermissionsModeAccepted": true, "lastOnboardingVersion": "2.1.357", "projects": projects});
+        std::fs::write(dir.join("home/.claude/.claude.json"), config.to_string()).unwrap();
+        std::fs::write(dir.join("home/.claude/settings.json"), r#"{"permissions": {"allow": ["Bash"]}, "skipDangerousModePermissionPrompt": true, "autoUpdates": false}"#).unwrap();
+        let mut lab = Lab { dir, port: fake_api(), dinod: None };
+        lab.start();
+        lab
+    }
+
+    fn proj(&self) -> String {
+        self.dir.join("work/proj").display().to_string()
+    }
+
+    fn env(&self, cmd: &mut Command) {
+        let d = &self.dir;
+        cmd.env_clear()
+            .env("HOME", d.join("home"))
+            .env("ZDOTDIR", d.join("home"))
+            .env("HISTFILE", "/dev/null")
+            .env("DINO_HOME", d.join("dino"))
+            .env("CLAUDE_CONFIG_DIR", d.join("home/.claude"))
+            .env("DINO_CLAUDE_ACCOUNT_STORE", "file")
+            .env("DINO_ANTHROPIC_UPSTREAM", format!("http://127.0.0.1:{}", self.port))
+            .env("ANTHROPIC_AUTH_TOKEN", "lab-not-a-key")
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .env("DISABLE_AUTOUPDATER", "1")
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", d.join("bin").display()))
+            .env("SHELL", "/bin/zsh")
+            .env("TERM", "xterm-256color")
+            .env("TMUX_TMPDIR", d.join("tmux"))
+            .current_dir(d.join("home"))
+            .stdin(Stdio::null());
+    }
+
+    fn dino(&self, args: &[&str]) -> std::process::Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dino"));
+        self.env(&mut c);
+        c.args(args).output().unwrap()
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.join("dino").join(ipc::SOCKET_NAME)
+    }
+
+    fn start(&mut self) {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dino"));
+        self.env(&mut c);
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("dinod.log")).unwrap();
+        c.arg("daemon").stdout(log.try_clone().unwrap()).stderr(log);
+        self.dinod = Some(c.spawn().unwrap());
+        wait(20, "dinod answering", || UnixStream::connect(self.socket()).is_ok().then_some(()));
+    }
+
+    /// `dino stop`: every session saved and stopped, for the next dinod to resume.
+    fn stop(&mut self) {
+        let out = self.dino(&["stop"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        if let Some(mut c) = self.dinod.take() {
+            let _ = c.wait();
+        }
+    }
+
+    /// dinod killed with SIGKILL; `everything`: what runs under it too, as at a reboot.
+    fn crash(&mut self, everything: bool) {
+        let mut c = self.dinod.take().expect("a dinod");
+        let kids = if everything { descendants(c.id()) } else { vec![] };
+        let _ = c.kill();
+        let _ = c.wait();
+        for k in kids {
+            // SAFETY: plain kill of a pid that was under this test's own dinod.
+            unsafe { libc::kill(k as i32, libc::SIGKILL) };
+        }
+    }
+
+    fn ask(&self, r: Value) -> Value {
+        let mut s = UnixStream::connect(self.socket()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        ipc::write_json(&mut s, &r).unwrap();
+        let (_, body) = ipc::read_frame(&mut s).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn sessions(&self) -> Vec<Value> {
+        self.ask(json!({"type": "state"}))["sessions"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn session(&self, id: &str) -> Value {
+        self.sessions().into_iter().find(|s| s["id"] == id).unwrap_or(Value::Null)
+    }
+
+    fn new_session(&self, launcher: &str, args: &[&str]) -> String {
+        let r = self.ask(json!({"type": "new", "launcher": launcher, "args": args, "cwd": self.proj(), "cols": 100, "rows": 30}));
+        r["id"].as_str().unwrap_or_else(|| panic!("no session: {r}")).to_string()
+    }
+
+    fn send(&self, id: &str, text: &str) {
+        let r = self.ask(json!({"type": "send_input", "id": id, "text": text, "submit": true}));
+        assert_eq!(r["type"], "ok", "{r}");
+    }
+
+    fn screen(&self, id: &str) -> String {
+        let t = self.ask(json!({"type": "read_session", "id": id, "lines": 60}));
+        t["text"].as_str().unwrap_or_default().rsplit("## Screen now").next().unwrap_or_default().to_string()
+    }
+
+    /// The last "pong <n>: <words>" on session `id`'s screen.
+    fn pong(&self, id: &str) -> Option<(u32, String)> {
+        let screen = self.screen(id);
+        let at = screen.rfind("pong ")?;
+        let (n, rest) = screen[at + 5..].split_once(": ")?;
+        Some((n.parse().ok()?, rest.lines().next().unwrap_or_default().trim().to_string()))
+    }
+
+    /// Say `text` in session `id` once its agent's prompt is up; the turn number it was answered as.
+    fn turn(&self, id: &str, text: &str) -> u32 {
+        wait(60, "the agent's prompt", || self.screen(id).contains('❯').then_some(()));
+        std::thread::sleep(Duration::from_secs(2));
+        self.send(id, text);
+        wait(60, &format!("an answer to {text:?}"), || self.pong(id).filter(|(_, w)| w.starts_with(text)).map(|(n, _)| n))
+    }
+
+    /// Claude processes of this lab alive now: pid → (conversation, status), from Claude's own files.
+    fn claudes(&self) -> Vec<(u32, String, String)> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(self.dir.join("home/.claude/sessions")).into_iter().flatten().flatten() {
+            let Some(v) = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
+            let pid = v["pid"].as_u64().unwrap_or(0) as u32;
+            // SAFETY: signal 0 only asks whether it's there.
+            if pid > 0 && unsafe { libc::kill(pid as i32, 0) } == 0 {
+                out.push((pid, v["sessionId"].as_str().unwrap_or_default().to_string(), v["status"].as_str().unwrap_or_default().to_string()));
+            }
+        }
+        out
+    }
+
+    fn on(&self, conversation: &str) -> Vec<u32> {
+        self.claudes().into_iter().filter(|c| c.1 == conversation).map(|c| c.0).collect()
+    }
+
+    fn tmux(&self, args: &[&str]) -> String {
+        let mut c = Command::new(tmux_bin());
+        // The lab's environment only: nothing of the test runner's (a token of its own) reaches it.
+        self.env(&mut c);
+        let out = c.arg("-S").arg(self.dir.join("tmux/lab.sock")).args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Claude in a terminal of its own outside dino (a tmux window), straight at the stand-in.
+    fn outside(&self, name: &str, args: &[&str]) {
+        let d = &self.dir;
+        let cmd = format!(
+            "env HOME={} CLAUDE_CONFIG_DIR={} ANTHROPIC_BASE_URL=http://127.0.0.1:{} ANTHROPIC_AUTH_TOKEN=lab-not-a-key CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 {} {}",
+            d.join("home").display(),
+            d.join("home/.claude").display(),
+            self.port,
+            d.join("bin/claude").display(),
+            args.join(" ")
+        );
+        let has = {
+            let mut c = Command::new(tmux_bin());
+            self.env(&mut c);
+            c.arg("-S").arg(d.join("tmux/lab.sock")).args(["has-session", "-t", "lab"]).output().is_ok_and(|o| o.status.success())
+        };
+        let proj = self.proj();
+        if has {
+            self.tmux(&["new-window", "-t", "lab", "-n", name, "-c", &proj, &cmd]);
+        } else {
+            self.tmux(&["new-session", "-d", "-s", "lab", "-x", "120", "-y", "40", "-n", name, "-c", &proj, &cmd]);
+        }
+        wait(60, "Claude outside", || self.outside_screen(name).contains('❯').then_some(()));
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    fn outside_screen(&self, name: &str) -> String {
+        self.tmux(&["capture-pane", "-p", "-t", &format!("lab:{name}")])
+    }
+
+    fn outside_say(&self, name: &str, text: &str) {
+        self.tmux(&["send-keys", "-t", &format!("lab:{name}"), "-l", text]);
+        std::thread::sleep(Duration::from_millis(300));
+        self.tmux(&["send-keys", "-t", &format!("lab:{name}"), "Enter"]);
+    }
+
+    /// A shell session with `line` typed at its prompt (a Claude started by hand, as fleet's was).
+    fn shell_with(&self, line: &str) -> String {
+        let id = self.new_session("shell", &[]);
+        wait(30, "the shell's prompt", || self.session(&id)["shell_cwd"].as_str().map(|_| ()));
+        std::thread::sleep(Duration::from_secs(1));
+        self.send(&id, line);
+        wait(60, "the Claude typed there", || self.session(&id)["inside"]["pid"].as_u64().map(|_| ()));
+        id
+    }
+
+    /// `dino mcp` as session `me`'s agent runs it: each call's text.
+    fn mcp(&self, me: &str, calls: &[(&str, Value)]) -> Vec<String> {
+        let mut input = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}}}).to_string() + "\n";
+        for (i, (name, args)) in calls.iter().enumerate() {
+            input += &(json!({"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": name, "arguments": args}}).to_string() + "\n");
+        }
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dino"));
+        self.env(&mut c);
+        let mut child = c.arg("mcp").env("DINO_SESSION", me).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let replies: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        (1..=calls.len())
+            .map(|i| {
+                let r = replies.iter().find(|r| r["id"] == i).cloned().unwrap_or(Value::Null);
+                let texts = r["result"]["content"].as_array().map(|c| c.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" "));
+                texts.unwrap_or_else(|| r["error"].to_string())
+            })
+            .collect()
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        if UnixStream::connect(self.socket()).is_ok() {
+            let _ = self.dino(&["stop"]);
+        }
+        if let Some(mut c) = self.dinod.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.tmux(&["kill-server"]);
+        for (pid, ..) in self.claudes() {
+            // SAFETY: a Claude of this lab's own config folder.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn descendants(pid: u32) -> Vec<u32> {
+    let out = Command::new("/bin/ps").args(["-axo", "pid=,ppid="]).output().unwrap();
+    let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+        })
+        .collect();
+    let (mut all, mut todo) = (vec![], vec![pid]);
+    while let Some(p) = todo.pop() {
+        for &(c, parent) in &pairs {
+            if parent == p {
+                all.push(c);
+                todo.push(c);
+            }
+        }
+    }
+    all
+}
+
+fn wait<T>(secs: u64, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let until = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(Instant::now() < until, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn within<T>(secs: u64, f: impl FnMut() -> Option<T>) -> Option<T> {
+    let until = Instant::now() + Duration::from_secs(secs);
+    let mut f = f;
+    loop {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        if Instant::now() > until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+// ---- what works today ----
+
+/// An agent dino started comes back on its own conversation, as the only Claude on it, whichever
+/// way dinod went away: `dino stop`, `dino restart` (the same process goes on), a crash, a reboot.
+#[test]
+#[ignore = "lifecycle-lab: needs Claude Code and tmux (run with --ignored)"]
+fn an_agent_dino_started_comes_back_on_its_conversation() {
+    let mut lab = Lab::new("agent");
+    let id = lab.new_session("claude", &[]);
+    assert_eq!(lab.turn(&id, "one"), 1);
+    let conversation = lab.session(&id)["conversation"].as_str().unwrap().to_string();
+
+    lab.stop();
+    lab.start();
+    assert_eq!(lab.turn(&id, "after stop"), 2);
+
+    let before = lab.on(&conversation);
+    let said = String::from_utf8_lossy(&lab.dino(&["restart"]).stdout).into_owned();
+    assert!(said.contains("kept running"), "{said}");
+    assert_eq!(lab.on(&conversation), before, "the same Claude, still running");
+    assert_eq!(lab.turn(&id, "after restart"), 3);
+
+    lab.crash(false);
+    lab.start();
+    assert_eq!(lab.turn(&id, "after crash"), 4);
+
+    lab.crash(true);
+    lab.start();
+    assert_eq!(lab.turn(&id, "after reboot"), 5);
+    assert_eq!(lab.session(&id)["conversation"], conversation.as_str());
+    assert_eq!(lab.on(&conversation).len(), 1);
+}
+
+/// A Claude typed into a dino shell comes back there, on its conversation, after dinod stops or
+/// crashes.
+#[test]
+#[ignore = "lifecycle-lab: needs Claude Code and tmux (run with --ignored)"]
+fn a_claude_typed_in_a_shell_comes_back_there_on_its_conversation() {
+    let mut lab = Lab::new("typed");
+    let sh = lab.shell_with("claude");
+    assert_eq!(lab.turn(&sh, "one"), 1);
+    let conversation = lab.session(&sh)["inside"]["session_id"].as_str().unwrap().to_string();
+    lab.stop();
+    lab.start();
+    wait(60, "it typed again", || lab.session(&sh)["inside"]["pid"].as_u64());
+    assert_eq!(lab.turn(&sh, "after stop"), 2);
+    lab.crash(false);
+    lab.start();
+    wait(60, "it typed again", || lab.session(&sh)["inside"]["pid"].as_u64());
+    assert_eq!(lab.turn(&sh, "after crash"), 3);
+    assert_eq!(lab.session(&sh)["conversation"], conversation.as_str());
+}
+
+// ---- what goes wrong today ----
+
+/// fleet's case: Claude typed into a dino shell is an agent like any other to the other agents:
+/// listed as Claude, and it takes their messages, as dino's MCP tools give them.
+#[test]
+#[ignore = "lifecycle-lab: a Claude typed in a shell is listed as \"(shell)\" and refused messages: \"is a shell: another session's agent can't type commands into it\""]
+fn a_claude_typed_in_a_shell_is_an_agent_to_the_other_agents() {
+    let lab = Lab::new("peers");
+    let peer = lab.new_session("claude", &[]);
+    let sh = lab.shell_with("claude");
+    lab.turn(&sh, "one");
+    let said = lab.mcp(&peer, &[("list_sessions", json!({})), ("send_message", json!({"session": sh, "text": "from a peer"}))]);
+    let line = said[0].lines().find(|l| l.starts_with(&format!("id {sh} "))).unwrap_or_default().to_string();
+    assert!(line.contains("(claude)"), "listed as an agent: {line}");
+    assert!(said[1].starts_with("Sent to session"), "messaged: {}", said[1]);
+    wait(60, "the message answered", || lab.pong(&sh).filter(|(_, w)| w.starts_with("from a peer")));
+}
+
+/// A session is found by the name the user gave it (the sidebar's), as by its own: "fleet".
+#[test]
+#[ignore = "lifecycle-lab: send_message and read_session look sessions up by dino's name (\"shell-10\") and id only, never the one the user gave it"]
+fn a_session_answers_to_the_name_the_user_gave_it() {
+    let lab = Lab::new("named");
+    let peer = lab.new_session("claude", &[]);
+    let other = lab.new_session("claude", &[]);
+    lab.turn(&other, "one");
+    assert_eq!(lab.ask(json!({"type": "rename", "id": other, "name": "fleet"}))["type"], "ok");
+    let said = lab.mcp(&peer, &[("read_session", json!({"session": "fleet"}))]);
+    assert!(!said[0].starts_with("no session"), "{}", said[0]);
+}
+
+/// Continue in dino, asked of the Claude typed in a dino shell (the one way to ask dino to make it
+/// a session of its own): its conversation is still running afterwards, in dino.
+#[test]
+#[ignore = "lifecycle-lab: Adopt of a shell's typed Claude restarts the SHELL with Claude's flags (\"zsh: no such option: permission_mode\"): the shell exits and nothing runs the conversation"]
+fn continuing_a_typed_claude_in_dino_keeps_its_conversation_running() {
+    let lab = Lab::new("adopt-typed");
+    let sh = lab.shell_with("claude --permission-mode bypassPermissions");
+    lab.turn(&sh, "one");
+    let s = lab.session(&sh);
+    let conversation = s["inside"]["session_id"].as_str().unwrap().to_string();
+    let r = lab.ask(json!({"type": "adopt", "session": s["inside"], "cwd": null}));
+    assert_eq!(r["type"], "created", "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    let running = within(30, || (lab.on(&conversation).len() == 1).then_some(()));
+    assert!(running.is_some(), "a Claude on its conversation: {:?}", lab.claudes());
+    assert_eq!(lab.session(&id)["exited"], false, "{}", lab.session(&id));
+    assert!(lab.turn(&id, "after the move") >= 2);
+}
+
+/// A conversation dino knows (its session ended) that runs outside dino now is never started a
+/// second time by dino: Resume says where it runs, or takes it over, and one Claude writes it.
+#[test]
+#[ignore = "lifecycle-lab: Resume starts a second Claude on a conversation already running in another terminal; both write the same transcript"]
+fn a_conversation_running_outside_is_never_started_twice() {
+    let lab = Lab::new("twice");
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let conversation = lab.session(&id)["conversation"].as_str().unwrap().to_string();
+    lab.send(&id, "/exit");
+    wait(30, "it ended", || (lab.session(&id)["exited"] == true).then_some(()));
+    lab.outside("out", &["--resume", &conversation]);
+    lab.outside_say("out", "outside");
+    wait(30, "the outside answer", || lab.outside_screen("out").contains("pong 2: outside").then_some(()));
+    let _ = lab.ask(json!({"type": "resume", "id": id}));
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(lab.on(&conversation).len() <= 1, "Claudes on {conversation}: {:?}", lab.claudes());
+}
+
+/// While dino has a conversation (its session ended, or running), a Claude on it in another
+/// terminal is shown: in On this Mac, or on dino's own session.
+#[test]
+#[ignore = "lifecycle-lab: a Claude running outside dino on a conversation dino knows is left out of On this Mac (\"dino's own conversations are listed as dino sessions already\") and dino's session says nothing of it"]
+fn a_conversation_dino_knows_running_elsewhere_is_shown() {
+    let lab = Lab::new("elsewhere");
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let conversation = lab.session(&id)["conversation"].as_str().unwrap().to_string();
+    lab.send(&id, "/exit");
+    wait(30, "it ended", || (lab.session(&id)["exited"] == true).then_some(()));
+    lab.outside("out", &["--resume", &conversation]);
+    std::thread::sleep(Duration::from_secs(5));
+    let found = lab.ask(json!({"type": "found", "cloud": false, "running_only": true}));
+    let listed = found["sessions"].as_array().into_iter().flatten().any(|f| f["session_id"] == conversation.as_str());
+    let said = lab.session(&id);
+    assert!(listed || said["running_elsewhere"].is_object(), "found: {found}\nsession: {said}");
+}
+
+/// A Claude busy outside dino (a long tool call) opens in dino now: its conversation shows in a
+/// session at once, rather than after its turn, up to 30 minutes later, or never for an agent
+/// that keeps working.
+#[test]
+#[ignore = "lifecycle-lab: Continue in dino on a busy Claude waits for its turn to end (up to 30 min, then fails); meanwhile dino has nothing of it to show"]
+fn a_busy_claude_outside_opens_in_dino_without_waiting_for_its_turn() {
+    let lab = Lab::new("busy-outside");
+    lab.outside("busy", &[]);
+    lab.outside_say("busy", "SLEEP 600");
+    let f = wait(60, "it found busy", || {
+        let found = lab.ask(json!({"type": "found", "cloud": false, "running_only": true}));
+        found["sessions"].as_array().into_iter().flatten().find(|f| f["status"] == "busy").cloned()
+    });
+    let lab_socket = lab.socket();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok(mut s) = UnixStream::connect(lab_socket) else { return };
+        let _ = ipc::write_json(&mut s, &json!({"type": "adopt", "session": f, "cwd": null}));
+        if let Ok((_, body)) = ipc::read_frame(&mut s) {
+            let _ = tx.send(serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null));
+        }
+    });
+    let r = rx.recv_timeout(Duration::from_secs(15));
+    let _ = lab.ask(json!({"type": "cancel_take_over", "id": lab.claudes().first().map(|c| c.1.clone()).unwrap_or_default()}));
+    let r = r.expect("Continue in dino answered within 15 s");
+    assert_eq!(r["type"], "created", "{r}");
+}
+
+/// A Claude typed in a shell that exits (/exit, or it crashed) leaves its conversation to come
+/// back to, as one dino started does: Resume (Enter in the pane) starts it there again.
+#[test]
+#[ignore = "lifecycle-lab: once a typed Claude exits, the shell forgets its conversation and Resume answers \"is still running\": there's no Resume for it anywhere"]
+fn a_typed_claude_that_exits_can_be_resumed() {
+    let lab = Lab::new("typed-exit");
+    let sh = lab.shell_with("claude");
+    lab.turn(&sh, "one");
+    let conversation = lab.session(&sh)["inside"]["session_id"].as_str().unwrap().to_string();
+    lab.send(&sh, "/exit");
+    wait(30, "back at the prompt", || lab.session(&sh)["inside"].is_null().then_some(()));
+    assert_eq!(lab.session(&sh)["conversation"], conversation.as_str(), "its conversation, kept");
+    let r = lab.ask(json!({"type": "resume", "id": sh}));
+    assert_eq!(r["type"], "ok", "{r}");
+    assert_eq!(lab.turn(&sh, "back"), 2);
+}
+
+/// dinod crashing (and launchd starting it again) doesn't end a turn under way: the agent goes
+/// on, as it does across `dino restart`.
+#[test]
+#[ignore = "lifecycle-lab: an agent's terminal ends with the dinod that owns it: a crash kills every agent mid-turn (the turn is lost; the next dinod resumes the conversation)"]
+fn a_dinod_crash_doesnt_end_the_turn_under_way() {
+    let mut lab = Lab::new("crash-turn");
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let conversation = lab.session(&id)["conversation"].as_str().unwrap().to_string();
+    lab.send(&id, "SLEEP 20");
+    wait(30, "it working", || (lab.session(&id)["activity"] == "working").then_some(()));
+    let before = lab.on(&conversation);
+    lab.crash(false);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(lab.on(&conversation), before, "the same Claude, still running");
+    lab.start();
+    wait(60, "the tool call finishing", || lab.screen(&id).contains("tool done").then_some(()));
+}
+
+/// A user's own `claude` (a function adding flags) typed again by dino after a restart runs as
+/// the user typed it: the flags it adds aren't added once more each time.
+#[test]
+#[ignore = "lifecycle-lab: dino re-types the flags it saw on the process, and the user's wrapper adds its own again: one more copy at each restart (Lars's shell 53 has two)"]
+fn flags_a_wrapper_adds_dont_pile_up_across_restarts() {
+    let mut lab = Lab::new("wrapper");
+    let wrapper = format!("claude() {{ ANTHROPIC_BASE_URL=http://127.0.0.1:{} command claude --allowed-tools Read \"$@\"; }}\n", lab.port);
+    std::fs::write(lab.dir.join("home/.zshrc"), wrapper).unwrap();
+    let sh = lab.shell_with("claude");
+    lab.turn(&sh, "one");
+    for _ in 0..2 {
+        lab.stop();
+        lab.start();
+        wait(60, "it typed again", || lab.session(&sh)["inside"]["pid"].as_u64());
+    }
+    let pid = lab.session(&sh)["inside"]["pid"].as_u64().unwrap();
+    let out = Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output().unwrap();
+    let line = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(line.matches("--allowed-tools").count(), 1, "{line}");
+}
+
+/// Keep as Terminal on a shell whose Claude runs keeps that Claude's conversation in the shell
+/// across dinod's restart, as the shell keeps everything else: only dino's following stops.
+#[test]
+#[ignore = "lifecycle-lab: Keep as Terminal forgets the running Claude at once; after dinod restarts, the shell is back empty and the conversation is gone from dino"]
+fn keep_as_terminal_doesnt_lose_the_claude_running_there() {
+    let mut lab = Lab::new("keep");
+    let sh = lab.shell_with("claude");
+    lab.turn(&sh, "one");
+    let conversation = lab.session(&sh)["inside"]["session_id"].as_str().unwrap().to_string();
+    assert_eq!(lab.ask(json!({"type": "keep_terminal", "id": sh, "on": true}))["type"], "ok");
+    // Some time later, as a user's next restart would be: dinod has looked at the shell again.
+    std::thread::sleep(Duration::from_secs(6));
+    lab.stop();
+    lab.start();
+    let back = within(40, || (lab.on(&conversation).len() == 1).then_some(()));
+    assert!(back.is_some(), "a Claude on {conversation} again: {:?}", lab.claudes());
+}
+
+/// One conversation runs in one session, however its Claude was started: a conversation dino's
+/// session runs, typed again in a shell, isn't run by both (and dinod's restart doesn't start both
+/// again); nor is an archived shell's, continued in another shell meanwhile, when it's unarchived.
+#[test]
+#[ignore = "lifecycle-lab: the one-conversation-one-session rule counts only sessions dino started (`holder`, `one_per_conversation`): a typed Claude on the same conversation makes two Claudes, and every restart starts both again"]
+fn one_conversation_runs_in_one_session_however_it_was_started() {
+    let mut lab = Lab::new("one");
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let conversation = lab.session(&id)["conversation"].as_str().unwrap().to_string();
+    let _sh = lab.shell_with(&format!("claude --resume {conversation}"));
+    std::thread::sleep(Duration::from_secs(5));
+    let now = lab.on(&conversation).len();
+    lab.stop();
+    lab.start();
+    std::thread::sleep(Duration::from_secs(15));
+    let after = lab.on(&conversation).len();
+    assert!(now <= 1 && after <= 1, "Claudes on {conversation}: {now} before dinod's restart, {after} after");
+}
+
+/// A Claude typed in a shell comes back after dinod restarts however long the shell takes to
+/// draw its prompt (a heavy .zshrc, or forty shells starting at once after an update).
+#[test]
+#[ignore = "lifecycle-lab: dino types a shell's Claude back only if the shell draws its prompt within 20 s (BACK_WITHIN); a slower one is left a plain shell, and Resume says \"shell is still running\""]
+fn a_typed_claude_comes_back_in_a_slow_shell() {
+    let mut lab = Lab::new("slow");
+    let sh = lab.shell_with("claude");
+    lab.turn(&sh, "one");
+    let conversation = lab.session(&sh)["inside"]["session_id"].as_str().unwrap().to_string();
+    std::fs::write(lab.dir.join("home/.zshrc"), "sleep 25\n").unwrap();
+    lab.stop();
+    lab.start();
+    let back = within(70, || (lab.on(&conversation).len() == 1).then_some(()));
+    assert!(back.is_some(), "a Claude on {conversation} again; the shell: {}", lab.session(&sh));
+}
