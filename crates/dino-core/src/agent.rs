@@ -972,6 +972,11 @@ mod tests {
         assert!(claude.at_prompt(&screen("❯\u{a0}", "⏵⏵ auto mode on (shift+tab to cycle)")));
         assert!(claude.at_prompt(&screen("❯ ", "⏸ manual mode on · ? for shortcuts")));
         assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt")), "working");
+        // Working in a narrow pane, its footer cut short or wrapped.
+        assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on · esc t…")), "cut short");
+        assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ accept edits on (shift…")), "cut short before it");
+        assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on · esc to\n  interrupt")), "wrapped");
+        assert!(claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on")), "narrow, between turns");
         assert!(!claude.at_prompt(&screen("❯ half a thought", "⏸ manual mode on · ? for shortcuts")), "typed into");
         assert!(!claude.at_prompt(&format!("{rule}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel")), "a dialog");
         assert!(!claude.at_prompt(" Claude in Chrome extension detected\n\n ❯ No, keep browser tools off\n   Yes, use my browser"));
