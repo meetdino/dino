@@ -94,19 +94,26 @@ pub(crate) fn cached(p: &Path, parse: fn(&Path) -> Meta) -> Meta {
 
 /// The whole lines in bytes `from..to` of `p`. A range starting mid-line drops that fragment.
 pub(crate) fn read_range(p: &Path, from: u64, to: u64) -> Option<String> {
+    read_lines(p, from, to).map(|(_, text)| text)
+}
+
+/// `read_range`, and where in the file what it read starts (after the fragment it dropped).
+pub(crate) fn read_lines(p: &Path, from: u64, to: u64) -> Option<(u64, String)> {
     let mut f = std::fs::File::open(p).ok()?;
     f.seek(SeekFrom::Start(from)).ok()?;
     let mut buf = vec![];
     f.take(to.saturating_sub(from)).read_to_end(&mut buf).ok()?;
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    // Counted in bytes, before any is read as text: where each line is stays exact.
+    let mut start = 0;
     if from > 0 {
-        text = text.split_once('\n').map_or(String::new(), |(_, rest)| rest.to_string());
+        start = buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1);
     }
+    let mut end = buf.len();
     if to < p.metadata().ok()?.len() {
         // Ends mid-line: drop the fragment.
-        text.truncate(text.rfind('\n').map_or(0, |i| i + 1));
+        end = buf[start..].iter().rposition(|&b| b == b'\n').map_or(start, |i| start + i + 1);
     }
-    Some(text)
+    Some((from + start as u64, String::from_utf8_lossy(&buf[start..end]).into_owned()))
 }
 
 /// The start and end of `p` (all of it when small), in file order.
@@ -586,10 +593,8 @@ pub fn conversation(agent: &str, session_id: &str, before: Option<u64>) -> Optio
 pub fn page(agent: &dyn crate::agent::Agent, path: &Path, before: Option<u64>) -> Option<Page> {
     let len = path.metadata().ok()?.len();
     let end = before.unwrap_or(len).min(len);
-    let start = end.saturating_sub(PAGE);
-    let text = read_range(path, start, end)?;
     // The fragment dropped at the start belongs to the page before.
-    let start = if start == 0 { 0 } else { end - text.len() as u64 };
+    let (start, text) = read_lines(path, end.saturating_sub(PAGE), end)?;
     let turns = agent.turns(&text, path, start);
     Some(Page { turns, start, path: Some(path.display().to_string()) })
 }
@@ -763,6 +768,29 @@ pub(crate) fn short(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page cut at both ends (a long file, read up to the middle of a line) still says where
+    /// each line is: from the bytes dropped at its start, not its length.
+    #[test]
+    fn a_page_cut_at_both_ends_says_where_its_lines_are() {
+        let dir = std::env::temp_dir().join(format!("dino-page-at-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.jsonl");
+        let line = |i: usize| format!(r#"{{"type":"user","message":{{"role":"user","content":"prompt {i} {}"}}}}"#, "x".repeat(200));
+        let text: String = (0..12_000).map(|i| line(i) + "\n").collect();
+        std::fs::write(&path, &text).unwrap();
+        let claude = crate::agent::agent("claude").unwrap();
+        let before = text.len() as u64 - 100;
+        let page = page(claude, &path, Some(before)).unwrap();
+        assert!(page.start > 0);
+        for t in &page.turns {
+            let at = t.at.unwrap() as usize;
+            let i: usize = t.text.split(' ').nth(1).unwrap().parse().unwrap();
+            assert_eq!(&text[at..at + line(i).len()], line(i), "{t:?}");
+        }
+        assert_eq!(page.start, page.turns[0].at.unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Each turn of a Claude page says where its line is in the file: which prompt it is, however
     /// the conversation grows (WhatsApp's receiver reads each prompt's answer by it).
