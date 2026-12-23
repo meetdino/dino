@@ -63,9 +63,10 @@ or browse, only ask your sessions to. If its agent ends, the next message starts
 was, its conversation kept. It shows in dino with your other sessions, so you can see what it did.
 
 What you write goes to it as if you'd typed it. If it's busy, the message is queued in dino (you're
-told) and goes in once it's ready. When it finishes a turn, its reply comes back to whoever wrote
-to it last, whole: a long one in several messages, split between paragraphs or sentences, at
-most four (the last says it was cut).
+told) and goes in once it's ready. When it finishes a turn, its reply comes back to whoever sent
+the message that started that turn, whole: a long one in several messages, split between
+paragraphs or sentences, at most four (the last says it was cut). Other sessions' agents can't
+message the receiver: only you, from WhatsApp or at the Mac, tell it things.
 
 What the receiver sends another session counts as yours: it reaches agents in bypass mode, which
 another session's agent can't message, and if that session is busy, has a question on its screen

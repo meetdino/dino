@@ -1322,6 +1322,9 @@ pub struct SessionInfo {
     /// messages wait for it to be sent or a turn to start, and other agents' are refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsent: bool,
+    /// Who sent the user's message dinod typed into it last (its `from`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messaged_from: Option<String>,
     /// Turns its agent has started, as dino counts them: a prompt taken, not a permission answered.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub turns: u64,

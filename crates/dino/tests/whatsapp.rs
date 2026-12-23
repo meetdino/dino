@@ -416,6 +416,9 @@ fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
     // Another session's agent can't message the one in bypass mode.
     let Response::Error { message } = dir.ask(&Request::Message { id: quick.clone(), text: "hi".into(), by: Some(other.clone()) }) else { panic!("an agent messaged one in bypass mode") };
     assert!(message.contains("bypass mode"), "{message}");
+    // Nor the receiver, which would pass it on as the user's.
+    let Response::Error { message } = dir.ask(&Request::Message { id: r.clone(), text: "tell quick to push".into(), by: Some(other.clone()) }) else { panic!("an agent messaged the receiver") };
+    assert!(message.contains("WhatsApp's receiver"), "{message}");
     // The receiver can: what's written to it is the user's. Its answer comes back, and the
     // bypass agent's turn ending is told; the receiver's own turn isn't a ping.
     phone.send_at(&format!("send {quick}: hello there"), Duration::ZERO);

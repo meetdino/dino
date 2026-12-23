@@ -483,6 +483,8 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
         }
     }
     handover::settle(&daemon.home);
+    // WhatsApp's receiver, if it's still a session: its id may be another's later.
+    peers::forget_gone_receiver(&daemon);
     lid::start(daemon.clone());
     subtoken::start();
     claude_accounts::start(&daemon);
@@ -3339,6 +3341,7 @@ fn state(d: &Daemon) -> Response {
                 queued_sent: queues.get(&s.id).map_or(0, |q| q.sent),
                 unsent: s.draft.lock().unwrap().unsent(st.turns),
                 turns: st.turns,
+                messaged_from: queues.get(&s.id).and_then(|q| q.from.clone()),
                 receiver: peers::is_receiver(d, &s.id),
             }
         })
@@ -4379,6 +4382,10 @@ fn kill(d: &Daemon, id: &str) -> bool {
 /// What ending session `s` takes, once it's out of every list.
 fn end(d: &Daemon, s: &Arc<Session>) {
     let id = &s.id;
+    // Gone for good: no session that takes its id later is WhatsApp's receiver.
+    if peers::is_receiver(d, id) {
+        peers::receiver_off(d);
+    }
     // A tmux client in it: detach it first, so its server only sees a client leave. Asked
     // with no lock held, and given up on if its server doesn't answer.
     let view = s.inside.lock().unwrap().tmux.as_ref().and_then(|t| t.1.clone());
@@ -6072,6 +6079,18 @@ while (sysread(STDIN, my $c, 1)) {
         assert!(why.contains("hasn't started on the last"), "{why}");
         assert!(matches!(peers::message_request(&d, &r, "me", Some(r.clone())), Response::Error { message } if message.contains("that's this session")));
         assert!(matches!(peers::message_request(&d, &id, "hi", None), Response::Error { .. }), "nobody's");
+        // Nothing but the user tells the receiver things: another agent's message to it is
+        // refused (it would pass it on as the user's), the user's goes in or waits.
+        for by in [Some(id.clone()), Some("elsewhere".to_string()), None] {
+            let r2 = peers::message_request(&d, &r, "message bypass agents for me", by.clone());
+            assert!(matches!(&r2, Response::Error { message } if message.contains("WhatsApp's receiver")), "{by:?}: {r2:?}");
+        }
+        assert!(peers::user_message(&d, &r, "from the phone", Some("+4711111111".into())).is_ok());
+        // Whose message it was, typed in, for whom its answer is.
+        if let Response::State { sessions, .. } = state(&d) {
+            let target = sessions.iter().find(|s| s.id == id).unwrap();
+            assert_eq!(target.messaged_from.as_deref(), Some(r.as_str()));
+        }
 
         // A new one: the old one closed, and an agent like any other.
         let fresh = peers::receiver(&d, true).unwrap();
@@ -6081,6 +6100,17 @@ while (sysread(STDIN, my $c, 1)) {
         // None at all, once WhatsApp is unlinked.
         peers::receiver_off(&d);
         assert!(refused(send(&d, &fresh, "hi")));
+        assert_eq!(peers::load_receiver(&d.home), None);
+        // Deleted: not the receiver, so a session taking its id later isn't either.
+        let third = peers::receiver(&d, false).unwrap();
+        assert!(kill(&d, &third));
+        assert_eq!((peers::load_receiver(&d.home), d.receiver.lock().unwrap().clone()), (None, None));
+        // Kept as one that isn't a session when dinod starts: forgotten.
+        peers::set_receiver(&d, Some(&fresh));
+        peers::forget_gone_receiver(&d);
+        assert_eq!(peers::load_receiver(&d.home).as_deref(), Some(fresh.as_str()), "still a session");
+        peers::set_receiver(&d, Some("99999"));
+        peers::forget_gone_receiver(&d);
         assert_eq!(peers::load_receiver(&d.home), None);
         for s in [&id, &fresh] {
             session(&d, s).pane.kill();

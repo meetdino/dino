@@ -221,7 +221,8 @@ pub(crate) struct Bot {
     held: HashMap<String, Instant>,
     /// The receiver, by id, as dinod last said.
     receiver: Option<String>,
-    /// Who last wrote to the receiver: its answers go to them (to everyone allowed, before anyone has).
+    /// Who last wrote to the receiver: its answer goes to them when dinod doesn't say whose
+    /// message started its turn (to everyone allowed, before anyone has).
     asker: Option<String>,
     /// The receiver's turn last answered, by its id and turn number: a turn's end seen twice
     /// (back to work after a permission) isn't answered twice.
@@ -322,13 +323,15 @@ impl Bot {
             let ended = matches!(now_is, Status::Done | Status::Idle) && self.turned.remove(&s.id);
             let asks = now_is == Status::NeedsYou && was.is_some_and(|w| w != Status::NeedsYou);
             if ended && self.receiver.as_deref() == Some(s.id.as_str()) {
-                // Its answer, whole, to whoever asked, once a turn: no ping about it.
+                // Its answer, whole, to whoever sent what started its turn, once a turn: no ping
+                // about it.
                 let turn = Some((s.id.clone(), s.turns));
+                let to = s.messaged_from.clone().filter(|f| f.starts_with('+')).or_else(|| self.asker.clone());
                 if self.answered != turn
                     && let Ok(text) = dino.reply(s)
                 {
                     for part in parts(&text) {
-                        out.push(match &self.asker {
+                        out.push(match &to {
                             Some(to) => Out::To(to.clone(), part),
                             None => Out::Ping(part),
                         });
@@ -385,6 +388,8 @@ impl Bot {
     pub(crate) fn on_down(&mut self) {
         self.up = false;
         self.turned.clear();
+        // dinod's turn counts may start again from 0.
+        self.answered = None;
     }
 
     /// whatspipe stopped passing on `number`'s messages: its WhatsApp identity changed (reinstalled,
@@ -968,6 +973,7 @@ mod tests {
             }
             let s = self.sessions.iter_mut().find(|s| s.id == id).unwrap();
             if s.activity.as_deref() == Some("done") && s.queued.is_empty() {
+                s.messaged_from = Some(from.into());
                 self.sent.push((id.into(), text.into()));
                 return Ok(None);
             }
@@ -1009,6 +1015,7 @@ mod tests {
             let s = &mut self.sessions[i];
             let q = s.queued.remove(0);
             s.queued_sent = q.n;
+            s.messaged_from = q.from;
             self.sent.push((s.id.clone(), q.text));
         }
 
@@ -1091,6 +1098,27 @@ mod tests {
         assert!(from(&mut bot, &mut fake, OTHER, "and now?", NOW_MS).is_empty());
         let long = format!("{}\n\n{}", "a".repeat(1000), "b".repeat(1000));
         assert_eq!(fake.answers(&mut bot, &long, t0), [Out::To(OTHER.into(), "a".repeat(1000)), Out::To(OTHER.into(), "b".repeat(1000))]);
+        // Two numbers writing: each answer goes to whoever sent what started its turn, as dinod
+        // says, not to whoever wrote last.
+        let at = fake.receiver_at();
+        assert!(from(&mut bot, &mut fake, ME, "first", NOW_MS).is_empty());
+        fake.sessions[at].activity = Some("working".into());
+        state(&mut bot, &mut fake, t0);
+        assert!(from(&mut bot, &mut fake, OTHER, "second", NOW_MS)[0] == Out::To(OTHER.into(), "Queued: claude-9 is working. The receiver gets it once it's ready.".into()));
+        fake.sessions[at].turns += 1;
+        fake.sessions[at].activity = Some("done".into());
+        fake.answer = "to the first".into();
+        assert_eq!(state(&mut bot, &mut fake, t0), [Out::To(ME.into(), "to the first".into())]);
+        fake.deliver(at);
+        assert_eq!(fake.answers(&mut bot, "to the second", t0), [Out::To(OTHER.into(), "to the second".into())]);
+        // dinod gone and back afresh: its turn counts start again, and an answer whose turn has a
+        // number answered before is still sent.
+        bot.on_down();
+        let turns = fake.sessions[at].turns;
+        fake.sessions[at].turns = turns - 1;
+        state(&mut bot, &mut fake, t0);
+        assert!(from(&mut bot, &mut fake, ME, "after", NOW_MS).is_empty());
+        assert_eq!(fake.answers(&mut bot, "after the restart", t0), [Out::To(ME.into(), "after the restart".into())], "turn {turns} again");
         // While it works, what's written waits in dinod.
         let at = fake.receiver_at();
         fake.sessions[at].activity = Some("working".into());

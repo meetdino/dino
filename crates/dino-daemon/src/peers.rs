@@ -102,6 +102,8 @@ pub(crate) fn status(d: &Daemon, s: &Session) -> String {
 pub(crate) fn message(d: &Daemon, id: &str, text: &str, by: Option<String>) -> anyhow::Result<()> {
     let s = find(d, id)?;
     anyhow::ensure!(by.as_deref() != Some(id), "that's this session; message another one");
+    // What it's told it passes on as the user's: only the user tells it things (WhatsApp, the Mac).
+    anyhow::ensure!(!is_receiver(d, id), "{} is WhatsApp's receiver, which takes messages only from the user", called(&s));
     check(d, &s, text, false)?;
     match not_ready(d, &s) {
         Some(NotReady::Busy(why)) => anyhow::bail!("{why}; message it once that's over"),
@@ -187,6 +189,9 @@ pub(crate) struct Queue {
     /// The last message typed in, until the agent is seen taking it: the next waits for that.
     #[serde(skip)]
     handed: Option<Handed>,
+    /// Who sent the last one typed in (its `from`): whom the turn it starts answers.
+    #[serde(default)]
+    pub(crate) from: Option<String>,
 }
 
 #[derive(Clone)]
@@ -220,8 +225,9 @@ fn save_queues(home: &Path, queues: &HashMap<String, Queue>) {
 }
 
 /// Type `text` into `s` and submit it, for the user, and wait for it to be taken.
-fn hand(d: &Daemon, s: &Session, q: &mut Queue, text: &str) {
+fn hand(d: &Daemon, s: &Session, q: &mut Queue, text: &str, from: Option<String>) {
     *s.messaged_by.lock().unwrap() = None;
+    q.from = from;
     send_input(s, text, true);
     let st = d.proxy.stats.session(&s.id);
     q.handed = Some(Handed { at: Instant::now(), requests: st.requests, turns: st.turns });
@@ -255,7 +261,8 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
         n => Some(format!("{n} messages before it wait too")),
     };
     let Some(why) = why else {
-        hand(d, &s, q, text);
+        hand(d, &s, q, text, from);
+        save_queues(&d.home, &queues);
         return Ok(None);
     };
     let n = q.last.max(q.sent) + 1;
@@ -292,7 +299,7 @@ pub(crate) fn deliver(d: &Daemon) {
             continue;
         }
         let m = q.items.pop_front().unwrap();
-        hand(d, s, q, &m.text);
+        hand(d, s, q, &m.text, m.from);
         q.sent = m.n;
         changed = true;
     }
@@ -559,6 +566,15 @@ pub(crate) fn receiver_off(d: &Daemon) {
     set_receiver(d, None);
 }
 
+/// As dinod starts, its sessions back: a receiver kept that isn't one of them is gone (deleted
+/// while no dinod ran, or never started), and its id may be the next session's.
+pub(crate) fn forget_gone_receiver(d: &Daemon) {
+    let Some(id) = d.receiver.lock().unwrap().clone() else { return };
+    if find(d, &id).is_err() {
+        receiver_off(d);
+    }
+}
+
 /// WhatsApp's receiver: the one kept, its agent started again if it ended; else (or with `new`, the
 /// old one closed) Claude in `whatsapp/receiver`, told its job there, the folder trusted so it
 /// doesn't ask (nobody is at the Mac to answer). Its tools are dino's and no others: none of
@@ -584,7 +600,14 @@ pub(crate) fn receiver(d: &Daemon, new: bool) -> anyhow::Result<String> {
     }
     let controls = dino_core::controls::Controls { mode: Some("ask".into()), ..Default::default() };
     let args = ["--strict-mcp-config", "--tools", ""].map(String::from).to_vec();
-    let id = spawn(d, Launch { receiver: true, controls, ..Launch::new(&l.short, args, Some(dir.display().to_string())) })?;
+    let id = match spawn(d, Launch { receiver: true, controls, ..Launch::new(&l.short, args, Some(dir.display().to_string())) }) {
+        Ok(id) => id,
+        Err(e) => {
+            // Its id, taken as it started, isn't left as the receiver's.
+            receiver_off(d);
+            return Err(e);
+        }
+    };
     *find(d, &id)?.label.lock().unwrap() = Some("whatsapp".into());
     save(d);
     Ok(id)
