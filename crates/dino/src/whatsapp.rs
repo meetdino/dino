@@ -1,12 +1,15 @@
-//! `dino whatsapp`: check on your agents and message them from WhatsApp, where a plane's free
-//! Wi-Fi lets nothing else through.
+//! `dino whatsapp`: talk to your agents from WhatsApp, where a plane's free Wi-Fi lets nothing else
+//! through.
 //!
 //! WhatsApp itself is `whatspipe`, a program of its own (GPL, so never linked into dino): it links a
 //! WhatsApp account, a spare number kept for this, and turns it into JSON lines on its stdin and
 //! stdout, passing on only messages from the numbers it allows. `dino whatsapp run` runs it and
-//! answers those messages from dinod's sessions; the other commands are whatspipe's own, run on
-//! dino's folder for it (`$DINO_HOME/whatsapp`). Messages that wait for an agent's turn to end
-//! wait in dinod (`Request::UserMessage`), so they outlive this.
+//! passes those messages to one Claude session dinod keeps for it, the receiver
+//! (`Request::Receiver`), and the receiver's answers back; the receiver checks on and messages the
+//! other sessions with dino's tools. A few commands starting with `/` are the bot's own, and it
+//! says itself when another session is done or needs you. The other subcommands are whatspipe's own,
+//! run on dino's folder for it (`$DINO_HOME/whatsapp`). Messages that wait for an agent's turn to
+//! end wait in dinod (`Request::UserMessage`), so they outlive this.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -24,17 +27,18 @@ use crate::mcp::{self, Match};
 
 pub const USAGE: &str = "Usage: dino whatsapp link | allow <number> | disallow <number> | allowed | unlink | run
 
-Check on your agents and message them from WhatsApp, through a spare number linked to dino.
+Talk to your agents from WhatsApp, through a spare number linked to dino.
 
   link               link the spare number: scan the code with its phone (WhatsApp → Linked devices)
   allow <number>     let that number use it, in international form (+4712345678): your own
   disallow <number>  stop letting it
   allowed            list the numbers allowed
   unlink             unlink the spare number from dino
-  run                answer the allowed numbers, and tell them when an agent is done or needs
-                     them, until stopped (Ctrl-C)
+  run                pass the allowed numbers' messages to the receiver, a Claude session that
+                     checks on and messages your other sessions, and tell them when one is done
+                     or needs them, until stopped (Ctrl-C)
 
-On WhatsApp, send `help` for what it answers. It needs whatspipe (`go install
+On WhatsApp, send `/help` for what it answers. It needs whatspipe (`go install
 github.com/larstalian/whatspipe@latest`, or DINO_WHATSPIPE set to where it is). What to know before
 using it: https://github.com/meetdino/dino/blob/main/docs/whatsapp.md";
 
@@ -42,34 +46,35 @@ const INSTALL: &str = "dino whatsapp needs whatspipe, a separate program that co
   go install github.com/larstalian/whatspipe@latest
 or set DINO_WHATSPIPE to where it is.";
 
-/// What the bot answers `help` with.
-const HELP: &str = "dino, on WhatsApp:
-? — your sessions: waiting on you, working, idle
-<name> — its latest reply (its first letters do)
-<name>: <text> — send it that, now or once it's ready (its whole name or id)
-cancel <name> — drop what's waiting to be sent to it
-new <agent> <folder>: <prompt> — start an agent there
-mute / unmute — messages when one is done or needs you";
+/// What the bot answers `/help` with.
+const HELP: &str = "dino, on WhatsApp: anything you write goes to the receiver, a Claude session that checks on, messages and starts your other sessions, and answers here.
+/status — your sessions: waiting on you, working, idle
+/cancel <name> — drop what's waiting to be sent to it
+/mute, /unmute — messages when one is done or needs you
+/receiver new — a fresh receiver, its conversation forgotten";
 
 /// A message older than this when it arrives isn't carried out: it was meant for then.
 const LATE_MS: i64 = 10 * 60 * 1000;
 /// At most one message about a session this often; one held back goes out when it's up.
 const PING_GAP: Duration = Duration::from_secs(60);
-/// Characters of an agent's reply sent, the end of it.
+/// Characters of an agent's reply in a ping, the end of it.
 const REPLY_CHARS: usize = 1500;
-/// Sessions `?` lists.
+/// The receiver's answer goes in messages of up to this many characters, at most this many.
+const PART: usize = 1500;
+const PARTS: usize = 4;
+/// Sessions `/status` lists.
 const LIST_MAX: usize = 40;
-/// Reading a session: its name's first letters do. Sending to one or dropping what waits for it:
-/// only its whole name, so a message never goes to another whose name starts the same (the one
-/// meant may be gone).
-const READ: Match = Match { labels: true, prefixes: true };
-const SEND: Match = Match { labels: true, prefixes: false };
 
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("run") => serve(),
         Some("link" | "allow" | "disallow" | "allowed" | "unlink") => {
             let status = Command::new(whatspipe()?).arg("--dir").arg(dir()).args(args).status()?;
+            // Unlinked: the receiver speaks for nobody any more (if dinod is running; it's told
+            // again when the bot sees the unlink).
+            if status.success() && args[0] == "unlink" {
+                let _ = Dinod::default().ask(&Request::ReceiverOff);
+            }
             std::process::exit(status.code().unwrap_or(1));
         }
         _ => anyhow::bail!("{USAGE}"),
@@ -103,51 +108,36 @@ fn is_executable(p: &Path) -> bool {
 
 // ---- What the bot says and does, apart from WhatsApp and dinod. ----
 
-/// What a message asks.
+/// What a message asks: anything not starting with `/` is for the receiver.
 #[derive(Debug, PartialEq)]
 enum Ask<'a> {
     Nothing,
-    List,
+    Say(&'a str),
+    Status,
     Help,
     Mute,
     Unmute,
-    Read(&'a str),
-    Send(&'a str, &'a str),
     Cancel(&'a str),
-    New {
-        agent: &'a str,
-        folder: &'a str,
-        prompt: &'a str,
-    },
-    /// `new` without all it needs.
-    NewUsage,
+    NewReceiver,
+    Unknown(&'a str),
 }
 
 fn parse(text: &str) -> Ask<'_> {
     let t = text.trim();
-    match t.to_lowercase().as_str() {
-        "" => return Ask::Nothing,
-        "?" | "ls" | "status" => return Ask::List,
-        "help" | "/help" | "h" => return Ask::Help,
-        "mute" => return Ask::Mute,
-        "unmute" => return Ask::Unmute,
-        _ => {}
+    if t.is_empty() {
+        return Ask::Nothing;
     }
-    let word = |w: &str| t.split_once(char::is_whitespace).filter(|(first, _)| first.eq_ignore_ascii_case(w)).map(|(_, rest)| rest.trim());
-    if let Some(name) = word("cancel").filter(|n| !n.contains(':') && !n.is_empty()) {
-        return Ask::Cancel(name);
+    let Some(command) = t.strip_prefix('/') else { return Ask::Say(t) };
+    let (word, rest) = command.split_once(char::is_whitespace).map_or((command, ""), |(w, r)| (w, r.trim()));
+    match (word.to_lowercase().as_str(), rest.to_lowercase().as_str()) {
+        ("status" | "ls" | "?", "") => Ask::Status,
+        ("help" | "h", _) => Ask::Help,
+        ("mute", "") => Ask::Mute,
+        ("unmute", "") => Ask::Unmute,
+        ("cancel", r) if !r.is_empty() => Ask::Cancel(rest),
+        ("receiver", "new") => Ask::NewReceiver,
+        _ => Ask::Unknown(t),
     }
-    let Some((head, body)) = t.split_once(':') else { return Ask::Read(t) };
-    let (head, body) = (head.trim(), body.trim());
-    if let Some((first, rest)) = head.split_once(char::is_whitespace)
-        && first.eq_ignore_ascii_case("new")
-    {
-        return match rest.trim().split_once(char::is_whitespace) {
-            Some((agent, folder)) if !body.is_empty() => Ask::New { agent, folder: folder.trim(), prompt: body },
-            _ => Ask::NewUsage,
-        };
-    }
-    if body.is_empty() { Ask::Read(head) } else { Ask::Send(head, body) }
 }
 
 /// A message from WhatsApp, as whatspipe passes it on.
@@ -194,15 +184,17 @@ pub(crate) enum Error {
 /// What the bot needs from dinod.
 pub(crate) trait Dino {
     fn sessions(&mut self) -> Result<Vec<SessionInfo>, Error>;
-    /// Its agent's latest reply, or the bottom of its screen.
+    /// The end of its agent's latest reply, or of its screen: for a ping.
     fn latest(&mut self, s: &SessionInfo) -> Result<String, Error>;
+    /// Its agent's latest reply, whole: the receiver's answer.
+    fn reply(&mut self, s: &SessionInfo) -> Result<String, Error>;
     /// Type `text` into it and submit it, from the user `from`: `None` when it went in now, else
     /// queued in dinod, and why it waits.
     fn message(&mut self, id: &str, text: &str, from: &str) -> Result<Option<(Queued, String)>, Error>;
     /// Drop what's queued for it: how many, and the number of the last queued by then.
     fn cancel(&mut self, id: &str) -> Result<(usize, u64), Error>;
-    /// Start `agent` in `folder` with its first message; its id.
-    fn start(&mut self, agent: &str, folder: &str, prompt: &str) -> Result<String, Error>;
+    /// The receiver, started (again) if need be, or a new one: its id.
+    fn receiver(&mut self, new: bool) -> Result<String, Error>;
 }
 
 #[derive(Default)]
@@ -226,6 +218,12 @@ pub(crate) struct Bot {
     pinged: HashMap<String, Instant>,
     /// Pings held back by `PING_GAP`, and when they may go.
     held: HashMap<String, Instant>,
+    /// The receiver, by id, as dinod last said.
+    receiver: Option<String>,
+    /// Who last wrote to the receiver: its answers go to them (to everyone allowed, before anyone has).
+    asker: Option<String>,
+    /// The receiver's answer last sent, not sent again for a turn that said nothing new.
+    answered: Option<String>,
 }
 
 impl Bot {
@@ -236,7 +234,6 @@ impl Bot {
             return reply("dino reads text only: send that again without the picture or file.".into());
         }
         let late = m.time_ms.map(|t| now_ms - t).filter(|&ago| ago > LATE_MS);
-        let late_reply = |ago: i64| reply(format!("That arrived {} minutes after you sent it, so it wasn't carried out. Send it again if you still want it.", ago / 60_000));
         let said = |e: Error| match e {
             Error::Down => "dino isn't running.".to_string(),
             Error::Said(why) => format!("dino said: {why}"),
@@ -244,30 +241,23 @@ impl Bot {
         match parse(&m.text) {
             Ask::Nothing => vec![],
             Ask::Help => reply(HELP.into()),
-            Ask::NewUsage => reply("To start one: new <agent> <folder>: <what to do>, like new claude ~/code/app: fix the login".into()),
+            Ask::Unknown(what) => reply(format!("There's no {what}: /help lists what there is. Anything not starting with / goes to the receiver.")),
             Ask::Mute => {
                 self.muted = true;
                 self.held.clear();
-                reply("Muted: no messages when sessions are done or need you, until you send unmute.".into())
+                reply("Muted: no messages when sessions are done or need you, until you send /unmute. The receiver still answers.".into())
             }
             Ask::Unmute => {
                 self.muted = false;
                 reply("Unmuted: I'll message you when a session is done or needs you.".into())
             }
-            Ask::List => reply(dino.sessions().map_or_else(said, |s| list(&s))),
-            Ask::Read(key) => reply(match dino.sessions() {
-                Err(e) => said(e),
-                Ok(sessions) => match which(&sessions, key, READ) {
-                    Err(no) => no,
-                    Ok(s) => match dino.latest(s) {
-                        Ok(text) => format!("{}\n\n{text}", line(s)),
-                        Err(e) => format!("{}\n\n{}", line(s), said(e)),
-                    },
-                },
-            }),
+            Ask::Status => reply(dino.sessions().map_or_else(said, |s| list(&s))),
+            Ask::Say(..) | Ask::Cancel(..) | Ask::NewReceiver if late.is_some() => {
+                reply(format!("That arrived {} minutes after you sent it, so it wasn't carried out. Send it again if you still want it.", late.unwrap_or_default() / 60_000))
+            }
             Ask::Cancel(key) => reply(match dino.sessions() {
                 Err(e) => said(e),
-                Ok(sessions) => match which(&sessions, key, SEND) {
+                Ok(sessions) => match which(&sessions, key) {
                     Err(no) => no,
                     Ok(s) => match dino.cancel(&s.id) {
                         Err(e) => said(e),
@@ -283,56 +273,41 @@ impl Bot {
                     },
                 },
             }),
-            Ask::Send(..) | Ask::New { .. } if late.is_some() => late_reply(late.unwrap_or_default()),
-            Ask::Send(key, text) => reply(match dino.sessions() {
-                Err(e) => said(e),
-                Ok(sessions) => match which(&sessions, key, SEND) {
-                    Err(no) => no,
-                    Ok(s) => self.send(s, text, &m.from, dino),
-                },
-            }),
-            Ask::New { agent, folder, prompt } => {
-                if agent.eq_ignore_ascii_case("shell") {
-                    return reply("dino whatsapp starts agents, not shells.".into());
+            Ask::NewReceiver => reply(match dino.receiver(true) {
+                Ok(id) => {
+                    self.receiver = Some(id);
+                    self.answered = None;
+                    "Started a new receiver: it remembers nothing of the last one's conversation.".into()
                 }
-                reply(match dino.start(&agent.to_lowercase(), &expand(folder), prompt) {
-                    Err(e) => format!("Not started. {}", said(e)),
-                    Ok(id) => {
-                        let name = dino.sessions().ok().and_then(|all| all.into_iter().find(|s| s.id == id)).map_or(id, |s| shown(&s).to_string());
-                        format!("Started {name}.{}", self.promise())
-                    }
-                })
+                Err(e) => format!("No new receiver. {}", said(e)),
+            }),
+            Ask::Say(text) => {
+                let id = match dino.receiver(false) {
+                    Ok(id) => id,
+                    Err(e) => return reply(format!("Not sent. {}", said(e))),
+                };
+                self.receiver = Some(id.clone());
+                self.asker = Some(m.from.clone());
+                match dino.message(&id, text, &m.from) {
+                    // Its answer is the reply.
+                    Ok(None) => vec![],
+                    Ok(Some((_, why))) => reply(format!("Queued: {why}. The receiver gets it once it's ready.")),
+                    Err(Error::Down) => reply("dino isn't running.".into()),
+                    Err(Error::Said(why)) => reply(format!("Not sent: {why}")),
+                }
             }
         }
     }
 
-    /// Send `text` to `s`: dinod types it in now, or once it's ready for it.
-    fn send(&mut self, s: &SessionInfo, text: &str, from: &str, dino: &mut dyn Dino) -> String {
-        let name = shown(s);
-        if s.agent_id == "shell" {
-            return format!("{name} is a shell: dino whatsapp only messages agents.");
-        }
-        if s.exited {
-            return format!("{name} has exited: not sent.");
-        }
-        match dino.message(&s.id, text, from) {
-            Ok(None) => format!("Sent to {name}.{}", self.promise()),
-            Ok(Some((_, why))) => format!("Queued: {why}. I'll send it once {name} is ready, and tell you."),
-            Err(Error::Down) => "dino isn't running.".into(),
-            Err(Error::Said(why)) => format!("Not sent: {why}"),
-        }
-    }
-
-    /// What's said once a session is on something: that it'll be told when it's done, unless muted.
-    fn promise(&self) -> &'static str {
-        if self.muted { "" } else { " I'll message you when it's done." }
-    }
-
-    /// dinod's sessions now: pings for what changed, and word of queued messages that went in.
+    /// dinod's sessions now: the receiver's answers, pings for what changed in the others, and word
+    /// of queued messages that went in.
     pub(crate) fn on_state(&mut self, sessions: Vec<SessionInfo>, now: Instant, now_ms: i64, dino: &mut dyn Dino) -> Vec<Out> {
         let mut out = vec![];
         let first = !self.up;
         self.up = true;
+        if let Some(r) = sessions.iter().find(|s| s.receiver) {
+            self.receiver = Some(r.id.clone());
+        }
         for s in &sessions {
             let now_is = Status::of(s);
             let was = self.seen.insert(s.id.clone(), now_is);
@@ -344,7 +319,21 @@ impl Bot {
             }
             let ended = matches!(now_is, Status::Done | Status::Idle) && self.turned.remove(&s.id);
             let asks = now_is == Status::NeedsYou && was.is_some_and(|w| w != Status::NeedsYou);
-            if ended || asks {
+            if ended && self.receiver.as_deref() == Some(s.id.as_str()) {
+                // Its answer, whole, to whoever asked: no ping about it.
+                if let Ok(text) = dino.reply(s)
+                    && !text.trim().is_empty()
+                    && self.answered.as_deref() != Some(text.as_str())
+                {
+                    for part in parts(&text) {
+                        out.push(match &self.asker {
+                            Some(to) => Out::To(to.clone(), part),
+                            None => Out::Ping(part),
+                        });
+                    }
+                    self.answered = Some(text);
+                }
+            } else if ended || asks {
                 self.ping(s, now, &mut out, dino);
             }
         }
@@ -361,14 +350,27 @@ impl Bot {
                 if !sent && q.n <= dropped {
                     continue;
                 }
-                let Some(to) = q.from.clone() else { continue };
+                let mine = self.receiver.as_deref() == Some(id.as_str());
+                // Sent to the receiver: its answer says so.
+                if sent && mine {
+                    continue;
+                }
+                // From a number, to it; one the receiver relayed (from it), to whoever last wrote to it.
+                let to = match q.from.as_deref() {
+                    Some(n) if n.starts_with('+') => Some(n.to_string()),
+                    Some(r) if self.receiver.as_deref() == Some(r) => self.asker.clone(),
+                    _ => continue,
+                };
                 let text = match s {
                     Some(s) if s.queued_sent >= q.n => format!("Sent to {name} now ({}): {}", waited(now_ms, q.at), snippet(&q.text)),
                     Some(s) if s.exited => format!("{name} ended, so this wasn't sent: {}", snippet(&q.text)),
                     Some(_) => format!("This was dropped before it went to {name}: {}", snippet(&q.text)),
                     None => format!("{name} is gone, so this wasn't sent: {}", snippet(&q.text)),
                 };
-                out.push(Out::To(to, text));
+                out.push(match to {
+                    Some(n) => Out::To(n, text),
+                    None => Out::Ping(text),
+                });
             }
         }
         self.cancelled.retain(|id, _| sessions.iter().any(|s| &s.id == id));
@@ -431,6 +433,28 @@ impl Bot {
     }
 }
 
+/// A reply in WhatsApp messages: whole, in parts of up to `PART` characters split where a
+/// paragraph, line, sentence or word ends, at most `PARTS` of them (the last then says it's cut).
+fn parts(text: &str) -> Vec<String> {
+    let mut rest = text.trim();
+    let mut out = vec![];
+    while !rest.is_empty() {
+        let Some((limit, _)) = rest.char_indices().nth(PART) else {
+            out.push(rest.to_string());
+            break;
+        };
+        if out.len() + 1 == PARTS {
+            out.push(format!("{}…\n(cut: the rest is in the whatsapp session on the Mac)", cut(rest, PART - 60).trim_end_matches('…')));
+            break;
+        }
+        let head = &rest[..limit];
+        let at = [head.rfind("\n\n"), head.rfind('\n'), head.rfind(". ").map(|i| i + 1), head.rfind(' ')].into_iter().flatten().find(|&i| i > limit / 2).unwrap_or(limit);
+        out.push(rest[..at].trim_end().to_string());
+        rest = rest[at..].trim_start();
+    }
+    out
+}
+
 /// How long a message waited, from `at` (ms) to `now_ms`.
 fn waited(now_ms: i64, at: u64) -> String {
     match (now_ms - at as i64).max(0) / 60_000 {
@@ -448,19 +472,20 @@ fn about(s: &SessionInfo, dino: &mut dyn Dino) -> String {
     }
 }
 
-/// The session `key` names, as `how` matches, or what to say instead.
-fn which<'a>(sessions: &'a [SessionInfo], key: &str, how: Match) -> Result<&'a SessionInfo, String> {
-    mcp::pick(sessions, key, how).map_err(|many| {
+/// The session `key` names in full (by name or id), or what to say instead: never another whose
+/// name starts the same (the one meant may be gone).
+fn which<'a>(sessions: &'a [SessionInfo], key: &str) -> Result<&'a SessionInfo, String> {
+    mcp::pick(sessions, key, Match { labels: true, prefixes: false }).map_err(|many| {
         if !many.is_empty() {
             let names: Vec<String> = many.iter().map(|s| if many.iter().filter(|o| shown(o) == shown(s)).count() > 1 { format!("{} ({})", shown(s), s.id) } else { shown(s).to_string() }).collect();
             return format!("{key:?} could be {}. Which one?", names.join(", "));
         }
-        if how.prefixes || sessions.is_empty() {
-            return format!("No session {key:?}. Send ? for the list.");
+        if sessions.is_empty() {
+            return format!("No session {key:?}.");
         }
         let mut names: Vec<&str> = sessions.iter().map(shown).collect();
         names.truncate(LIST_MAX);
-        format!("No session {key:?}, so nothing was sent. Sessions: {}.", names.join(", "))
+        format!("No session {key:?}. Sessions: {}.", names.join(", "))
     })
 }
 
@@ -527,17 +552,6 @@ fn snippet(text: &str) -> String {
     format!("\"{}\"", cut(text, 60))
 }
 
-/// `~` and a folder relative to home, as typed on a phone.
-fn expand(folder: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    match folder {
-        "~" => home,
-        f if f.starts_with("~/") => format!("{home}{}", &f[1..]),
-        f if f.starts_with('/') => f.to_string(),
-        f => format!("{home}/{f}"),
-    }
-}
-
 /// The numbers in what `whatspipe allowed` prints.
 fn numbers(text: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
@@ -590,13 +604,8 @@ impl Dino for Dinod {
     }
 
     fn latest(&mut self, s: &SessionInfo) -> Result<String, Error> {
-        // Its conversation, when dinod can read it on this Mac.
-        let agent = s.inside.as_ref().map_or(s.agent_id.clone(), |f| f.agent.clone());
-        if let Some(conversation) = s.conversation.clone().filter(|c| !c.is_empty() && s.host.is_none())
-            && let Ok(Response::Conversation { page }) = self.ask(&Request::Conversation { agent, session_id: conversation, before: None })
-            && let Some(t) = page.turns.iter().rev().find(|t| t.role == "assistant" && !t.text.trim().is_empty())
-        {
-            return Ok(last(&t.text, REPLY_CHARS));
+        if let Some(text) = self.said(s) {
+            return Ok(last(&text, REPLY_CHARS));
         }
         match self.ask(&Request::ReadSession { id: s.id.clone(), lines: Some(40) })? {
             Response::Text { text } => {
@@ -605,6 +614,13 @@ impl Dino for Dinod {
                 Ok(last(&screen.join("\n"), REPLY_CHARS))
             }
             _ => Err(unexpected()),
+        }
+    }
+
+    fn reply(&mut self, s: &SessionInfo) -> Result<String, Error> {
+        match self.said(s) {
+            Some(text) => Ok(text),
+            None => self.latest(s),
         }
     }
 
@@ -623,12 +639,21 @@ impl Dino for Dinod {
         }
     }
 
-    fn start(&mut self, agent: &str, folder: &str, prompt: &str) -> Result<String, Error> {
-        let req = Request::Start { launcher: agent.into(), cwd: Some(folder.into()), prompt: Some(prompt.into()), worktree: false, by: None };
-        match self.ask(&req)? {
+    fn receiver(&mut self, new: bool) -> Result<String, Error> {
+        match self.ask(&Request::Receiver { new })? {
             Response::Created { id } => Ok(id),
             _ => Err(unexpected()),
         }
+    }
+}
+
+impl Dinod {
+    /// Its agent's latest reply, from its conversation, when dinod can read it on this Mac.
+    fn said(&mut self, s: &SessionInfo) -> Option<String> {
+        let agent = s.inside.as_ref().map_or(s.agent_id.clone(), |f| f.agent.clone());
+        let conversation = s.conversation.clone().filter(|c| !c.is_empty() && s.host.is_none())?;
+        let Ok(Response::Conversation { page }) = self.ask(&Request::Conversation { agent, session_id: conversation, before: None }) else { return None };
+        page.turns.iter().rev().find(|t| t.role == "assistant" && !t.text.trim().is_empty()).map(|t| t.text.trim().to_string())
     }
 }
 
@@ -694,6 +719,12 @@ fn serve() -> anyhow::Result<()> {
     }
     let mut bot = Bot::default();
     let mut dino = Dinod::default();
+    // Ready before the first message, if dinod is running; else the first message starts it.
+    match dino.receiver(false) {
+        Ok(id) => println!("The receiver is session {id} (named whatsapp)."),
+        Err(Error::Down) => println!("dinod isn't running: the receiver starts with the first message once it is."),
+        Err(Error::Said(why)) => eprintln!("dino whatsapp: no receiver yet: {why}"),
+    }
     let mut backoff = Duration::from_secs(1);
     let mut sent = 0u64;
     let now_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
@@ -803,6 +834,8 @@ fn serve() -> anyhow::Result<()> {
         drop(stdin);
         let code = child.wait()?.code();
         if unlinked || code == Some(3) {
+            // Its messages are an agent's again: nobody's at the phone end to speak for.
+            let _ = dino.ask(&Request::ReceiverOff);
             anyhow::bail!("WhatsApp unlinked dino (from the phone, or it logged dino out). `dino whatsapp link` links it again.");
         }
         if code == Some(2) {
@@ -831,23 +864,24 @@ mod tests {
     #[test]
     fn messages_parse_into_what_they_ask() {
         assert_eq!(parse("  "), Ask::Nothing);
-        for t in ["?", "ls", "LS", "Status", " ? "] {
-            assert_eq!(parse(t), Ask::List, "{t}");
+        // Anything not starting with / is for the receiver, the old commands too.
+        for t in ["?", "status", "claude: run the tests", "cancel claude", "help", "mute", "new claude ~/x: go"] {
+            assert_eq!(parse(t), Ask::Say(t), "{t}");
         }
-        assert_eq!(parse("Help"), Ask::Help);
-        assert_eq!(parse("MUTE"), Ask::Mute);
-        assert_eq!(parse("unmute"), Ask::Unmute);
-        assert_eq!(parse("Claude-2"), Ask::Read("Claude-2"));
-        assert_eq!(parse("claude:"), Ask::Read("claude"));
-        assert_eq!(parse("claude: run the tests: all of them"), Ask::Send("claude", "run the tests: all of them"));
-        assert_eq!(parse("login fix :  go on "), Ask::Send("login fix", "go on"));
-        assert_eq!(parse("Cancel  login fix"), Ask::Cancel("login fix"));
-        assert_eq!(parse("cancel"), Ask::Read("cancel"));
-        assert_eq!(parse("cancel: it"), Ask::Send("cancel", "it"));
-        assert_eq!(parse("new claude ~/code/my app: fix the login"), Ask::New { agent: "claude", folder: "~/code/my app", prompt: "fix the login" });
-        assert_eq!(parse("New codex /tmp: hi"), Ask::New { agent: "codex", folder: "/tmp", prompt: "hi" });
-        assert_eq!(parse("new claude: fix it"), Ask::NewUsage);
-        assert_eq!(parse("new claude ~/x:"), Ask::NewUsage);
+        assert_eq!(parse("  how's the login fix? "), Ask::Say("how's the login fix?"));
+        for t in ["/status", "/STATUS", "/ls", "/?", " /status "] {
+            assert_eq!(parse(t), Ask::Status, "{t}");
+        }
+        assert_eq!(parse("/help"), Ask::Help);
+        assert_eq!(parse("/Help me"), Ask::Help);
+        assert_eq!(parse("/mute"), Ask::Mute);
+        assert_eq!(parse("/UNMUTE"), Ask::Unmute);
+        assert_eq!(parse("/cancel  Login fix"), Ask::Cancel("Login fix"));
+        assert_eq!(parse("/receiver new"), Ask::NewReceiver);
+        assert_eq!(parse("/Receiver NEW"), Ask::NewReceiver);
+        for t in ["/cancel", "/receiver", "/receiver old", "/mute now", "/start claude", "/"] {
+            assert_eq!(parse(t), Ask::Unknown(t), "{t}");
+        }
     }
 
     #[test]
@@ -858,24 +892,52 @@ mod tests {
         assert_eq!(last("æøå", 3), "æøå");
         assert_eq!(numbers("+4712345678\n+46 70 123\nAllowed: +4798765432, +4712345678\n"), ["+4712345678", "+4798765432"]);
         assert_eq!(numbers("nobody is allowed"), Vec::<String>::new());
-        let home = std::env::var("HOME").unwrap();
-        assert_eq!(expand("~/code"), format!("{home}/code"));
-        assert_eq!(expand("code"), format!("{home}/code"));
-        assert_eq!(expand("/tmp"), "/tmp");
         assert_eq!(waited(NOW_MS, (NOW_MS - 30_000) as u64), "waited under a minute");
         assert_eq!(waited(NOW_MS, (NOW_MS - 3 * 60_000 - 5) as u64), "waited 3 min");
     }
 
+    /// A long answer goes whole, in parts split where a paragraph, line, sentence or word ends,
+    /// never more than `PARTS` of them.
+    #[test]
+    fn long_answers_are_split_not_cut() {
+        assert_eq!(parts("  short  "), ["short"]);
+        assert!(parts(" \n ").is_empty());
+        let para = "word ".repeat(200).trim_end().to_string() + "."; // 1000 characters
+        let text = format!("{para}\n\n{para}\n\n{para}");
+        let got = parts(&text);
+        assert_eq!(got, [para.clone(), para.clone(), para.clone()], "at the paragraphs");
+        // No paragraphs: at a sentence, else a word.
+        let sentences = "This is one sentence. ".repeat(100);
+        let got = parts(&sentences);
+        assert!(got.len() == 2 && got.iter().all(|p| p.chars().count() <= PART && p.ends_with("sentence.")), "{got:?}");
+        assert_eq!(got.join(" "), sentences.trim());
+        let words = "abcdefghi ".repeat(200);
+        let got = parts(&words);
+        assert!(got.iter().all(|p| p.chars().count() <= PART && p.ends_with('i')), "{got:?}");
+        assert_eq!(got.join(" "), words.trim());
+        // One long word: cut at the limit, on a character's edge.
+        let got = parts(&"ø".repeat(2000));
+        assert_eq!(got.iter().map(|p| p.chars().count()).collect::<Vec<_>>(), [PART, 500]);
+        // Too long for `PARTS`: the last says where the rest is.
+        let got = parts(&"x ".repeat(5000));
+        assert_eq!(got.len(), PARTS);
+        assert!(got.iter().all(|p| p.chars().count() <= PART), "{got:?}");
+        assert!(got[PARTS - 1].ends_with("(cut: the rest is in the whatsapp session on the Mac)"));
+    }
+
     /// dinod as a test has it: a message goes in when its session's `activity` is "done", else
-    /// it's queued there.
+    /// it's queued there. The receiver is session "r", named whatsapp, started with the first ask.
     #[derive(Default)]
     struct Fake {
         sessions: Vec<SessionInfo>,
         down: bool,
         sent: Vec<(String, String)>,
-        started: Vec<(String, String, String)>,
         /// The number of the last message queued.
         last: u64,
+        /// Receivers started, and started again.
+        started: u32,
+        resumed: u32,
+        answer: String,
     }
 
     impl Dino for Fake {
@@ -884,6 +946,9 @@ mod tests {
         }
         fn latest(&mut self, s: &SessionInfo) -> Result<String, Error> {
             Ok(format!("latest of {}", s.name))
+        }
+        fn reply(&mut self, _: &SessionInfo) -> Result<String, Error> {
+            Ok(self.answer.clone())
         }
         fn message(&mut self, id: &str, text: &str, from: &str) -> Result<Option<(Queued, String)>, Error> {
             if self.down {
@@ -904,10 +969,25 @@ mod tests {
             let s = self.sessions.iter_mut().find(|s| s.id == id).unwrap();
             Ok((std::mem::take(&mut s.queued).len(), self.last))
         }
-        fn start(&mut self, agent: &str, folder: &str, prompt: &str) -> Result<String, Error> {
-            self.started.push((agent.into(), folder.into(), prompt.into()));
-            self.sessions.push(session("n1", "fresh", "claude", None));
-            Ok("n1".into())
+        fn receiver(&mut self, new: bool) -> Result<String, Error> {
+            if self.down {
+                return Err(Error::Down);
+            }
+            match self.sessions.iter_mut().find(|s| s.receiver) {
+                Some(s) if !new => {
+                    if s.exited {
+                        s.exited = false;
+                        self.resumed += 1;
+                    }
+                    return Ok(s.id.clone());
+                }
+                Some(s) => s.receiver = false,
+                None => {}
+            }
+            self.started += 1;
+            let id = format!("r{}", self.started);
+            self.sessions.push(SessionInfo { receiver: true, label: Some("whatsapp".into()), ..session(&id, "claude-9", "claude", Some("done")) });
+            Ok(id)
         }
     }
 
@@ -919,9 +999,24 @@ mod tests {
             s.queued_sent = q.n;
             self.sent.push((s.id.clone(), q.text));
         }
+
+        fn receiver_at(&self) -> usize {
+            self.sessions.iter().position(|s| s.receiver).unwrap()
+        }
+
+        /// The receiver on a turn, and done with `answer`.
+        fn answers(&mut self, bot: &mut Bot, answer: &str, at: Instant) -> Vec<Out> {
+            let r = self.receiver_at();
+            self.sessions[r].activity = Some("working".into());
+            assert!(state(bot, self, at).is_empty(), "nothing while it works");
+            self.sessions[r].activity = Some("done".into());
+            self.answer = answer.into();
+            state(bot, self, at)
+        }
     }
 
     const ME: &str = "+4712345678";
+    const OTHER: &str = "+4799999999";
     const NOW_MS: i64 = 1_800_000_000_000;
 
     fn session(id: &str, name: &str, agent: &str, activity: Option<&str>) -> SessionInfo {
@@ -941,20 +1036,70 @@ mod tests {
     }
 
     fn says_at(bot: &mut Bot, fake: &mut Fake, text: &str, sent_ms: i64) -> String {
-        let m = Incoming { id: "m".into(), from: ME.into(), text: text.into(), time_ms: Some(sent_ms), media: None };
-        let out = bot.on_message(&m, NOW_MS, fake);
+        let out = from(bot, fake, ME, text, sent_ms);
         match out.as_slice() {
             [Out::To(to, text)] if to == ME => text.clone(),
             other => panic!("{other:?}"),
         }
     }
 
+    fn from(bot: &mut Bot, fake: &mut Fake, number: &str, text: &str, sent_ms: i64) -> Vec<Out> {
+        let m = Incoming { id: "m".into(), from: number.into(), text: text.into(), time_ms: Some(sent_ms), media: None };
+        bot.on_message(&m, NOW_MS, fake)
+    }
+
     fn state(bot: &mut Bot, fake: &mut Fake, at: Instant) -> Vec<Out> {
         bot.on_state(fake.sessions.clone(), at, NOW_MS, fake)
     }
 
+    /// Plain text goes to the receiver, started if there's none and started again if it ended;
+    /// its answer comes back to whoever wrote, whole, once, with no ping about it.
     #[test]
-    fn lists_reads_and_matches_names() {
+    fn what_you_write_goes_to_the_receiver_and_its_answer_comes_back() {
+        let mut fake = Fake { sessions: vec![session("1", "claude", "claude", Some("done"))], ..Default::default() };
+        let mut bot = Bot::default();
+        let t0 = Instant::now();
+        state(&mut bot, &mut fake, t0);
+        assert!(from(&mut bot, &mut fake, ME, "how's claude doing?", NOW_MS).is_empty(), "read receipts say it went");
+        assert_eq!(fake.started, 1);
+        let r = fake.sessions[fake.receiver_at()].id.clone();
+        assert_eq!(fake.sent, [(r.clone(), "how's claude doing?".to_string())]);
+        assert_eq!(fake.answers(&mut bot, "claude is done: the tests pass.", t0), [Out::To(ME.into(), "claude is done: the tests pass.".into())]);
+        // Its turn ending again with nothing new to say isn't sent again.
+        assert!(fake.answers(&mut bot, "claude is done: the tests pass.", t0).is_empty());
+        // Another number writes: the answer goes there.
+        assert!(from(&mut bot, &mut fake, OTHER, "and now?", NOW_MS).is_empty());
+        let long = format!("{}\n\n{}", "a".repeat(1000), "b".repeat(1000));
+        assert_eq!(fake.answers(&mut bot, &long, t0), [Out::To(OTHER.into(), "a".repeat(1000)), Out::To(OTHER.into(), "b".repeat(1000))]);
+        // While it works, what's written waits in dinod.
+        let at = fake.receiver_at();
+        fake.sessions[at].activity = Some("working".into());
+        assert_eq!(says(&mut bot, &mut fake, "also check codex"), "Queued: claude-9 is working. The receiver gets it once it's ready.");
+        state(&mut bot, &mut fake, t0);
+        fake.sessions[at].activity = Some("done".into());
+        fake.deliver(at);
+        // Its answer is the word that it went in.
+        assert_eq!(fake.answers(&mut bot, "codex is idle.", t0), [Out::To(ME.into(), "codex is idle.".into())]);
+        // Ended: started again where it was, the conversation kept.
+        fake.sessions[at].exited = true;
+        state(&mut bot, &mut fake, t0);
+        assert!(from(&mut bot, &mut fake, ME, "still there?", NOW_MS).is_empty());
+        assert_eq!((fake.started, fake.resumed), (1, 1));
+        assert_eq!(fake.sent.last().unwrap(), &(r.clone(), "still there?".to_string()));
+        // /receiver new: another one, which gets what's written from then on.
+        assert!(says(&mut bot, &mut fake, "/receiver new").starts_with("Started a new receiver"));
+        assert_eq!(fake.started, 2);
+        assert!(from(&mut bot, &mut fake, ME, "hi", NOW_MS).is_empty());
+        let (to, _) = fake.sent.last().unwrap();
+        assert!(to != &r && fake.sessions.iter().any(|s| &s.id == to && s.receiver));
+        // dinod not running.
+        fake.down = true;
+        assert_eq!(says(&mut bot, &mut fake, "hi"), "Not sent. dino isn't running.");
+    }
+
+    /// The bot's own commands start with /: the list, dropping what waits, mute, help.
+    #[test]
+    fn slash_commands_are_the_bots_own() {
         let mut fake = Fake {
             sessions: vec![
                 session("1", "idle-one", "claude", Some("done")),
@@ -967,116 +1112,82 @@ mod tests {
         fake.sessions[1].queued = vec![Queued { n: 1, text: "x".into(), from: None, at: 0 }];
         fake.sessions[0].unsent = true;
         let mut bot = Bot::default();
-        assert_eq!(says(&mut bot, &mut fake, "?"), "asks · needs you: Run: rm -rf build? · app\nbusy · working · app · 1 queued\nidle-one · done · app · unsent text at the Mac\nzsh · idle · app");
-        assert_eq!(says(&mut bot, &mut fake, "BUS"), "busy · working · app · 1 queued\n\nlatest of busy");
-        assert_eq!(says(&mut bot, &mut fake, "nope"), "No session \"nope\". Send ? for the list.");
-        fake.sessions.push(session("5", "busy-2", "claude", None));
-        assert_eq!(says(&mut bot, &mut fake, "bu"), "\"bu\" could be busy, busy-2. Which one?");
-        assert_eq!(says(&mut bot, &mut fake, "busy"), "busy · working · app · 1 queued\n\nlatest of busy", "the exact name");
+        assert_eq!(
+            says(&mut bot, &mut fake, "/status"),
+            "asks · needs you: Run: rm -rf build? · app\nbusy · working · app · 1 queued\nidle-one · done · app · unsent text at the Mac\nzsh · idle · app"
+        );
+        assert_eq!(fake.started, 0, "the bot's own: no receiver");
+        assert!(says(&mut bot, &mut fake, "/help").contains("/cancel <name>"));
+        assert!(says(&mut bot, &mut fake, "/start x").starts_with("There's no /start x: /help"));
+        // /cancel takes a whole name, label or id.
+        fake.last = 1;
+        assert_eq!(says(&mut bot, &mut fake, "/cancel bus"), "No session \"bus\". Sessions: idle-one, busy, asks, zsh.");
+        assert_eq!(says(&mut bot, &mut fake, "/cancel BUSY"), "Dropped the message waiting for busy.");
+        assert_eq!(says(&mut bot, &mut fake, "/cancel 2"), "Nothing was waiting for busy.");
         fake.down = true;
-        assert_eq!(says(&mut bot, &mut fake, "?"), "dino isn't running.");
-        assert_eq!(says(&mut bot, &mut fake, "busy: hi"), "dino isn't running.");
-        assert!(says(&mut bot, &mut fake, "help").contains("<name>: <text>"));
+        assert_eq!(says(&mut bot, &mut fake, "/status"), "dino isn't running.");
     }
 
-    /// A message only goes to the session it names in full: with `claude` gone, `claude: …` isn't
-    /// sent to `claude-2`.
+    /// What the receiver queued for another session: whoever last wrote to it hears when it goes
+    /// in, or that it won't; nobody hears of what was dropped with /cancel.
     #[test]
-    fn a_message_goes_only_to_the_session_named_in_full() {
-        let mut fake = Fake { sessions: vec![session("2", "claude-2", "claude", Some("done")), session("3", "codex", "codex", Some("done"))], ..Default::default() };
-        fake.sessions[0].label = Some("Login fix".into());
-        let mut bot = Bot::default();
-        assert_eq!(says(&mut bot, &mut fake, "claude: force-push it"), "No session \"claude\", so nothing was sent. Sessions: Login fix, codex.");
-        assert_eq!(says(&mut bot, &mut fake, "cod: hi"), "No session \"cod\", so nothing was sent. Sessions: Login fix, codex.");
-        assert_eq!(says(&mut bot, &mut fake, "cancel cod"), "No session \"cod\", so nothing was sent. Sessions: Login fix, codex.");
-        assert!(fake.sent.is_empty());
-        // Reads take the start of a name.
-        assert!(says(&mut bot, &mut fake, "claude").starts_with("Login fix · done"));
-        // Its whole name, label or id, in any case.
-        for key in ["CLAUDE-2", "login fix", "2"] {
-            assert!(says(&mut bot, &mut fake, &format!("{key}: hi")).starts_with("Sent to Login fix."), "{key}");
-        }
-        assert_eq!(fake.sent.len(), 3);
-    }
-
-    /// dinod queues what can't go in now; whoever sent it hears when it does, or that it won't,
-    /// a restarted bot too.
-    #[test]
-    fn queued_messages_are_told_when_they_go_in() {
-        let mut fake = Fake { sessions: vec![session("1", "claude", "claude", Some("done")), session("2", "zsh", "shell", None)], ..Default::default() };
+    fn what_the_receiver_queued_is_told_when_it_goes_in() {
+        let mut fake = Fake { sessions: vec![session("1", "api", "claude", Some("working"))], ..Default::default() };
         let mut bot = Bot::default();
         let t0 = Instant::now();
         state(&mut bot, &mut fake, t0);
-        assert_eq!(says(&mut bot, &mut fake, "claude: first"), "Sent to claude. I'll message you when it's done.");
-        assert_eq!(says(&mut bot, &mut fake, "zsh: ls"), "zsh is a shell: dino whatsapp only messages agents.");
-        fake.sessions[0].activity = Some("working".into());
-        assert_eq!(says(&mut bot, &mut fake, "claude: second"), "Queued: claude is working. I'll send it once claude is ready, and tell you.");
-        assert_eq!(says(&mut bot, &mut fake, "claude: third"), "Queued: claude is working. I'll send it once claude is ready, and tell you.");
-        assert!(state(&mut bot, &mut fake, t0).is_empty(), "still waiting");
-        // dinod types the second in.
+        assert!(from(&mut bot, &mut fake, ME, "tell api to run the tests", NOW_MS).is_empty());
+        let r = fake.sessions[fake.receiver_at()].id.clone();
+        // The receiver sends it on (dinod queues it, from the receiver).
+        assert!(fake.message("1", "run the tests", &r).unwrap().is_some());
+        assert!(fake.answers(&mut bot, "Queued for api: it's working.", t0).len() == 1);
         fake.sessions[0].activity = Some("done".into());
         fake.deliver(0);
         let out = state(&mut bot, &mut fake, t0);
-        assert!(out.contains(&Out::To(ME.into(), "Sent to claude now (waited 3 min): \"second\"".into())), "{out:?}");
-        // A bot started again meanwhile still tells of the third.
+        assert!(out.contains(&Out::To(ME.into(), "Sent to api now (waited 3 min): \"run the tests\"".into())), "{out:?}");
+        // A bot started again, not knowing who asked: everyone allowed.
         let mut bot = Bot::default();
+        fake.sessions[0].activity = Some("working".into());
+        fake.message("1", "and lint", &r).unwrap();
         assert!(state(&mut bot, &mut fake, t0).is_empty());
         fake.deliver(0);
-        assert_eq!(state(&mut bot, &mut fake, t0), [Out::To(ME.into(), "Sent to claude now (waited 3 min): \"third\"".into())]);
-
-        // Cancelled: dropped, and not told of, even after a state from before it.
-        fake.sessions[0].activity = Some("working".into());
-        let before = fake.sessions.clone();
-        says(&mut bot, &mut fake, "claude: fourth");
-        // A state from before an answer to the bot, come after it: nothing's lost.
-        assert!(bot.on_state(before.clone(), t0, NOW_MS, &mut fake).is_empty());
+        assert_eq!(state(&mut bot, &mut fake, t0), [Out::Ping("Sent to api now (waited 3 min): \"and lint\"".into())]);
+        // Dropped with /cancel: not news. Ended with one waiting: told.
+        fake.message("1", "dropped", &r).unwrap();
         state(&mut bot, &mut fake, t0);
-        says(&mut bot, &mut fake, "claude: four and a half");
-        let with_both = fake.sessions.clone();
-        assert_eq!(says(&mut bot, &mut fake, "cancel Claude"), "Dropped the 2 messages waiting for claude.");
-        assert!(bot.on_state(with_both, t0, NOW_MS, &mut fake).is_empty());
+        assert_eq!(says(&mut bot, &mut fake, "/cancel api"), "Dropped the message waiting for api.");
         assert!(state(&mut bot, &mut fake, t0).is_empty());
-        assert_eq!(says(&mut bot, &mut fake, "cancel claude"), "Nothing was waiting for claude.");
-        // The session ending, or gone, with one waiting: told it wasn't sent.
-        says(&mut bot, &mut fake, "claude: fifth");
+        fake.message("1", "never", &r).unwrap();
         state(&mut bot, &mut fake, t0);
         fake.sessions[0].queued.clear();
         fake.sessions[0].exited = true;
-        assert_eq!(state(&mut bot, &mut fake, t0), [Out::To(ME.into(), "claude ended, so this wasn't sent: \"fifth\"".into())]);
-        assert_eq!(says(&mut bot, &mut fake, "claude: sixth"), "claude has exited: not sent.");
+        assert_eq!(state(&mut bot, &mut fake, t0), [Out::Ping("api ended, so this wasn't sent: \"never\"".into())]);
+        // Queued by someone else (another agent's client, no number): not the bot's to tell.
         fake.sessions[0].exited = false;
-        says(&mut bot, &mut fake, "claude: seventh");
+        fake.message("1", "x", "someone").unwrap();
         state(&mut bot, &mut fake, t0);
-        fake.sessions.remove(0);
-        assert_eq!(state(&mut bot, &mut fake, t0), [Out::To(ME.into(), "claude is gone, so this wasn't sent: \"seventh\"".into())]);
-        assert_eq!(fake.sent.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
+        fake.deliver(0);
+        assert!(state(&mut bot, &mut fake, t0).is_empty());
     }
 
     #[test]
-    fn late_messages_are_not_carried_out_but_reads_are_answered() {
-        let mut fake = Fake { sessions: vec![session("1", "claude", "claude", Some("done"))], ..Default::default() };
-        let mut bot = Bot::default();
-        let late = NOW_MS - 11 * 60_000;
-        assert_eq!(says_at(&mut bot, &mut fake, "claude: do it", late), "That arrived 11 minutes after you sent it, so it wasn't carried out. Send it again if you still want it.");
-        assert!(says_at(&mut bot, &mut fake, "new claude ~/x: go", late).contains("wasn't carried out"));
-        assert!(fake.sent.is_empty() && fake.started.is_empty());
-        assert_eq!(says_at(&mut bot, &mut fake, "claude", late), "claude · done · app\n\nlatest of claude");
-        assert!(says_at(&mut bot, &mut fake, "?", late).starts_with("claude · done"));
-        // Nine minutes is in time.
-        assert!(says_at(&mut bot, &mut fake, "claude: do it", NOW_MS - 9 * 60_000).starts_with("Sent to claude"));
-        // A caption isn't a message.
-        let m = Incoming { from: ME.into(), text: "claude: look".into(), media: Some("image".into()), ..Default::default() };
-        assert!(matches!(bot.on_message(&m, NOW_MS, &mut fake).as_slice(), [Out::To(_, t)] if t.contains("text only")));
-    }
-
-    #[test]
-    fn new_starts_an_agent_but_not_a_shell() {
+    fn late_messages_are_not_carried_out() {
         let mut fake = Fake::default();
         let mut bot = Bot::default();
-        assert_eq!(says(&mut bot, &mut fake, "new Claude /tmp/app: fix the login"), "Started fresh. I'll message you when it's done.");
-        assert_eq!(fake.started, [("claude".to_string(), "/tmp/app".to_string(), "fix the login".to_string())]);
-        assert_eq!(says(&mut bot, &mut fake, "new shell /tmp: ls"), "dino whatsapp starts agents, not shells.");
-        assert!(says(&mut bot, &mut fake, "new claude: x").starts_with("To start one"));
+        let late = NOW_MS - 11 * 60_000;
+        let no = "That arrived 11 minutes after you sent it, so it wasn't carried out. Send it again if you still want it.";
+        for t in ["tell claude to push", "/cancel claude", "/receiver new"] {
+            assert_eq!(says_at(&mut bot, &mut fake, t, late), no, "{t}");
+        }
+        assert!(fake.sent.is_empty() && fake.started == 0);
+        // Looking is fine.
+        assert_eq!(says_at(&mut bot, &mut fake, "/status", late), "No sessions.");
+        // Nine minutes is in time.
+        assert!(from(&mut bot, &mut fake, ME, "tell claude to push", NOW_MS - 9 * 60_000).is_empty());
+        assert_eq!(fake.sent.len(), 1);
+        // A caption isn't a message.
+        let m = Incoming { from: ME.into(), text: "look".into(), media: Some("image".into()), ..Default::default() };
+        assert!(matches!(bot.on_message(&m, NOW_MS, &mut fake).as_slice(), [Out::To(_, t)] if t.contains("text only")));
     }
 
     #[test]
@@ -1133,28 +1244,32 @@ mod tests {
         state(&mut bot, &mut fake, at(63));
         assert!(bot.on_tick(at(120), &mut fake).is_empty());
 
-        // Muted: nothing, nothing saved up for after, nothing promised.
-        assert!(says(&mut bot, &mut fake, "mute").starts_with("Muted"));
-        fake.sessions.push(session("4", "other", "codex", Some("done")));
-        assert_eq!(says(&mut bot, &mut fake, "other: go"), "Sent to other.");
-        fake.sessions.pop();
+        // Muted: nothing, nothing saved up for after; the receiver still answers.
+        assert!(says(&mut bot, &mut fake, "/mute").starts_with("Muted"));
         fake.sessions[1].activity = Some("working".into());
         state(&mut bot, &mut fake, at(200));
         fake.sessions[1].activity = Some("needs:Bash".into());
         assert!(state(&mut bot, &mut fake, at(300)).is_empty());
-        assert!(says(&mut bot, &mut fake, "unmute").starts_with("Unmuted"));
+        assert!(from(&mut bot, &mut fake, ME, "hi", NOW_MS).is_empty());
+        assert_eq!(fake.answers(&mut bot, "hello", at(300)), [Out::To(ME.into(), "hello".into())]);
+        assert!(says(&mut bot, &mut fake, "/unmute").starts_with("Unmuted"));
         assert!(bot.on_tick(at(400), &mut fake).is_empty());
         fake.sessions[1].activity = Some("working".into());
         state(&mut bot, &mut fake, at(400));
         fake.sessions[1].activity = Some("needs:Bash".into());
         assert_eq!(state(&mut bot, &mut fake, at(401)), [Out::Ping("asks · needs you: Bash · app\n\nlatest of asks".into())]);
+        // The receiver's own turns are its answers, not pings; its asking for something is.
+        assert_eq!(fake.answers(&mut bot, "again", at(500)), [Out::To(ME.into(), "again".into())]);
+        let r = fake.receiver_at();
+        fake.sessions[r].activity = Some("needs:Bash".into());
+        assert!(matches!(state(&mut bot, &mut fake, at(600)).as_slice(), [Out::Ping(t)] if t.starts_with("whatsapp · needs you")));
 
         // dinod gone and back: how things are then is the start again.
         fake.sessions[0].activity = Some("working".into());
-        state(&mut bot, &mut fake, at(500));
+        state(&mut bot, &mut fake, at(700));
         bot.on_down();
         fake.sessions[0].activity = Some("done".into());
-        assert!(state(&mut bot, &mut fake, at(600)).is_empty());
-        assert!(state(&mut bot, &mut fake, at(601)).is_empty());
+        assert!(state(&mut bot, &mut fake, at(800)).is_empty());
+        assert!(state(&mut bot, &mut fake, at(801)).is_empty());
     }
 }

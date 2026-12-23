@@ -1,7 +1,8 @@
-//! `dino whatsapp run` against a real dinod of its own and a stand-in for whatspipe: what's sent
-//! from "WhatsApp" is answered from dinod's sessions, an agent in bypass mode takes the user's
-//! message, a busy one or one with something half typed into it gets it later from dinod (the bot
-//! restarted meanwhile too), and a turn's end is told.
+//! `dino whatsapp run` against a real dinod of its own and a stand-in for whatspipe: what's sent from
+//! "WhatsApp" goes to the receiver, a stand-in Claude dinod starts for it, which sends it on to an
+//! agent in bypass mode with dino's MCP tool (another agent can't); its answer comes back, and
+//! another session's turn ending is told. What the receiver sends to a session with something half
+//! typed into it waits in dinod, and can be dropped; the receiver is started again when it ends.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -15,25 +16,47 @@ use dino_core::ipc::{self, Request, Response, SessionInfo};
 
 /// Claude Code as dinod runs it, near enough: it reports its turns to the hook in the
 /// `--settings` dinod gives it, keeps its conversation where Claude keeps a transcript, and
-/// answers each prompt after a few seconds of working.
+/// answers each prompt after a few seconds of working. Told `send <session>: <text>`, it does
+/// that with the `send_message` tool of the dino MCP server in its `--mcp-config`, and answers with
+/// what the tool said. Its process id, arguments and settings are logged.
 const FAKE_CLAUDE: &str = r#"#!/usr/bin/perl
 use strict;
+use IPC::Open2;
+use JSON::PP;
 if (@ARGV && $ARGV[0] =~ /^--(version|help)$/) { print "2.1.300 (Claude Code)\n"; exit 0; }
-my ($url, $sid) = ("", "none");
+my ($url, $sid, $mcp, $settings) = ("", "none", "", "");
 for (my $i = 0; $i < @ARGV; $i++) {
+    $mcp = $ARGV[$i + 1] if $ARGV[$i] eq "--mcp-config";
     if ($ARGV[$i] eq "--settings") {
-        my $settings = $ARGV[$i + 1];
+        $settings = $ARGV[$i + 1];
         if ($settings !~ /^\{/ && open(my $f, "<", $settings)) { local $/; $settings = <$f>; close $f; }
         $url = $1 if $settings =~ /"url":"([^"]+)"/;
     }
     $sid = $ARGV[$i + 1] if $ARGV[$i] eq "--session-id" || $ARGV[$i] eq "--resume";
 }
+open(my $log, ">>", "$ENV{HOME}/claude-args.log"); print $log "$$ ", join(" ", map { $_ eq "" ? "''" : $_ } @ARGV), " settings: $settings\n"; close $log;
 my $dir = "$ENV{HOME}/.claude/projects/-fake";
 system("mkdir", "-p", $dir);
 sub hook { system("curl", "-s", "-o", "/dev/null", "-m", "5", "-H", "Content-Type: application/json", "-d", "{\"hook_event_name\":\"$_[0]\",\"session_id\":\"$sid\"}", $url) if $url; }
+# One call of a dino MCP tool, as Claude makes it: its text, or its error.
+sub tool {
+    my ($name, $args) = @_;
+    my $c = decode_json($mcp)->{mcpServers}{dino} or return "no dino MCP server";
+    local %ENV = (%ENV, %{$c->{env}});
+    my $pid = open2(my $out, my $in, $c->{command}, @{$c->{args}});
+    print $in encode_json({ jsonrpc => "2.0", id => 1, method => "initialize", params => { protocolVersion => "2025-06-18", capabilities => {}, clientInfo => { name => "fake", version => "1" } } }), "\n";
+    <$out>;
+    print $in encode_json({ jsonrpc => "2.0", method => "notifications/initialized" }), "\n";
+    print $in encode_json({ jsonrpc => "2.0", id => 2, method => "tools/call", params => { name => $name, arguments => $args } }), "\n";
+    my $r = decode_json(scalar <$out>);
+    close $in;
+    waitpid($pid, 0);
+    return $r->{result}{content}[0]{text} // $r->{error}{message} // "no answer";
+}
 sub entry {
     my ($type, $text) = @_;
     $text =~ s/(["\\])/\\$1/g;
+    $text =~ s/\n/\\n/g;
     open(my $f, ">>", "$dir/$sid.jsonl");
     # As Claude writes them: the user's words as a string, its own as blocks.
     my $content = $type eq "user" ? "\"$text\"" : "[{\"type\":\"text\",\"text\":\"$text\"}]";
@@ -58,8 +81,9 @@ while (sysread(STDIN, my $c, 1)) {
     # Its spinner, as Claude's redraws while it works.
     for (1 .. 20) { print "\rthinking $_"; select(undef, undef, undef, 0.2); }
     print "\r\n";
-    entry("assistant", "You said: $prompt");
-    print "You said: $prompt\r\n> ";
+    my $answer = $prompt =~ /^send (\S+): (.*)$/ ? "Did: " . tool("send_message", { session => $1, text => $2 }) : "You said: $prompt";
+    entry("assistant", $answer);
+    print "$answer\r\n> ";
     hook("Stop");
 }
 "#;
@@ -192,12 +216,6 @@ impl Dir {
         self.bot = Some(self.command(&["whatsapp", "run"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
     }
 
-    fn stop_bot(&mut self) {
-        let mut bot = self.bot.take().unwrap();
-        bot.kill().unwrap();
-        bot.wait().unwrap();
-    }
-
     /// Until session `id` has started and takes a message, as dinod has it.
     fn wait_idle(&self, id: &str) {
         let until = Instant::now() + Duration::from_secs(30);
@@ -307,12 +325,6 @@ impl Phone {
         self.send_at(text, Duration::ZERO);
         self.next(Duration::from_secs(20), |t| !is_ping(t))
     }
-
-    /// What session `name` said last, asked for.
-    fn read(&mut self, name: &str) -> String {
-        self.send_at(name, Duration::ZERO);
-        self.next(Duration::from_secs(20), |t| t.starts_with(&format!("{name} · ")))
-    }
 }
 
 fn is_ping(text: &str) -> bool {
@@ -349,7 +361,7 @@ fn rfc3339_is_utc() {
 }
 
 #[test]
-fn whatsapp_answers_from_dinods_sessions() {
+fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
     let mut dir = Dir::new();
     // whatspipe's own commands, on dino's folder for it.
     let allowed = dir.dino(&["whatsapp", "allowed"]);
@@ -364,9 +376,9 @@ fn whatsapp_answers_from_dinods_sessions() {
 
     assert!(dir.dino(&["ping"]).status.success());
     let quick = dir.claude("quick", Some("bypass"));
-    let slow = dir.claude("slow", None);
+    let other = dir.claude("other", None);
     dir.wait_idle(&quick);
-    dir.wait_idle(&slow);
+    dir.wait_idle(&other);
     assert_eq!(dir.session(&quick).controls.mode.as_deref(), Some("bypass"));
 
     let listener = UnixListener::bind(dir.root.join("wa.sock")).unwrap();
@@ -387,81 +399,93 @@ fn whatsapp_answers_from_dinods_sessions() {
     assert!(!second.status.success());
     assert!(String::from_utf8_lossy(&second.stderr).contains("dino whatsapp run is running already"), "{}", String::from_utf8_lossy(&second.stderr));
 
-    let list = phone.say("?");
-    assert!(list.contains("quick · ") && list.contains("slow · "), "{list}");
-    assert!(phone.read("quick").starts_with("quick · "));
-    phone.send_at("Q", Duration::ZERO);
-    assert!(phone.next(Duration::from_secs(20), |_| true).starts_with("quick · "), "its first letters read it");
-    assert_eq!(phone.say("zzz"), "No session \"zzz\". Send ? for the list.");
-    // Its first letters don't send to it.
-    assert_eq!(phone.say("qui: hello"), "No session \"qui\", so nothing was sent. Sessions: quick, slow.");
+    // The bot started the receiver: Claude named whatsapp, in a folder of its own that tells it
+    // its job and that Claude trusts, with dino's tools and none of its own.
+    let receiver = dir.sessions().into_iter().find(|s| s.receiver).expect("a receiver");
+    let r = receiver.id.clone();
+    assert_eq!((receiver.agent_id.as_str(), receiver.label.as_deref()), ("claude", Some("whatsapp")));
+    assert_eq!(receiver.cwd, format!("{wa_dir}/receiver"));
+    assert!(std::fs::read_to_string(dir.root.join("dino/whatsapp/receiver/CLAUDE.md")).unwrap().contains("send_message"));
+    let claude_json = std::fs::read_to_string(dir.root.join("home/.claude.json")).unwrap();
+    assert!(claude_json.contains(&format!("{wa_dir}/receiver")), "{claude_json}");
+    let args = std::fs::read_to_string(dir.root.join("home/claude-args.log")).unwrap();
+    let mine = args.lines().find(|l| l.contains(&format!("\"DINO_SESSION\":\"{r}\""))).expect("the receiver's arguments");
+    assert!(mine.contains(" --strict-mcp-config --tools '' ") && mine.contains("\"mcp__dino\""), "{mine}");
+    dir.wait_idle(&r);
 
-    // Another session's agent can't message the one in bypass mode; the user can, and hears
-    // when it's done, with what it said.
-    let Response::Error { message } = dir.ask(&Request::Message { id: quick.clone(), text: "hi".into(), by: None }) else { panic!("an agent messaged one in bypass mode") };
+    // Another session's agent can't message the one in bypass mode.
+    let Response::Error { message } = dir.ask(&Request::Message { id: quick.clone(), text: "hi".into(), by: Some(other.clone()) }) else { panic!("an agent messaged one in bypass mode") };
     assert!(message.contains("bypass mode"), "{message}");
-    assert_eq!(phone.say("quick: hello there"), "Sent to quick. I'll message you when it's done.");
-    let done = phone.next(Duration::from_secs(30), |t| t.starts_with("quick · "));
-    assert_eq!(done, "quick · done · work\n\nYou said: hello there");
-
-    // A busy one: the second message waits in dinod for the turn to end.
-    assert_eq!(phone.say("slow: one"), "Sent to slow. I'll message you when it's done.");
-    let queued = phone.say("SLOW: two");
-    assert!(queued.starts_with("Queued: ") && queued.ends_with("I'll send it once slow is ready, and tell you."), "{queued}");
-    let list = phone.say("?");
-    assert!(list.lines().any(|l| l.starts_with("slow · ") && l.ends_with(" · work · 1 queued")), "{list}");
-    // The bot gone and back meanwhile: it's still sent, and whoever sent it is told.
-    dir.stop_bot();
-    drop(phone);
-    dir.start_bot();
-    let mut phone = Phone::accept(&listener);
+    // The receiver can: what's written to it is the user's. Its answer comes back, and the
+    // bypass agent's turn ending is told; the receiver's own turn isn't a ping.
+    phone.send_at(&format!("send {quick}: hello there"), Duration::ZERO);
     let mut said = vec![];
-    let sent_now = phone.next(Duration::from_secs(30), |t| {
+    let answer = phone.next(Duration::from_secs(40), |t| {
         said.push(t.to_string());
-        t.starts_with("Sent to slow now")
+        t.starts_with("Did: ")
     });
-    assert_eq!(sent_now, "Sent to slow now (waited under a minute): \"two\"");
-    assert!(said.iter().any(|t| t == "slow · done · work · 1 queued\n\nYou said: one"), "the first turn's end was told: {said:?}");
-    let until = Instant::now() + Duration::from_secs(30);
-    loop {
-        if phone.read("slow").ends_with("You said: two") {
-            break;
-        }
-        assert!(Instant::now() < until, "the second turn never ended");
-        std::thread::sleep(Duration::from_millis(500));
-    }
-
-    // Muted: the end of that second turn, held back by the minute since the first, isn't told.
-    assert!(phone.say("mute").starts_with("Muted"));
-
-    // Sent long before it came: not carried out, but a read still answered.
-    phone.send_at("slow: three", Duration::from_secs(11 * 60));
-    assert!(phone.next(Duration::from_secs(20), |_| true).contains("wasn't carried out"));
-    phone.send_at("slow", Duration::from_secs(11 * 60));
-    assert!(phone.next(Duration::from_secs(20), |_| true).starts_with("slow · "));
-
-    // Something half typed into it at the Mac: what's sent waits rather than joining it, and
-    // can be dropped.
-    dir.wait_idle(&slow);
-    assert!(matches!(dir.ask(&Request::SendInput { id: slow.clone(), text: "half typed".into(), submit: false }), Response::Ok));
-    assert_eq!(phone.say("slow: four"), "Queued: there's unsent text in slow's input at the Mac; it goes once something is sent there (Enter). I'll send it once slow is ready, and tell you.");
-    assert_eq!(phone.say("slow: five"), "Queued: a message before it waits too. I'll send it once slow is ready, and tell you.");
-    let list = phone.say("?");
-    assert!(list.lines().any(|l| l.starts_with("slow · ") && l.ends_with(" · work · 2 queued · unsent text at the Mac")), "{list}");
-    assert_eq!(phone.say("cancel slow"), "Dropped the 2 messages waiting for slow.");
-    assert!(dir.session(&slow).queued.is_empty());
-    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(answer, format!("Did: Sent to session {quick}. Use read_session to see its answer once it's done."));
+    let done = phone.next(Duration::from_secs(30), |t| {
+        said.push(t.to_string());
+        t.starts_with("quick · ")
+    });
+    assert_eq!(done, "quick · done · work\n\nYou said: hello there");
+    assert!(!said.iter().any(|t| t.starts_with("whatsapp · ")), "{said:?}");
     let transcript = |id: &str| {
         let conversation = dir.session(id).conversation.unwrap();
         std::fs::read_to_string(dir.root.join(format!("home/.claude/projects/-fake/{conversation}.jsonl"))).unwrap_or_default()
     };
-    let prompts = transcript(&slow).lines().filter(|l| l.contains("\"type\":\"user\"")).count();
-    assert_eq!(prompts, 2, "three, four and five never reached it");
+    assert!(transcript(&quick).contains("\"content\":\"hello there\""));
 
-    // A new one; muted, nothing is promised.
-    let started = phone.say(&format!("new claude {}: build it", dir.work()));
-    assert!(started.starts_with("Started claude") && started.ends_with('.') && !started.contains("message you"), "{started}");
-    assert_eq!(dir.sessions().len(), 3);
+    // Something half typed into it at the Mac: what the receiver sends waits rather than joining
+    // it (not refused), and /cancel drops it.
+    dir.wait_idle(&quick);
+    assert!(matches!(dir.ask(&Request::SendInput { id: quick.clone(), text: "half typed".into(), submit: false }), Response::Ok));
+    assert_eq!(
+        phone.say(&format!("send {quick}: two")),
+        format!("Did: Queued for session {quick}, not sent yet: there's unsent text in quick's input at the Mac; it goes once something is sent there (Enter). dino types it in once it's ready.")
+    );
+    let list = phone.say("/status");
+    assert!(list.lines().any(|l| l.starts_with("quick · ") && l.ends_with(" · work · 1 queued · unsent text at the Mac")), "{list}");
+    assert!(list.lines().any(|l| l.starts_with("whatsapp · ")), "{list}");
+    assert_eq!(phone.say("/cancel quick"), "Dropped the message waiting for quick.");
+    assert!(dir.session(&quick).queued.is_empty());
+    assert_eq!(phone.say("/cancel qui"), "No session \"qui\". Sessions: quick, other, whatsapp.");
+    assert!(phone.say("/help").contains("/receiver new"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!transcript(&quick).contains("two"), "never reached it");
+
+    // Sent long before it came: not carried out.
+    phone.send_at("send other: late", Duration::from_secs(11 * 60));
+    assert!(phone.next(Duration::from_secs(20), |_| true).contains("wasn't carried out"));
+
+    // The receiver's agent ended: started again in place with the next message, its
+    // conversation kept.
+    let conversation = dir.session(&r).conversation;
+    let args = std::fs::read_to_string(dir.root.join("home/claude-args.log")).unwrap();
+    let pid = args.lines().rfind(|l| l.contains(&format!("\"DINO_SESSION\":\"{r}\""))).and_then(|l| l.split_once(' ')).unwrap().0.to_string();
+    assert!(Command::new("kill").arg(&pid).status().unwrap().success());
+    let until = Instant::now() + Duration::from_secs(20);
+    while !dir.session(&r).exited {
+        assert!(Instant::now() < until, "the receiver never ended");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let back = phone.say("still there?");
+    assert!(back == "You said: still there?" || back.starts_with("Queued: "), "{back}");
+    if back.starts_with("Queued: ") {
+        assert_eq!(phone.next(Duration::from_secs(40), |t| !is_ping(t)), "You said: still there?");
+    }
+    let now = dir.session(&r);
+    assert!(!now.exited && now.receiver && now.conversation == conversation, "{now:?}");
+
+    // /receiver new: another, the old one gone.
+    assert!(phone.say("/receiver new").starts_with("Started a new receiver"));
+    let sessions = dir.sessions();
+    let fresh = sessions.iter().find(|s| s.receiver).unwrap().id.clone();
+    assert!(fresh != r && !sessions.iter().any(|s| s.id == r), "{sessions:?}");
+    // The old one, were it still about, would be an agent like any other.
+    let Response::Error { message } = dir.ask(&Request::Message { id: quick.clone(), text: "hi".into(), by: Some(r.clone()) }) else { panic!("the old receiver messaged one in bypass mode") };
+    assert!(message.contains("bypass mode"), "{message}");
 
     // A number whose WhatsApp identity changed: the others are told; and what this doesn't know
     // of whatspipe saying is passed over.
@@ -473,17 +497,10 @@ fn whatsapp_answers_from_dinods_sessions() {
     // whatspipe ending by itself is started again.
     drop(phone);
     let mut phone = Phone::accept(&listener);
-    assert!(phone.say("?").contains("quick · "));
+    assert!(phone.say("/status").contains("quick · "));
 
-    // With dinod stopped, it says so.
-    assert!(dir.dino(&["stop"]).status.success());
-    let until = Instant::now() + Duration::from_secs(10);
-    while phone.say("?") != "dino isn't running." {
-        assert!(Instant::now() < until, "dinod stopped, still answered");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
-    // Unlinked from the phone: it stops, saying how to link again.
+    // Unlinked from the phone: it stops, saying how to link again, and the receiver is an agent
+    // like any other from then on.
     phone.line(serde_json::json!({ "type": "unlinked" }));
     drop(phone);
     let mut bot = dir.bot.take().unwrap();
@@ -496,9 +513,28 @@ fn whatsapp_answers_from_dinods_sessions() {
         std::thread::sleep(Duration::from_millis(100));
     };
     assert!(!status.success());
+    assert!(!dir.sessions().iter().any(|s| s.receiver));
+    assert!(!dir.root.join("dino/whatsapp/receiver.id").exists());
+    let Response::Error { message } = dir.ask(&Request::Message { id: quick.clone(), text: "hi".into(), by: Some(fresh.clone()) }) else { panic!("an unlinked receiver messaged one in bypass mode") };
+    assert!(message.contains("bypass mode"), "{message}");
     let out = std::fs::read_to_string(dir.root.join("bot.log")).unwrap();
     assert!(out.contains("Linked as +4799999999") && out.contains("dino whatsapp link"), "{out}");
     assert!(out.contains(&format!("{ME}'s WhatsApp identity changed")), "{out}");
     let runs = std::fs::read_to_string(dir.root.join("whatspipe.log")).unwrap();
-    assert!(runs.lines().filter(|l| *l == format!("--dir {wa_dir} run")).count() >= 3, "{runs}");
+    assert!(runs.lines().filter(|l| *l == format!("--dir {wa_dir} run")).count() >= 2, "{runs}");
+
+    // `dino whatsapp unlink` does the same; and with dinod stopped, the bot says so.
+    assert!(matches!(dir.ask(&Request::Receiver { new: false }), Response::Created { .. }));
+    assert!(dir.sessions().iter().any(|s| s.receiver));
+    assert!(dir.dino(&["whatsapp", "unlink"]).status.success());
+    assert!(!dir.sessions().iter().any(|s| s.receiver));
+    dir.start_bot();
+    let mut phone = Phone::accept(&listener);
+    assert!(dir.dino(&["stop"]).status.success());
+    let until = Instant::now() + Duration::from_secs(10);
+    while phone.say("/status") != "dino isn't running." {
+        assert!(Instant::now() < until, "dinod stopped, still answered");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(phone.say("hello?"), "Not sent. dino isn't running.");
 }

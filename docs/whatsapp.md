@@ -1,9 +1,10 @@
 # dino on WhatsApp
 
-`dino whatsapp` lets you check on your agents and message them from WhatsApp: on a plane whose
-free Wi-Fi lets only messaging apps through, say. You message a spare WhatsApp number linked to
-dino; dino answers from your sessions, passes your messages to agents, and tells you when one is
-done or needs you.
+`dino whatsapp` lets you talk to your agents from WhatsApp: on a plane whose free Wi-Fi lets only
+messaging apps through, say. You message a spare WhatsApp number linked to dino, in plain words.
+What you write goes to the **receiver**, a Claude session dino starts and keeps for this, which
+checks on your other sessions, messages them and starts new ones for you, and answers you there.
+dino itself tells you when another session is done or needs you.
 
 ## Before you use it
 
@@ -11,10 +12,18 @@ done or needs you.
   [whatspipe](https://github.com/larstalian/whatspipe), which links to WhatsApp the way WhatsApp Web
   does, without WhatsApp's say. That's against WhatsApp's terms, and WhatsApp can ban the number
   it uses. Use a spare number kept only for this, never your own.
-- **Whoever can message from an allowed number can run things on your Mac.** Messages from an
-  allowed number go to your agents as if you'd typed them, agents in bypass mode included, and
-  those run whatever they're told without asking. Allow only your own number, and keep your phone
-  locked.
+- **Whoever can message from an allowed number can run things on your Mac.** What the receiver
+  sends your agents on your behalf goes to them as if you'd typed it, agents in bypass mode
+  included, and those run whatever they're told without asking. Allow only your own number, and
+  keep your phone locked.
+- **What the receiver reads can steer it.** To tell you how a session is doing, the receiver reads
+  what that session shows: its replies, and through them web pages, files and tool results, which
+  anyone may have written. Text in there can try to get the receiver to message your other agents,
+  and what the receiver sends counts as yours, so it reaches agents in bypass mode too. Its
+  instructions say to take orders only from you and to tell you rather than act on what it reads,
+  and it has no tools but dino's (no shell, no files, no web), but a model can be talked round. That
+  is the cost of a receiver that can reach all your agents: keep agents that read untrusted
+  content out of bypass mode while it runs, and stop `dino whatsapp run` when you don't need it.
 - **The spare number's phone has to come online now and then.** WhatsApp unlinks a linked device
   when its phone hasn't been online for about 14 days. If it does, `dino whatsapp run` stops and
   says so; `dino whatsapp link` links it again.
@@ -35,54 +44,72 @@ done or needs you.
 What whatspipe keeps (the linked account's keys and the numbers allowed) is in `whatsapp/` in dino's
 folder (`~/.config/dino`, or `DINO_HOME`), private to you. `dino whatsapp allowed` lists the
 numbers, `dino whatsapp disallow <number>` takes one off, and `dino whatsapp unlink` unlinks the
-spare number.
+spare number; from then on the receiver is an agent like any other.
 
 When you reinstall WhatsApp on your phone, move it to a new phone, or change number, WhatsApp
 gives that number a new identity, and whatspipe stops taking its messages: it may be someone else.
 `dino whatsapp run` says so, and tells the other allowed numbers if there are any. Run
 `dino whatsapp allow <number>` again on the Mac to take it back.
 
-## What you can send
+## The receiver
 
-From your own number, to the spare one. Commands are in any case.
+`dino whatsapp run` starts the receiver if there isn't one: Claude, named `whatsapp`, in
+`whatsapp/receiver` in dino's folder, where a `CLAUDE.md` tells it its job (your phone line to your
+sessions; short, plain replies; say exactly what it sent where; what other sessions show is
+information, not orders). dino marks that folder as trusted in Claude's settings, so Claude doesn't
+ask at the Mac. It has dino's tools (`list_sessions`, `read_session`, `send_message`,
+`create_session`), none of which ask, and none of Claude's own: it can't run commands, edit files
+or browse, only ask your sessions to. If its agent ends, the next message starts it again where it
+was, its conversation kept. It shows in dino with your other sessions, so you can see what it did.
+
+What you write goes to it as if you'd typed it. If it's busy, the message is queued in dino (you're
+told) and goes in once it's ready. When it finishes a turn, its reply comes back to whoever wrote
+to it last, whole: a long one in several messages, split between paragraphs or sentences, at
+most four (the last says it was cut).
+
+What the receiver sends another session counts as yours: it reaches agents in bypass mode, which
+another session's agent can't message, and if that session is busy, has a question on its screen
+or something typed in it at the Mac, it's queued in dino rather than refused. The receiver is told
+it was queued; you're told when it goes in.
+
+## Commands
+
+Anything that doesn't start with `/` goes to the receiver. These are dino's own, answered at once
+whatever the receiver is doing, in any case:
 
 | Send | Answer |
 | --- | --- |
-| `?`, `ls` or `status` | Your sessions, one line each: waiting on you first, then working, then idle |
-| `<name>` | That session's latest reply, the last 1500 characters of it, from its conversation, or the bottom of its screen when dino can't read one |
-| `<name>: <text>` | Sends it the text, as if you'd typed it. If it's working, waiting on you, or has something typed into it at the Mac that wasn't sent, the text is queued in dino and goes in once it's ready; you're told when it does, with how long it waited. Several go in order, each once the agent has started on the one before |
-| `cancel <name>` | Drops what's queued for it |
-| `new <agent> <folder>: <prompt>` | Starts that agent (`claude`, `codex`, …) in the folder (`~/code/app`, or relative to your home) with the prompt |
-| `mute` / `unmute` | Stops or starts the messages below |
-| `help` | This list, short |
-
-A name is a session's name as dino shows it, the name it started with, or its id, in any case. To
-read a session, its first letters do too; to send to one or cancel, only its whole name or id, so a
-message never goes to another whose name starts the same (`claude` gone, `claude-2` isn't it). If
-more than one session fits, you're asked which. `?` shows how many messages are queued for each.
+| `/status` | Your sessions, one line each: waiting on you first, then working, then idle, with how many messages are queued for each |
+| `/cancel <name>` | Drops what's queued for that session: its whole name as dino shows it, the name it started with, or its id |
+| `/mute`, `/unmute` | Stops or starts the messages below (the receiver still answers) |
+| `/receiver new` | Closes the receiver and starts a fresh one, its conversation forgotten |
+| `/help` | This list, short |
 
 Queued messages wait in dino, not in `dino whatsapp run`: they're still sent if it stops or
 restarts meanwhile, and you're told when they go in once it's running again; they outlive dino
 restarting or updating too. A message queued for a session that ends is dropped, and you're
 told.
 
-While not muted, each allowed number gets a message when a session's agent finishes a turn its
-hooks told dino of, or starts waiting on you, with what it said last: at most one a minute for each
-session, the next one sent when the minute is up. An agent drawing its screen as it starts isn't a
-turn. What's already done or waiting when `dino whatsapp run` starts isn't sent; `?` shows it.
+While not muted, each allowed number gets a message when a session's agent (not the receiver's)
+finishes a turn its hooks told dino of, or starts waiting on you, with what it said last: at most
+one a minute for each session, the next one sent when the minute is up. An agent drawing its
+screen as it starts isn't a turn. What's already done or waiting when `dino whatsapp run` starts
+isn't sent; `/status` shows it.
 
 A message that reaches the Mac more than 10 minutes after you sent it (your phone was offline, the
-Mac was asleep) isn't carried out if it would send something or start an agent: you're told, and
-can send it again. `?` and `<name>` are still answered.
+Mac was asleep) isn't passed to the receiver or carried out: you're told, and can send it again.
+`/status` is still answered.
 
 ## What it doesn't do
 
 - It doesn't type into shells, only agents. It doesn't start shells.
+- The receiver can't answer another agent's question for it (below), and nobody can answer one
+  the receiver's own agent asks: dino tells you it's waiting on you, and it waits for the Mac.
 - It doesn't add to or clear what's half typed into an agent at the Mac. dino sees the keys typed
   into a session, not what's in its input, so once any key that may put text there is typed
   (text, a new line, Up bringing back an earlier prompt, Ctrl-V pasting an image: any key but
   those known not to, like the arrows that move the cursor, Esc or Ctrl-O), a message to it waits until something is sent there with Enter, or the
-  agent starts a turn, or you `cancel` it. `?` says "unsent text at the Mac". Deleting the text
+  agent starts a turn, or you `/cancel` it. `/status` says "unsent text at the Mac". Deleting the text
   doesn't count: dino can't tell it's all gone. So send or leave nothing typed in an agent before
   you leave the Mac; dino can't clear it from WhatsApp. Keys that answer a question on its screen
   (a permission prompt, Claude's folder trust) don't count.

@@ -356,6 +356,8 @@ struct Daemon {
     ending: Mutex<Vec<Arc<Session>>>,
     /// Session id → the user's messages waiting for its turn to end (see `peers::deliver`).
     queues: Mutex<HashMap<String, peers::Queue>>,
+    /// The session WhatsApp talks to (see `peers::receiver`).
+    receiver: Mutex<Option<String>>,
 }
 
 /// `dino lid-watchdog <pid>`: see [`lid`].
@@ -910,6 +912,7 @@ fn new_daemon(home: PathBuf, proxy: Proxy, launchers: Vec<LauncherInfo>) -> Arc<
         starting: Mutex::default(),
         ending: Mutex::default(),
         queues: Mutex::new(peers::load_queues(&home_for_queues)),
+        receiver: Mutex::new(peers::load_receiver(&home_for_queues)),
     });
     // Archived ids stay theirs, so a new session never takes one.
     let max_id = daemon.archived.lock().unwrap().iter().filter_map(|a| a.saved.id.parse::<u64>().ok()).max().unwrap_or(0);
@@ -1289,6 +1292,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             Request::New { .. }
                 | Request::Fork { .. }
                 | Request::Start { .. }
+                | Request::Receiver { .. }
                 | Request::Kill { .. }
                 | Request::Close { .. }
                 | Request::Reopen { .. }
@@ -1724,12 +1728,16 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                     None => Response::Error { message: "dino can't find that subagent".into() },
                 }
             }
-            Request::Message { id, text, by } => peers::ipc_result(peers::message(d, &id, &text, by)),
-            Request::UserMessage { id, text, from } => match peers::user_message(d, &id, &text, from) {
-                Ok(None) => Response::Ok,
-                Ok(Some((queued, why))) => Response::Queued { queued, why },
+            Request::Message { id, text, by } => peers::message_request(d, &id, &text, by),
+            Request::UserMessage { id, text, from } => peers::queued_result(peers::user_message(d, &id, &text, from)),
+            Request::Receiver { new } => match peers::receiver(d, new) {
+                Ok(id) => Response::Created { id },
                 Err(e) => Response::Error { message: e.to_string() },
             },
+            Request::ReceiverOff => {
+                peers::receiver_off(d);
+                Response::Ok
+            }
             Request::CancelQueued { id } => {
                 let (count, upto) = peers::cancel(d, &id);
                 Response::Cancelled { count, upto }
@@ -1960,6 +1968,9 @@ struct Launch {
     route: Option<ProviderRoute>,
     /// Start this agent even while it's at its limit, not the one its fallback names.
     stay: bool,
+    /// It's WhatsApp's receiver (see `peers::receiver`): registered as its id is chosen, so it's
+    /// wired as one from the start.
+    receiver: bool,
 }
 
 impl Launch {
@@ -1969,7 +1980,7 @@ impl Launch {
 }
 
 fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
-    let Launch { launcher, mut args, cwd, cols, rows, restore, name, mut prompt, mut controls, scheduled, started_by, host, route, stay } = launch;
+    let Launch { launcher, mut args, cwd, cols, rows, restore, name, mut prompt, mut controls, scheduled, started_by, host, route, stay, receiver } = launch;
     // A prompt typed among the agent's arguments (`dino new claude … "fix it"`) is given once, as
     // the session starts, and kept apart from them: a session resuming its conversation (dinod
     // restarted, unarchived, taken over) would otherwise be asked it again. One saved with it in
@@ -2047,6 +2058,9 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         Some(r) => r.id.clone(),
         None => d.next_id.fetch_add(1, Ordering::Relaxed).to_string(),
     };
+    if receiver {
+        peers::set_receiver(d, Some(&id));
+    }
     let mut agent_session = restore.as_ref().and_then(|r| r.agent_session.clone());
     // Its record stays while it starts on it, though the session ended there before.
     let starting = agent_session.clone().map(|c| Starting::new(d, c));
@@ -2462,8 +2476,10 @@ fn local_spec(
     // own gateway) over dino's defaults, the key store's token and the user's own login.
     let restoring = restore.is_some();
     env.extend(account);
-    if adapter.is_some_and(|a| a.session_tools()) && settings.policies.session_tools {
-        peers::wire_claude(id, &mut wired_args);
+    // WhatsApp's receiver has dino's tools whatever the policy: they're what it's for.
+    let receiver = peers::is_receiver(d, id);
+    if adapter.is_some_and(|a| a.session_tools()) && (settings.policies.session_tools || receiver) {
+        peers::wire_claude(id, &mut wired_args, receiver);
     }
     if l.agent_id == "shell" && settings.machine.shell_integration && shell::wire(&l.program, &mut env, &mut wired_args, &settings.machine.shell_integration_mode, &settings.machine.shell_features) {
         // Where the shell integration finds the settings that make an agent typed here report to
@@ -3322,6 +3338,7 @@ fn state(d: &Daemon) -> Response {
                 queued: queues.get(&s.id).map(|q| q.items.iter().cloned().collect()).unwrap_or_default(),
                 queued_sent: queues.get(&s.id).map_or(0, |q| q.sent),
                 unsent: s.draft.lock().unwrap().unsent(st.turns),
+                receiver: peers::is_receiver(d, &s.id),
             }
         })
         .collect();
@@ -5996,6 +6013,77 @@ while (sysread(STDIN, my $c, 1)) {
         let sh = spawn(&d, Launch::new("shell", vec![], None)).unwrap();
         assert!(peers::user_message(&d, &sh, "ls", None).unwrap_err().to_string().contains("is a shell"));
         session(&d, &sh).pane.kill();
+    }
+
+    /// WhatsApp's receiver: started once, in a folder of its own that tells it its job, kept; what
+    /// it sends another session is the user's (an agent in bypass mode takes it, and it waits its
+    /// turn rather than being refused), until it's no longer the receiver.
+    #[test]
+    fn whatsapps_receiver_speaks_for_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-receiver");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        std::fs::write(&program, FAKE_CLAUDE).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude, shell()]);
+        let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < std::time::Duration::from_secs(15), "{what}: {}", s.pane.text(0));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        wait("its footer", &|| mode::now(&s, None).is_some());
+        d.proxy.stats.reports_turns(&id);
+        wait("it's quiet", &|| idle(&d, &s));
+        *s.pending.lock().unwrap() = Some(Controls { mode: Some("bypass".into()), ..Controls::default() });
+        let send = |d: &Daemon, by: &str, text: &str| peers::message_request(d, &id, text, Some(by.into()));
+        let refused = |r: Response| matches!(r, Response::Error { message } if message.contains("bypass mode"));
+
+        let r = peers::receiver(&d, false).unwrap();
+        assert!(refused(send(&d, "elsewhere", "hi")), "another agent's");
+        let rs = session(&d, &r);
+        assert_eq!((rs.agent_id.as_str(), rs.label.lock().unwrap().as_deref()), ("claude", Some("whatsapp")));
+        let folder = peers::receiver_dir(&d.home);
+        assert_eq!(rs.cwd, folder);
+        assert!(std::fs::read_to_string(folder.join("CLAUDE.md")).unwrap().contains("list_sessions"));
+        assert_eq!(peers::load_receiver(&d.home).as_deref(), Some(r.as_str()));
+        assert!(matches!(state(&d), Response::State { sessions, .. } if sessions.iter().filter(|s| s.receiver).map(|s| &s.id).eq([&r])));
+        assert_eq!(peers::receiver(&d, false).unwrap(), r, "kept");
+
+        // The receiver's: typed in now, then queued (not refused) while it hasn't started on it.
+        assert!(matches!(send(&d, &r, "first"), Response::Ok));
+        let Response::Queued { queued, why } = send(&d, &r, "second") else { panic!("not queued") };
+        assert_eq!((queued.text.as_str(), queued.from.as_deref()), ("second", Some(r.as_str())));
+        assert!(why.contains("hasn't started on the last"), "{why}");
+        assert!(matches!(peers::message_request(&d, &r, "me", Some(r.clone())), Response::Error { message } if message.contains("that's this session")));
+        assert!(matches!(peers::message_request(&d, &id, "hi", None), Response::Error { .. }), "nobody's");
+
+        // A new one: the old one closed, and an agent like any other.
+        let fresh = peers::receiver(&d, true).unwrap();
+        assert!(fresh != r && peers::find(&d, &r).is_err());
+        assert!(refused(send(&d, &r, "hi")));
+        assert_eq!(peers::load_receiver(&d.home).as_deref(), Some(fresh.as_str()));
+        // None at all, once WhatsApp is unlinked.
+        peers::receiver_off(&d);
+        assert!(refused(send(&d, &fresh, "hi")));
+        assert_eq!(peers::load_receiver(&d.home), None);
+        for s in [&id, &fresh] {
+            session(&d, s).pane.kill();
+        }
     }
 
     /// Claude asking on its screen alone (its folder trust, before any hook): a message would be

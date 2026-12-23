@@ -152,8 +152,11 @@ fn call(name: &str, args: &Value, me: Option<&str>) -> anyhow::Result<String> {
         }
         "send_message" => {
             let id = resolve(&mut ask, &arg("session").unwrap_or_default())?;
-            ask(Request::Message { id: id.clone(), text: arg("text").unwrap_or_default(), by: me.map(Into::into) })?;
-            Ok(format!("Sent to session {id}. Use read_session to see its answer once it's done."))
+            match ask(Request::Message { id: id.clone(), text: arg("text").unwrap_or_default(), by: me.map(Into::into) })? {
+                // Relayed for the user (WhatsApp's receiver): it waits its turn rather than being refused.
+                Response::Queued { why, .. } => Ok(format!("Queued for session {id}, not sent yet: {why}. dino types it in once it's ready.")),
+                _ => Ok(format!("Sent to session {id}. Use read_session to see its answer once it's done.")),
+            }
         }
         "create_session" => {
             let launcher = arg("agent").filter(|a| !a.is_empty()).unwrap_or_else(|| "claude".into());

@@ -594,7 +594,8 @@ pub enum Request {
         worktree: Option<String>,
     },
     /// Type `text` into session `id` and submit it, only while it's between turns: refused while
-    /// it works or waits on a permission. `by` is the session sending it.
+    /// it works or waits on a permission. `by` is the session sending it. From WhatsApp's receiver
+    /// (`Receiver`), it's the user's: as `UserMessage`, queued (`Queued`) rather than refused.
     Message {
         id: String,
         text: String,
@@ -616,6 +617,17 @@ pub enum Request {
     CancelQueued {
         id: String,
     },
+    /// The session WhatsApp talks to (`dino whatsapp`): the one kept, started again in place if
+    /// it ended, or, with `new` or none kept, a new Claude in a folder of its own (answers
+    /// `Created`). What it sends other sessions (`Message` with it as `by`) is the user's: it
+    /// reaches agents in bypass mode and waits its turn as `UserMessage` does.
+    Receiver {
+        #[serde(default)]
+        new: bool,
+    },
+    /// No session is WhatsApp's receiver any more (the bot was unlinked): its messages are an
+    /// agent's again.
+    ReceiverOff,
     /// Answer a question about session `id` (side chat); Claude reads it without disturbing it.
     /// Takes up to minutes; `AskCancel` stops it.
     Ask {
@@ -1310,6 +1322,9 @@ pub struct SessionInfo {
     /// messages wait for it to be sent or a turn to start, and other agents' are refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsent: bool,
+    /// It's the session WhatsApp talks to (`Request::Receiver`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receiver: bool,
 }
 
 /// A message from the user waiting for its session's turn to end (`Request::UserMessage`).
