@@ -79,8 +79,8 @@ can send it again. `?` and `<name>` are still answered.
 
 - It doesn't type into shells, only agents. It doesn't start shells.
 - It doesn't add to or clear what's half typed into an agent at the Mac. dino sees the keys typed
-  into a session, not what's in its input, so once anything is typed there (an arrow key brings
-  back an earlier prompt), a message to it waits until something is sent there with Enter, or the
+  into a session, not what's in its input, so once anything that can put text there is typed
+  (text, a new line, or Up or Down bringing back an earlier prompt), a message to it waits until something is sent there with Enter, or the
   agent starts a turn, or you `cancel` it. `?` says "unsent text at the Mac". Deleting the text
   doesn't count: dino can't tell it's all gone. So send or leave nothing typed in an agent before
   you leave the Mac; dino can't clear it from WhatsApp. Keys that answer a question on its screen

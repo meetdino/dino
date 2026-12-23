@@ -5967,7 +5967,8 @@ while (sysread(STDIN, my $c, 1)) {
         assert_eq!(queue(&d).1, 1);
         s.attached.fetch_sub(1, Ordering::Relaxed);
         peers::keys(&d, &s, b"please delete the old");
-        assert!(agent(&d).contains("unsent text in"));
+        let refused = agent(&d);
+        assert!(refused.ends_with("has unsent text at the Mac; message it once that's sent"), "a refusal, not a queue: {refused}");
         peers::deliver(&d);
         assert_eq!(queue(&d).1, 1, "not joined to the draft");
         // Sent (its Enter): that turn, then the third.
@@ -6075,10 +6076,16 @@ while (sysread(STDIN, my $c, 1)) {{
         peers::keys(&d, &s, b"3");
         d.proxy.stats.report(&id, Activity::Done);
         assert!(!unsent());
-        // Typed, then a turn starting: that turn took it.
+        // Typed mid-turn, and a permission prompt approved: the same turn, still there at its end.
+        d.proxy.stats.report(&id, Activity::Working);
         peers::keys(&d, &s, b"half a thought");
+        d.proxy.stats.report(&id, Activity::NeedsPermission("Bash".into()));
+        d.proxy.stats.report(&id, Activity::Working);
+        assert!(unsent(), "an approval isn't a turn starting");
+        d.proxy.stats.report(&id, Activity::Done);
         assert!(unsent());
         assert!(user("next").unwrap().1.contains("unsent text in"));
+        // A turn starting took it.
         d.proxy.stats.report(&id, Activity::Working);
         assert!(!unsent());
         d.proxy.stats.end_turn(&id);

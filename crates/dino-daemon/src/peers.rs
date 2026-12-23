@@ -98,8 +98,10 @@ pub(crate) fn message(d: &Daemon, id: &str, text: &str, by: Option<String>) -> a
     let s = find(d, id)?;
     anyhow::ensure!(by.as_deref() != Some(id), "that's this session; message another one");
     check(d, &s, text, false)?;
-    if let Some(why) = not_ready(d, &s) {
-        anyhow::bail!("{why}; message it once that's over");
+    match not_ready(d, &s) {
+        Some(NotReady::Busy(why)) => anyhow::bail!("{why}; message it once that's over"),
+        Some(NotReady::Draft) => anyhow::bail!("{} has unsent text at the Mac; message it once that's sent", called(&s)),
+        None => {}
     }
     *s.messaged_by.lock().unwrap() = by;
     send_input(&s, text.trim(), true);
@@ -125,22 +127,30 @@ fn check(d: &Daemon, s: &Session, text: &str, user: bool) -> anyhow::Result<()> 
 /// Why session `s` can't take a message this moment, if it can't: typed into a permission prompt
 /// or mid-turn, it would answer the wrong question; while someone types into it, or after what
 /// they typed and haven't sent, it would join their words and be sent with them.
-fn not_ready(d: &Daemon, s: &Session) -> Option<String> {
+fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
+    let busy = |why: String| Some(NotReady::Busy(why));
     // A question on its screen too (Claude's folder trust, its bypass warning, Codex's
     // approvals): Enter would answer it with its default.
     if let Some(what) = super::asking(d, s) {
-        return Some(format!("{} is waiting on you at the Mac ({})", called(s), what.trim_end_matches(['.', '?', ':'])));
+        return busy(format!("{} is waiting on you at the Mac ({})", called(s), what.trim_end_matches(['.', '?', ':'])));
     }
     if !idle(d, s) {
-        return Some(format!("{} is {}", called(s), status(d, s)));
+        return busy(format!("{} is {}", called(s), status(d, s)));
     }
     if s.attached.load(Ordering::Relaxed) > 0 && s.poked.lock().unwrap().is_some_and(|t| t.elapsed() < USER_TYPING) {
-        return Some(format!("someone is typing in {}", called(s)));
+        return busy(format!("someone is typing in {}", called(s)));
     }
     if s.draft.lock().unwrap().unsent(d.proxy.stats.session(&s.id).turns) {
-        return Some(format!("there's unsent text in {}'s input at the Mac; it goes once something is sent there (Enter)", called(s)));
+        return Some(NotReady::Draft);
     }
     None
+}
+
+enum NotReady {
+    /// Mid-turn, asking, or being typed into: why.
+    Busy(String),
+    /// Something typed into it may be in its input, unsent.
+    Draft,
 }
 
 /// Only an agent can be messaged, not a shell, which would run the message as a command. Another
@@ -232,7 +242,10 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
     }
     let why = match q.items.len() {
         0 if q.handed.is_some() => Some(format!("{} hasn't started on the last message yet", called(&s))),
-        0 => not_ready(d, &s),
+        0 => not_ready(d, &s).map(|n| match n {
+            NotReady::Busy(why) => why,
+            NotReady::Draft => format!("there's unsent text in {}'s input at the Mac; it goes once something is sent there (Enter)", called(&s)),
+        }),
         1 => Some("a message before it waits too".to_string()),
         n => Some(format!("{n} messages before it wait too")),
     };
@@ -343,10 +356,13 @@ impl Draft {
         self.pending = false;
     }
 
-    /// Keys a client typed, the session having started `turns` turns. Only Enter submits; keys
-    /// that can't put text in the input (Esc, Ctrl-C, Backspace, Shift+Tab) and what the terminal
-    /// reports rather than the user types (focus, the mouse, its answers to queries) leave it as
-    /// it was; every other key may have.
+    /// Keys a client typed, the session having started `turns` turns. Only Enter submits. Only
+    /// keys that can put text in the input count: text (typed, an IME's, pasted), a new line
+    /// (Shift+Enter, Alt+Enter, Ctrl-J), and an earlier prompt brought back (Up, Down, Ctrl-P,
+    /// Ctrl-N) or killed text yanked (Ctrl-Y). Moving the cursor, Tab (it toggles or completes
+    /// what's typed already), Esc, Ctrl-C, Backspace, a Ctrl key that shows or toggles something
+    /// (Ctrl-O, Ctrl-T), and what the terminal reports rather than the user types (focus, the
+    /// mouse, its answers to queries) leave it as it was.
     pub(crate) fn keys(&mut self, keys: &[u8], turns: u64) {
         let mut i = 0;
         while i < keys.len() {
@@ -372,66 +388,99 @@ impl Draft {
                         let end = (0..rest.len()).find(|&j| rest[j] == 0x07 || (rest[j] == 0x1b && rest.get(j + 1) == Some(&b'\\')));
                         i += 1 + end.map_or(rest.len(), |j| j + if rest[j] == 0x07 { 1 } else { 2 });
                     }
-                    // Esc itself.
-                    Some(0x1b) | None => {}
-                    // An arrow or F1-F4 (SS3), or Alt and a key.
-                    Some(_) => {
-                        i += if keys[i] == b'O' { 2 } else { 1 };
+                    // Up or Down as SS3, in the terminal's application mode; other SS3 keys move or
+                    // are function keys.
+                    Some(b'O') => {
+                        if matches!(keys.get(i + 1), Some(b'A' | b'B')) {
+                            self.text(turns);
+                        }
+                        i += 2;
+                    }
+                    // Alt+Enter: a new line. Alt and another key moves or deletes by word.
+                    Some(b'\r' | b'\n') => {
+                        i += 1;
                         self.text(turns);
                     }
+                    // Esc itself.
+                    Some(0x1b) | None => {}
+                    Some(_) => i += 1,
                 }
                 continue;
             }
             match b {
                 _ if self.pasting => self.text(turns),
                 b'\r' => self.submitted(),
-                // Ctrl-C, Ctrl-D, Backspace, Ctrl-U, Ctrl-K, Ctrl-W, Ctrl-L.
-                0x03 | 0x04 | 0x7f | 0x08 | 0x15 | 0x0b | 0x17 | 0x0c => {}
+                // Ctrl-J, Ctrl-P, Ctrl-N, Ctrl-Y.
+                b'\n' | 0x10 | 0x0e | 0x19 => self.text(turns),
+                // Tab and the other Ctrl keys.
+                _ if b < 0x20 || b == 0x7f => {}
+                // Text, the rest of a character's UTF-8 included.
                 _ => self.text(turns),
             }
         }
     }
 
     /// A control sequence: a bracketed paste's start or end, a key (legacy, or as the kitty
-    /// keyboard protocol sends it: `13u` Enter, `13;2u` Shift+Enter, `99;5u` Ctrl-C), or the
-    /// terminal reporting something.
+    /// keyboard protocol sends it: `13u` Enter, `13;2u` Shift+Enter, `97u` a), or the terminal
+    /// reporting something.
     fn csi(&mut self, params: &[u8], last: Option<u8>, turns: u64) {
-        // The terminal's reports: answers to queries (`?…c`, `?…u`, `>…c`), SGR mouse (`<…M`), the
-        // cursor's place (`…R`), focus (`I`, `O`).
-        if params.first().is_some_and(|c| b"?<>=".contains(c)) || matches!(last, Some(b'R' | b'I' | b'O' | b'c' | b'n' | b't' | b'y') | None) {
+        // The terminal's reports: answers to queries (`?…c`, `?…u`, `>…c`), SGR mouse (`<…M`).
+        if params.first().is_some_and(|c| b"?<>=".contains(c)) {
             return;
         }
         let params = std::str::from_utf8(params).unwrap_or_default();
+        let num = |p: &str| p.split(':').next().and_then(|n| n.parse::<u32>().ok());
+        let mut parts = params.split(';');
+        let (first, second, third) = (parts.next().unwrap_or(""), parts.next(), parts.next());
         match last {
-            Some(b'~') => match params {
-                "200" => self.pasting = true,
-                "201" => self.pasting = false,
-                // Delete.
-                p if p == "3" || p.starts_with("3;") => {}
-                _ => self.text(turns),
+            // Up and Down, with modifiers or not.
+            Some(b'A' | b'B') => self.text(turns),
+            Some(b'~') => match (params, num(first)) {
+                ("200", _) => self.pasting = true,
+                ("201", _) => self.pasting = false,
+                // xterm's modifyOtherKeys: `27;mods;key~`.
+                (_, Some(27)) => {
+                    let mods = second.and_then(num).unwrap_or(1).saturating_sub(1);
+                    if third.and_then(num).is_some_and(|key| typed_key(key, mods)) {
+                        self.text(turns);
+                    }
+                }
+                // Home, End, Insert, Delete, Page Up and Down, function keys.
+                _ => {}
             },
-            // Shift+Tab.
-            Some(b'Z') => {}
             Some(b'u') => {
-                let mut parts = params.split(';');
-                let key = parts.next().and_then(|k| k.split(':').next()).and_then(|k| k.parse::<u32>().ok()).unwrap_or(0);
-                let (mods, event) = parts.next().map_or((1, 1), |m| {
+                let key = num(first).unwrap_or(0);
+                let (mods, event) = second.map_or((1, 1), |m| {
                     let mut m = m.split(':').map(|n| n.parse::<u32>().unwrap_or(1));
                     (m.next().unwrap_or(1), m.next().unwrap_or(1))
                 });
-                let (mods, ctrl, shift) = (mods.saturating_sub(1), mods.saturating_sub(1) & 4 != 0, mods.saturating_sub(1) & 1 != 0);
+                let mods = mods.saturating_sub(1);
                 match key {
                     // A key let go.
                     _ if event == 3 => {}
                     13 if mods == 0 && !self.pasting => self.submitted(),
-                    27 | 127 | 8 => {}
-                    9 if shift => {}
-                    99 | 100 | 117 | 107 | 119 | 108 if ctrl => {}
-                    _ => self.text(turns),
+                    _ if typed_key(key, mods) => self.text(turns),
+                    _ => {}
                 }
             }
-            _ => self.text(turns),
+            // The cursor moved, focus, the cursor's place reported, Shift+Tab, function keys.
+            _ => {}
         }
+    }
+}
+
+/// Whether key `key` (a Unicode code point, as the kitty protocol and modifyOtherKeys name keys)
+/// with modifiers `mods` (1 Shift, 2 Alt, 4 Ctrl) can put text in an input: a character with or
+/// without Shift, Enter with any (a new line), Ctrl-J, Ctrl-P, Ctrl-N or Ctrl-Y.
+fn typed_key(key: u32, mods: u32) -> bool {
+    let ctrl = mods & 4 != 0;
+    match key {
+        13 => mods != 0,
+        106 | 112 | 110 | 121 if ctrl && mods & !4 == 0 => true,
+        // The kitty protocol's own keys (arrows, F keys, keypad) are in the Private Use Area.
+        57344..=63743 => false,
+        32..=126 | 160.. => mods & !1 == 0,
+        _ => false,
     }
 }
 
@@ -495,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_is_any_key_that_may_have_left_text_until_it_was_sent() {
+    fn a_draft_is_any_key_that_can_put_text_in_the_input_until_it_was_sent() {
         let typed = |keys: &[&[u8]]| {
             let mut d = Draft::default();
             for k in keys {
@@ -507,22 +556,53 @@ mod tests {
         assert!(typed(&[b"please delete the old"]));
         assert!(!typed(&[b"run it\r"]));
         assert!(typed(&[b"run it\r", b"and"]));
-        // An earlier prompt brought back: no character typed, but text in the input.
-        assert!(typed(&[b"\x1b[A"]));
-        assert!(typed(&[b"\x1bOA"]));
-        assert!(typed(&[b"\x1b[1;5D"]));
+        assert!(typed(&["ø".as_bytes()]), "an IME's text, or any not ASCII");
+        // An earlier prompt brought back, or killed text yanked: no character typed, text in the input.
+        for keys in [&b"\x1b[A"[..], b"\x1b[B", b"\x1bOA", b"\x1bOB", b"\x1b[1;2A", b"\x10", b"\x0e", b"\x19", b"\x1b[112;5u"] {
+            assert!(typed(&[keys]), "{keys:?}");
+        }
         // Shift+Enter, Alt+Enter, Ctrl-J: a new line, not sent.
-        assert!(typed(&[b"abc\x1b[13;2u"]));
-        assert!(typed(&[b"\x1b[13;2u"]));
-        assert!(typed(&[b"abc\x1b\r"]));
-        assert!(typed(&[b"abc\n"]));
-        assert!(typed(&[b"\x1b[27;2;13~"]));
+        for keys in [&b"\x1b[13;2u"[..], b"\x1b\r", b"\n", b"\x1b[27;2;13~", b"\x1b[106;5u"] {
+            assert!(typed(&[keys]), "{keys:?}");
+        }
         assert!(!typed(&[b"abc\x1b[13u"]), "the kitty protocol's Enter");
         // Only a submit empties it: what Backspace or Ctrl-C left isn't known.
         assert!(typed(&[b"ab", b"\x7f\x7f"]));
         assert!(typed(&[b"abc\x03"]));
-        // Keys that can't put text there, on their own.
-        for keys in [&b"\x7f"[..], b"\x03", b"\x1b", b"\x1b\x1b", b"\x1b[Z", b"\x1b[3~", b"\x15", b"\x1b[27u", b"\x1b[99;5u", b"\x1b[9;2u"] {
+        // Keys that can't put text there: Backspace, Ctrl-C, Esc, Shift+Tab, Delete, Ctrl-U, Tab,
+        // the cursor moved (Left, Right, Home, End, by word with Alt), Ctrl-O (Claude's "ctrl+o to
+        // expand"), Ctrl-T, Ctrl-B, Page Up, F5, and their kitty forms.
+        for keys in [
+            &b"\x7f"[..],
+            b"\x03",
+            b"\x1b",
+            b"\x1b\x1b",
+            b"\x1b[Z",
+            b"\x1b[3~",
+            b"\x15",
+            b"\t",
+            b"\x1b[C",
+            b"\x1b[D",
+            b"\x1b[H",
+            b"\x1b[F",
+            b"\x1bOC",
+            b"\x1bOH",
+            b"\x1b[1;5C",
+            b"\x1bb",
+            b"\x1bf",
+            b"\x0f",
+            b"\x14",
+            b"\x02",
+            b"\x1b[5~",
+            b"\x1b[15~",
+            b"\x1b[27u",
+            b"\x1b[99;5u",
+            b"\x1b[111;5u",
+            b"\x1b[9u",
+            b"\x1b[9;2u",
+            b"\x1b[57399u",
+            b"\x1b[27;5;111~",
+        ] {
             assert!(!typed(&[keys]), "{keys:?}");
         }
         // What the terminal reports: focus, the mouse, the cursor, answers to queries, key releases.
@@ -544,10 +624,10 @@ mod tests {
         // A paste, Enter in it included, is text until Enter after it.
         assert!(typed(&[b"\x1b[200~line one\rline two\x1b[201~"]));
         assert!(!typed(&[b"\x1b[200~line one\rline two\x1b[201~", b"\r"]));
-        // The kitty keyboard protocol's keys.
+        // The kitty keyboard protocol's text, Shift or not.
         assert!(typed(&[b"\x1b[97u"]));
+        assert!(typed(&[b"\x1b[65;2u"]));
         assert!(!typed(&[b"\x1b[97u\x1b[13u"]));
-        assert!(typed(&[b"\x1b[97;5u"]), "Ctrl-A: what it does isn't known");
 
         // A turn started since it was typed took it.
         let mut d = Draft::default();
