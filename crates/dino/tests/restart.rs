@@ -209,7 +209,8 @@ fn unsent_text_is_still_unsent_after_dinod_becomes_another_dino() {
     assert!(unsent());
     assert!(dir.restart().contains("kept running"));
     assert!(unsent(), "the dino that took over knows of it");
-    assert!(matches!(dir.ask(&Request::SendKeys { id: id.clone(), text: "\r".into() }), Response::Ok));
+    // Sent.
+    assert!(matches!(dir.ask(&Request::SendInput { id: id.clone(), text: String::new(), submit: true }), Response::Ok));
     assert!(!unsent());
 }
 
