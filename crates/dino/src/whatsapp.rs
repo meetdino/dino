@@ -1298,7 +1298,8 @@ fn serve() -> anyhow::Result<()> {
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| anyhow::anyhow!("couldn't run {}: {e}\n{INSTALL}", whatspipe.display()))?;
-        let (mut stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let mut stdin: Box<dyn Write> = Box::new(stdin);
         {
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -1410,12 +1411,14 @@ fn serve() -> anyhow::Result<()> {
                 }
             }
             let _ = stdin.flush();
-            // Its run ends here, not when its output does (what it started may hold that open):
-            // what it didn't say went is sent again when the next is ready.
+            // Stopped, its run ends with its output (`Event::Ended`): what it said before that is
+            // handled first, so a part that went just before isn't sent again; what it didn't
+            // say went is sent again when the next is ready.
             if bot.stuck(Instant::now()) {
-                let _ = child.kill();
-                bot.on_failed_all("whatspipe said nothing", Instant::now(), &mut dino);
-                break;
+                if let Err(e) = stop(&mut child, STOP_GRACE) {
+                    eprintln!("dino whatsapp: couldn't stop whatspipe: {e}");
+                }
+                stdin = Box::new(std::io::sink());
             }
         }
         drop(stdin);
@@ -1436,6 +1439,24 @@ fn serve() -> anyhow::Result<()> {
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
     Ok(())
+}
+
+/// How long whatspipe has to end once asked to (SIGTERM) before it's made to (SIGKILL).
+const STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// `child` stopped: asked to (SIGTERM), then made to (SIGKILL) if it hasn't ended `grace` later.
+fn stop(child: &mut std::process::Child, grace: Duration) -> std::io::Result<std::process::ExitStatus> {
+    // SAFETY: a signal to a process this owns and hasn't waited for, so its id isn't reused.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let until = Instant::now() + grace;
+    while Instant::now() < until {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.kill()?;
+    child.wait()
 }
 
 /// Who pings go to: the numbers whatspipe allows, as it says now.
@@ -2360,6 +2381,33 @@ mod tests {
         bot.on_sent("r1/1/2", &mut fake);
         assert!(fake.sessions[0].asked.is_empty());
         assert_eq!(bot.next_due(), None);
+    }
+
+    /// whatspipe is asked to stop and given a moment to before it's made to: one that ends when
+    /// asked ends then, by itself; one that doesn't is killed once the moment's up.
+    #[test]
+    fn whatspipe_is_asked_to_stop_before_its_made_to() {
+        use std::os::unix::process::ExitStatusExt;
+        let sh = |script: &str| Command::new("/bin/sh").args(["-c", script]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut polite = sh("trap 'echo bye; exit 0' TERM; echo up; while :; do sleep 0.05; done");
+        let mut out = BufReader::new(polite.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let t = Instant::now();
+        let status = stop(&mut polite, Duration::from_secs(3)).unwrap();
+        assert_eq!(status.code(), Some(0), "ended by itself: {status:?}");
+        assert!(t.elapsed() < Duration::from_secs(2));
+        line.clear();
+        out.read_line(&mut line).unwrap();
+        assert_eq!(line, "bye\n");
+        let mut stubborn = sh("trap '' TERM; echo up; while :; do sleep 0.05; done");
+        let mut out = BufReader::new(stubborn.stdout.take().unwrap());
+        line.clear();
+        out.read_line(&mut line).unwrap();
+        let t = Instant::now();
+        let status = stop(&mut stubborn, Duration::from_millis(500)).unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(t.elapsed() >= Duration::from_millis(500));
     }
 
     /// An answer dinod stops owing that the bot didn't send (the receiver in another conversation,
