@@ -199,11 +199,9 @@ struct Session {
     died: Mutex<Option<killed::Died>>,
     /// What it was started again after, and when (see `SessionInfo::came_back`).
     came_back: Mutex<Option<(String, Instant)>>,
-    /// The agent that was typed into this shell and has gone, until it's known how.
-    typed_gone: Mutex<Option<killed::Gone>>,
     /// The agent last typed into this shell, as last saved: what Resume goes on with once it's gone.
     was: Mutex<Option<typed::Typed>>,
-    /// That agent is on its way back to it.
+    /// That agent has gone, or is on its way back.
     back: Mutex<Option<typed::Back>>,
     /// What else runs its conversation, as last looked at (see `runner`).
     elsewhere: Mutex<Option<ipc::RunningElsewhere>>,
@@ -2231,8 +2229,14 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         subs.lock().unwrap().retain(|(_, tx)| tx.send(bytes.to_vec()).is_ok());
     };
     let adopted = handed.is_some();
+    // An agent of its shell's that has gone or is on its way back, and whether the prompt it was
+    // to be typed at has been drawn: the dinod before saw that one.
+    let (mut back, mut seen_prompt) = (None, false);
     let pane = match (handed, spec) {
-        (Some((t, master, pane)), _) => {
+        (Some((mut t, master, pane)), _) => {
+            if let Some((b, seen)) = t.back.take() {
+                (back, seen_prompt) = (Some(typed::Back { prompts: pane.shared.prompts.load(Ordering::Relaxed), ..b }), seen);
+            }
             pane.adopt(master, t.pid, tap)?;
             pane
         }
@@ -2293,7 +2297,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         args,
         cwd,
         started_at: restore.as_ref().map_or_else(now_secs, |r| r.started_at),
-        agent_session: Mutex::new(agent_session),
+        agent_session: Mutex::new(back.as_ref().filter(|b| b.ran.is_none()).and_then(|b| b.agent.conversation.clone()).or(agent_session)),
         pane,
         subscribers,
         last_output,
@@ -2332,9 +2336,8 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         since: Instant::now(),
         died: Mutex::default(),
         came_back: Mutex::new(why.map(|w| (w, Instant::now()))),
-        typed_gone: Mutex::default(),
         was: Mutex::new(restore.as_ref().and_then(|r| r.was.clone().or_else(|| r.typed.clone()))),
-        back: Mutex::default(),
+        back: Mutex::new(back),
         elsewhere: Mutex::new(elsewhere),
         takes: AtomicBool::new(waits && restore.as_ref().is_some_and(|r| r.takes)),
         moving_to: Mutex::default(),
@@ -2355,7 +2358,11 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         fallbacks::set(d, &settings, &providers::list(), &s);
         sync_shell_agents(d, &s, &Settings::load());
         if let Some(t) = typed {
-            typed::bring_back(d, &s, t, shown, std::time::Duration::ZERO, None);
+            typed::bring_back(d, &s, t, shown, None);
+        }
+        // Have another drawn.
+        if seen_prompt {
+            s.pane.write(b"\x03".to_vec());
         }
         if s.server.is_some() && !s.pane.is_exited() {
             agentserver::follow(d.proxy.stats.clone(), s);
@@ -3942,7 +3949,7 @@ fn start_again(d: &Daemon, s: &Arc<Session>) -> anyhow::Result<Option<ipc::Runni
             anyhow::bail!("{} {there}", was.agent);
         }
         let there = was.conversation.as_deref().and_then(|c| runner::elsewhere(d, &was.agent, c, &s.id));
-        typed::bring_back(d, s, was, s.pane.shared.prompts.load(Ordering::Relaxed), std::time::Duration::ZERO, None);
+        typed::bring_back(d, s, was, s.pane.shared.prompts.load(Ordering::Relaxed), None);
         // Whatever stands half typed at its prompt goes, and a new prompt is drawn.
         s.new_prompt();
         return Ok(there);
@@ -4297,7 +4304,7 @@ fn watch_shells(d: &Daemon) {
         }
         if let Some(f) = &found {
             // Not the one it's back in place of, on its way out.
-            s.back.lock().unwrap().take_if(|b| b.is_typed());
+            s.back.lock().unwrap().take_if(|b| b.typed);
             typed::seen(d, &s, f);
         }
     }
@@ -8349,6 +8356,88 @@ while (1) {
         assert!(why.contains("stopped reading halfway") && why.contains("Enter is pressed"), "{why}");
         assert!(s.draft.lock().unwrap().is_pending());
         assert_eq!(d.queues.lock().unwrap()[&id].items[0].text, message.trim());
+        kill(&d, &id);
+    }
+
+    /// A dino whose shell is `program`, and what its `claude` was run with: one that writes that to
+    /// `runs` in `dir`, and waits.
+    fn shell_with_a_claude(program: &str, dir: &Path) -> (Arc<Daemon>, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let runs = dir.join("runs");
+        let _ = std::fs::remove_file(&runs);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let script = format!("#!/bin/bash\n[ \"$1\" = --settings ] && shift 2\necho \"$*\" >> '{}'\nexec -a claude /usr/bin/perl -e 'sleep 600'\n", runs.display());
+        std::fs::write(dir.join("bin/claude"), script).unwrap();
+        std::fs::set_permissions(dir.join("bin/claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        (test_daemon(vec![LauncherInfo { program: program.into(), ..shell() }]), runs)
+    }
+
+    /// What's typed again below: a view, which needs no conversation.
+    fn a_view() -> typed::Typed {
+        typed::Typed { agent: "claude".into(), args: vec!["attach".into(), "79c1e57a".into()], ..Default::default() }
+    }
+
+    /// Keys on their way to an agent as it died end up at its shell's prompt, before dino has seen
+    /// it gone: its command isn't run with them in front. And a shell that says nothing of how its
+    /// agent ended is given up on aloud, a good while later.
+    #[test]
+    fn an_agents_command_is_typed_on_its_own() {
+        let dir = test_home().join("typed-claude-keys");
+        let (d, runs) = shell_with_a_claude("/bin/bash", &dir);
+        let id = own_shell(&d, "9624", &dir);
+        let s = session(&d, &id);
+        let drawn = || s.pane.shared.prompts.load(Ordering::Relaxed);
+        s.pane.write(format!("PATH='{}':\"$PATH\"; export PATH\r", dir.join("bin").display()).into_bytes());
+        wait_for("its prompt", || drawn() > 1);
+        // Its shell hasn't said how the last one ended: waited for, then left, saying so.
+        let gone = |ago: u64| {
+            let at = Instant::now() - std::time::Duration::from_secs(ago);
+            *s.back.lock().unwrap() = Some(typed::Back { agent: a_view(), prompts: drawn(), at, ran: Some(std::time::Duration::from_secs(60)), died: None, typed: false });
+            killed::in_shell(&d, &s);
+            s.back.lock().unwrap().is_some()
+        };
+        assert!(gone(30) && s.came_back.lock().unwrap().is_none());
+        assert!(!gone(61));
+        assert!(s.came_back.lock().unwrap().as_ref().unwrap().0.contains("hasn't said how"));
+
+        s.pane.write(b"echo half-typed ".to_vec());
+        wait_for("that at its prompt", || s.pane.text(0).contains("echo half-typed"));
+        typed::bring_back(&d, &s, a_view(), drawn() - 1, None);
+        wait_for("it run", || {
+            typed::watch(&d);
+            runs.exists()
+        });
+        assert_eq!(std::fs::read_to_string(&runs).unwrap(), "attach 79c1e57a\n");
+        kill(&d, &id);
+    }
+
+    /// A shell that asks something as it starts (oh-my-zsh, whether to update) is quiet, and hasn't
+    /// drawn a prompt: its agent's command isn't the answer.
+    #[test]
+    fn an_agents_command_never_answers_what_its_shell_asks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("typed-claude-asked");
+        let (program, answer) = (dir.join("bash"), dir.join("answer"));
+        let (d, runs) = shell_with_a_claude(&program.display().to_string(), &dir);
+        let _ = std::fs::remove_file(&answer);
+        let asks = "#!/bin/bash\n[ \"$1\" = -c ] && exec /bin/bash \"$@\"\nprintf 'Update? [Y/n] '; read a; echo \"$a\" > 'ANSWER'\nPATH='BIN':\"$PATH\" exec /bin/bash \"$@\"\n";
+        std::fs::write(&program, asks.replace("ANSWER", &answer.display().to_string()).replace("BIN", &dir.join("bin").display().to_string())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let id = own_shell(&d, "9625", &dir);
+        let s = session(&d, &id);
+        typed::bring_back(&d, &s, a_view(), 0, None);
+        let since = Instant::now();
+        while since.elapsed() < std::time::Duration::from_secs(7) {
+            typed::watch(&d);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(!answer.exists(), "{}", s.pane.text(0));
+        s.pane.write(b"n\r".to_vec());
+        wait_for("it run at the prompt", || {
+            typed::watch(&d);
+            runs.exists()
+        });
+        assert_eq!(std::fs::read_to_string(&answer).unwrap(), "n\n");
         kill(&d, &id);
     }
 

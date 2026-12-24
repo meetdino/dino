@@ -336,12 +336,14 @@ fn no_more_files_are_open_after_each_time_dinod_becomes_another_dino() {
     let dir = Dir::new("files", Some("open"));
     let id = dir.shell();
     let (shell, dinod) = dir.pids(&id, "before");
-    // Its count once it has settled after becoming this dino, the lowest of a few looks (a
-    // connection, a look at a repository come and go).
+    // Its count once it has settled after becoming this dino, the middle one of a few looks (a
+    // connection, a look at a repository come and go, and its own connections come a moment later).
     let settled = |n: &str| {
         assert!(dir.restart().contains("kept running"));
         assert_eq!(dir.pids(&id, n), (shell, dinod));
-        (0..20).map(|_| (std::thread::sleep(Duration::from_millis(100)), open_files(dinod)).1).min().unwrap()
+        let mut looks: Vec<usize> = (0..20).map(|_| (std::thread::sleep(Duration::from_millis(100)), open_files(dinod)).1).collect();
+        looks.sort_unstable();
+        looks[looks.len() / 2]
     };
     let first = settled("first");
     let later = [settled("second"), settled("third"), settled("fourth")];

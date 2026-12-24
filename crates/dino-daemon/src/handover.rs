@@ -11,7 +11,8 @@
 //! What isn't handed over starts as it does after dinod restarts: what a shell's last command
 //! printed and how it ended, notices not yet read, Codex models found unavailable, which account
 //! answered whom. What would be worse than that, or wrong on screen, is: the folder a shell is in,
-//! the builds left running by sessions before, the accounts found spent and their usage windows.
+//! the builds left running by sessions before, the accounts found spent and their usage windows, an
+//! agent on its way back to its shell (a dino before that says nothing of one: it isn't had back).
 //!
 //! `dino restart` asks for it (crates/dino/src/client.rs), and starts dinod as after `dino stop`
 //! whenever this doesn't come through: the dino asked can't take over (it says why, and goes on),
@@ -91,6 +92,10 @@ pub(crate) struct Terminal {
     /// Something typed into it may be in its input, unsent (see `peers::Draft`).
     #[serde(default)]
     pub draft: bool,
+    /// An agent typed into it that has gone or is on its way back, and whether its shell has drawn
+    /// a prompt since.
+    #[serde(default)]
+    pub back: Option<(crate::typed::Back, bool)>,
 }
 
 /// A session closed with time left to undo it: where it was in the list, and how long is left.
@@ -278,13 +283,20 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         return anyhow::anyhow!("couldn't keep the terminals' screens: {e}");
     }
     let unread_since = now_ms();
+    // What's become of the agents in its shells by now, and said of it there, only this dinod knows.
+    crate::watch_shells(d);
+    sessions.iter().for_each(|s| crate::killed::in_shell(d, s));
     let mut terminals = vec![];
     for s in sessions.iter().chain(closed.iter().map(|c| &c.0)).filter(|s| !s.pane.is_exited()) {
         let (Some(master), Some(pid)) = (s.pane.master_fd(), s.pane.pid()) else { continue };
         let (cols, rows) = s.pane.size();
         let shell_cwd = s.pane.shared.cwd.lock().unwrap().clone();
         let draft = s.draft.lock().unwrap().is_pending();
-        terminals.push(Terminal { id: s.id.clone(), master, pid, cols, rows, cwd: s.cwd.clone(), server: s.server.clone(), reach: s.reach.clone(), shell_cwd, draft });
+        let back = s.back.lock().unwrap().clone().map(|b| {
+            let seen = s.pane.shared.prompts.load(Ordering::Relaxed) > b.prompts;
+            (b, seen)
+        });
+        terminals.push(Terminal { id: s.id.clone(), master, pid, cols, rows, cwd: s.cwd.clone(), server: s.server.clone(), reach: s.reach.clone(), shell_cwd, draft, back });
     }
     // Their screens, scrollback and all, each on a thread of its own: that's most of the wait.
     let screens = std::thread::scope(|scope| {
@@ -529,7 +541,7 @@ mod tests {
         let now = [fields(&record), fields(&record["terminals"][0]), fields(&record["kept"]), fields(&closed)];
         let known = [
             "format from unread_since socket lock proxy remote kept launchd terminals closed leftovers whatsapp whatsapp_since whatsapp_build",
-            "id master pid cols rows cwd server reach shell_cwd draft",
+            "id master pid cols rows cwd server reach shell_cwd draft back",
             "secret tokens sessions limited quotas",
             "session at left_ms",
         ];

@@ -195,6 +195,8 @@ in_both_shells! {
     a_shell_is_kept_when_its_agent_starts_again
     a_typed_agents_keys_are_never_saved
     a_question_stands_until_its_answered
+    a_killed_agent_comes_back_in_a_shell_slow_to_its_prompt
+    an_agent_on_its_way_back_comes_back_under_the_next_dinod
     a_suspended_agent_isnt_started_a_second_time
     of_two_suspended_in_a_shell_neither_is_started_again
     a_message_whose_agent_dies_before_its_return_isnt_lost
@@ -1523,6 +1525,40 @@ fn a_question_stands_until_its_answered() {
         wait(20, "its menu", || (state() == "needs:A menu is open in Claude").then_some(()));
         lab.keys(&id, &["\u{1b}"]);
         wait(20, "it closed", || (!state().starts_with("needs:")).then_some(()));
+    }
+}
+
+/// A shell that takes its time to draw its prompt, as they do on a busy Mac, still has its killed
+/// agent back.
+fn a_killed_agent_comes_back_in_a_shell_slow_to_its_prompt() {
+    let Some(lab) = Lab::if_installed("slow-prompt") else { return };
+    lab.startup_file("precmd() { [ -e ~/slow ] && /bin/sleep 9; true }\n");
+    let id = lab.shell_with("claude");
+    lab.turn(&id, "one");
+    let (conversation, pid) = lab.idle_on(&id);
+    std::fs::write(lab.dir.join("home/slow"), "").unwrap();
+    signal(pid, libc::SIGTERM);
+    wait(60, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
+    assert!(lab.session(&id)["came_back"].as_str().unwrap_or_default().ends_with("; resumed"), "{}", lab.session(&id));
+}
+
+/// dinod handing over while an agent is on its way back to its shell: the next one has it back, and
+/// gives it what waits for it. Its shell may not have said yet how it ended, or be at its prompt.
+fn an_agent_on_its_way_back_comes_back_under_the_next_dinod() {
+    let Some(lab) = Lab::if_installed("handed-back") else { return };
+    for after in [0, 1200, 2200] {
+        let id = lab.shell_with("claude");
+        lab.turn(&id, "one");
+        let (conversation, pid) = lab.idle_on(&id);
+        signal(pid, libc::SIGTERM);
+        let words = format!("after {after}");
+        lab.ask(json!({"type": "user_message", "id": id, "text": words, "from": "lab"}));
+        std::thread::sleep(Duration::from_millis(after));
+        lab.dino(&["restart"]);
+        wait(60, "its message", || lab.pong(&id).filter(|(_, w)| *w == words));
+        let (now, new) = lab.idle_on(&id);
+        assert!(now == conversation && new != pid);
+        lab.ask(json!({"type": "kill", "id": id}));
     }
 }
 
