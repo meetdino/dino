@@ -1699,14 +1699,15 @@ fn only_a_turn_that_was_cut_off_is_gone_on_with() {
 #[test]
 fn an_agent_is_told_to_go_on_once_whatever_dinod_does_meanwhile() {
     let Some(mut lab) = Lab::if_installed("told-restart") else { return };
-    for hands_over in [true, false] {
+    // Handed over at once, before this dinod has started it again; and once that's under way.
+    for (hands_over, at_once) in [(true, true), (true, false), (false, false)] {
         let id = lab.new_session("claude", &[]);
         lab.turn(&id, "one");
         let (conversation, pid) = lab.long_turn(&id, "SLEEP 90");
         signal(pid, libc::SIGKILL);
         let noted = || std::fs::read_to_string(lab.dir.join("dino/queued.json")).is_ok_and(|q| q.contains("From dino: this agent was killed"));
         let until = Instant::now() + Duration::from_secs(20);
-        while !noted() {
+        while !at_once && !noted() {
             assert!(Instant::now() < until, "noted");
             std::thread::sleep(Duration::from_millis(20));
         }

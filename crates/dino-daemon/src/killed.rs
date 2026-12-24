@@ -258,6 +258,15 @@ pub(crate) fn there(d: &Daemon, s: &Session, f: &FoundSession) {
     *s.back.lock().unwrap() = None;
 }
 
+/// `s`'s own agent, dead in the middle of a turn as this dinod hands over, is told to go on with it
+/// by the next one, which starts it again: what's queued is kept.
+pub(crate) fn told_by_the_next(d: &Daemon, s: &Session) {
+    if let Some(x) = died(d, s).filter(|x| x.cut && !x.given_up) {
+        let conversation = s.agent_session.lock().unwrap().clone();
+        tell(d, s, &s.agent_id, conversation.as_deref(), &x.how);
+    }
+}
+
 /// One look at the agents that died: each started again once its wait is over.
 pub(crate) fn watch(d: &Daemon) {
     let sessions: Vec<Arc<Session>> = d.sessions.lock().unwrap().iter().filter(|s| !s.replaced.load(Ordering::Relaxed)).cloned().collect();
