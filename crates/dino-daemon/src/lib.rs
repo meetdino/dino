@@ -193,9 +193,6 @@ struct Session {
     waits: bool,
     /// The user wants it here now: what runs it elsewhere is ended (see `runner`).
     takes: AtomicBool,
-    /// The agent that was typed into this shell, to type there again once its conversation, which
-    /// something else runs, is free.
-    typed_next: Mutex<Option<typed::Typed>>,
     /// When its program was started, or taken over from the dinod before.
     since: Instant,
     /// How its agent died, once it has with nobody asking (see `killed`).
@@ -206,6 +203,8 @@ struct Session {
     typed_gone: Mutex<Option<killed::Gone>>,
     /// The agent last typed into this shell, as last saved: what Resume goes on with once it's gone.
     was: Mutex<Option<typed::Typed>>,
+    /// That agent is on its way back to it.
+    back: Mutex<Option<typed::Back>>,
     /// What else runs its conversation, as last looked at (see `runner`).
     elsewhere: Mutex<Option<ipc::RunningElsewhere>>,
     /// Its agent has moved to another conversation, seen then, whose record isn't written yet:
@@ -227,9 +226,6 @@ struct Inside {
     /// The agent typed into it, while it runs there and dino follows it: the session's agent (see
     /// `typed`).
     found: Option<FoundSession>,
-    /// dino is starting that agent again (see `typed::restart`): until when it waits for it, and
-    /// the process it's quitting, which isn't it any more.
-    resuming: Option<(Instant, Option<u32>)>,
     /// When `found` was first seen, and how many prompts the shell had drawn by then.
     since: Option<(Instant, u64)>,
     /// The shell's own title from before the command started, put back when an agent leaves.
@@ -577,6 +573,7 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 watch_shells(&d);
                 killed::watch(&d);
+                typed::watch(&d);
             }
         });
     }
@@ -2247,13 +2244,17 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         (None, None) if waits => Pane::ended(&last_screen(d, &id), cols.max(20), rows.max(5), None),
         (None, None) => Pane::ended(&load_screen(&d.home, &id), cols.max(20), rows.max(5), ended.and_then(|r| r.exit_code)),
     };
+    // The prompts in it aren't the new shell's: how many there are.
+    let mut shown = 0u64;
     // Resumed after dinod stopped or crashed: what its pane showed then, above the agent's resume.
     if restore.is_some()
         && !adopted
         && !pane.is_exited()
         && let Some(before) = std::fs::read(live_screens_dir(&d.home).join(&id)).ok().filter(|b| !b.is_empty())
     {
-        pane.feed(&without_restart_marks(&before));
+        let before = without_restart_marks(&before);
+        shown = [b"\x1b]133;A", b"\x1b]133;N"].iter().map(|m| memchr::memmem::find_iter(&before, m).count() as u64).sum();
+        pane.feed(&before);
         // Back on the normal screen (it may have been saved with a full-screen program up),
         // and a line between then and now.
         pane.feed(NEW_PROGRAM);
@@ -2328,12 +2329,12 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         forked_from: Mutex::new(restore.as_ref().and_then(|r| r.forked_from.clone())),
         fork_pending: AtomicBool::new(restore.as_ref().is_some_and(|r| r.fork_pending)),
         waits,
-        typed_next: Mutex::default(),
         since: Instant::now(),
         died: Mutex::default(),
         came_back: Mutex::new(why.map(|w| (w, Instant::now()))),
         typed_gone: Mutex::default(),
-        was: Mutex::new(restore.as_ref().and_then(|r| r.was.clone())),
+        was: Mutex::new(restore.as_ref().and_then(|r| r.was.clone().or_else(|| r.typed.clone()))),
+        back: Mutex::default(),
         elsewhere: Mutex::new(elsewhere),
         takes: AtomicBool::new(waits && restore.as_ref().is_some_and(|r| r.takes)),
         moving_to: Mutex::default(),
@@ -2354,7 +2355,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         fallbacks::set(d, &settings, &providers::list(), &s);
         sync_shell_agents(d, &s, &Settings::load());
         if let Some(t) = typed {
-            typed::resume(d, &s, t, false);
+            typed::bring_back(d, &s, t, shown, std::time::Duration::ZERO, None);
         }
         if s.server.is_some() && !s.pane.is_exited() {
             agentserver::follow(d.proxy.stats.clone(), s);
@@ -3395,11 +3396,12 @@ fn state(d: &Daemon) -> Response {
             let local_url = s.local_url.lock().unwrap().clone();
             let messaged_by = s.messaged_by.lock().unwrap().clone();
             // A shell whose agent ended has the conversation still: Resume goes on with it there.
-            let was = s.was.lock().unwrap().clone().filter(|_| s.agent_now() == "shell").and_then(|t| t.conversation);
+            let plain = s.agent_now() == "shell";
+            let was = s.was.lock().unwrap().clone().filter(|_| plain).and_then(|t| t.conversation);
             let conversation = s.agent_session.lock().unwrap().clone().or(was);
             let typed_at = *s.typed.lock().unwrap();
             let came_back = s.came_back.lock().unwrap().as_ref().filter(|(_, at)| typed_at.is_none_or(|t| t < *at)).map(|(why, _)| why.clone());
-            let running_elsewhere = s.elsewhere.lock().unwrap().clone().map(|e| ipc::RunningElsewhere { then_here: s.waits || s.typed_next.lock().unwrap().is_some(), ..e });
+            let running_elsewhere = s.elsewhere.lock().unwrap().clone().map(|e| ipc::RunningElsewhere { then_here: s.waits || s.back.lock().unwrap().is_some(), ..e });
             let peer_name = peer_name_of(s);
             let network_address = network::conversation(s).and_then(|c| d.network.of(&s.id, &c));
             let shell_cwd = s.pane.shared.cwd.lock().unwrap().clone();
@@ -3850,11 +3852,6 @@ fn attachable(d: &Daemon, id: &str) -> Option<Arc<Session>> {
 /// with them, under the same id. Attached clients see the socket drop without an exit and
 /// reattach (see `dino attach`), so the terminal carries on.
 fn restart(d: &Daemon, id: &str, controls: Controls) -> anyhow::Result<()> {
-    // An agent typed into a shell starts again in it; the shell goes on.
-    let typed = d.sessions.lock().unwrap().iter().find(|s| s.id == id && !s.pane.is_exited() && s.typed().is_some()).cloned();
-    if let Some(s) = typed {
-        return typed::restart(d, &s, controls);
-    }
     restart_with(d, id, |saved| {
         if saved.controls.model != controls.model {
             d.proxy.stats.reset_context(id);
@@ -3944,9 +3941,11 @@ fn start_again(d: &Daemon, s: &Arc<Session>) -> anyhow::Result<Option<ipc::Runni
         if let Some(there) = typed::suspended(s, &was) {
             anyhow::bail!("{} {there}", was.agent);
         }
+        let there = was.conversation.as_deref().and_then(|c| runner::elsewhere(d, &was.agent, c, &s.id));
+        typed::bring_back(d, s, was, s.pane.shared.prompts.load(Ordering::Relaxed), std::time::Duration::ZERO, None);
         // Whatever stands half typed at its prompt goes, and a new prompt is drawn.
         s.new_prompt();
-        return Ok(typed::resume(d, s, was, false));
+        return Ok(there);
     }
     if !s.waits {
         // In the mode it was last in, which it may have switched to since it started.
@@ -4237,11 +4236,9 @@ fn watch_shells(d: &Daemon) {
         }
         let (due, gone, left) = {
             let mut i = s.inside.lock().unwrap();
-            // dino is starting its agent again: at the prompt meanwhile, it's still the shell's agent.
-            let resuming = i.resuming.is_some_and(|(until, _)| Instant::now() < until);
             let mut gone = false;
             let mut left = None;
-            if fg.is_none() && !resuming {
+            if fg.is_none() {
                 // Agents set the title, and change it again on the way out: put the shell's back.
                 // So does a tmux client (its server's title, or the command line).
                 if i.found.is_some() || i.tmux.is_some() {
@@ -4257,13 +4254,9 @@ fn watch_shells(d: &Daemon) {
                     }
                 }
                 gone = i.found.is_some();
-                // Not one dino was still starting there.
-                left = i.found.clone().filter(|f| f.pid.is_some()).zip(i.since);
+                left = i.found.clone().zip(i.since);
                 // Taken at the prompt: an agent can retitle before a poll sees it start.
                 *i = Inside { before: Some(s.pane.title()), ..Inside::default() };
-            } else if fg.is_none() {
-                // At the prompt, its agent about to be typed there again.
-                i.before = Some(s.pane.title());
             } else if i.before.is_none() {
                 i.before = Some(s.pane.title());
             }
@@ -4287,14 +4280,6 @@ fn watch_shells(d: &Daemon) {
         }
         let mut i = s.inside.lock().unwrap();
         let before = i.before.take();
-        let resuming = i.resuming.filter(|(until, _)| Instant::now() < *until);
-        // While dino starts it again, the process quitting, or what the shell runs before the line
-        // is typed, isn't it.
-        if let Some((_, quitting)) = resuming
-            && found.as_ref().is_none_or(|f| f.pid == quitting)
-        {
-            found = i.found.clone();
-        }
         let back = found.as_ref().is_some_and(|f| f.pid.is_some());
         // Not the agent it had: that one exited, and another program started between two looks, or
         // it's what's left of it, in front until its shell has seen it end.
@@ -4302,7 +4287,7 @@ fn watch_shells(d: &Daemon) {
         let same = i.found.as_ref().and_then(|f| f.pid) == found.as_ref().and_then(|f| f.pid);
         let left = i.found.clone().zip(i.since).filter(|_| gone);
         let since = i.since.filter(|_| same).or_else(|| back.then(|| (Instant::now(), s.pane.shared.prompts.load(Ordering::Relaxed))));
-        *i = Inside { fg: Some(fg), fg_name, checked: Some(Instant::now()), found: found.clone(), resuming: resuming.filter(|_| !back), since, before, ..Inside::default() };
+        *i = Inside { fg: Some(fg), fg_name, checked: Some(Instant::now()), found: found.clone(), since, before, ..Inside::default() };
         drop(i);
         if let Some((f, (since, prompts))) = left {
             killed::left_shell(d, &s, &f, since, prompts);
@@ -4311,6 +4296,8 @@ fn watch_shells(d: &Daemon) {
             typed::left(d, &s);
         }
         if let Some(f) = &found {
+            // Not the one it's back in place of, on its way out.
+            s.back.lock().unwrap().take_if(|b| b.is_typed());
             typed::seen(d, &s, f);
         }
     }
@@ -4355,7 +4342,7 @@ fn follow_tmux(s: &Session, fg: u32, fg_name: &Option<String>) -> bool {
         let before = i.before.take().or_else(|| Some(s.pane.title()));
         // From here on: what rang before the client started isn't tmux's.
         let alerts = TmuxAlerts { bells, notices, ..TmuxAlerts::default() };
-        *i = Inside { fg: Some(fg), fg_name: fg_name.clone(), checked: Some(Instant::now()), found: None, resuming: None, since: None, before, tmux: None, alerts };
+        *i = Inside { fg: Some(fg), fg_name: fg_name.clone(), checked: Some(Instant::now()), found: None, since: None, before, tmux: None, alerts };
     }
     if let Some(v) = &view {
         // A bell: tmux says which windows rang. A notification only comes through from the pane
@@ -8159,6 +8146,7 @@ while (1) {
         assert_eq!(back.agent_now(), "codex");
         wait_for("it typed again after the restart", || {
             watch_shells(&d2);
+            typed::watch(&d2);
             runs().lines().count() == 2 && back.typed().is_some_and(|f| f.pid.is_some())
         });
         assert_eq!(runs().lines().nth(1), Some(format!("resume -m gpt-5.5 {conversation}").as_str()));
@@ -8170,6 +8158,7 @@ while (1) {
         back.pane.write(b"\x03".to_vec());
         wait_for("a plain shell", || {
             watch_shells(&d2);
+            typed::watch(&d2);
             back.typed().is_none() && back.agent_session.lock().unwrap().is_none()
         });
         let x = shown(&d2);
@@ -8227,11 +8216,6 @@ while (1) {
         let lost = typed::Typed { args: words(&["--permission-mode", "bypassPermissions"]), ..t.clone() };
         assert_eq!(typed::command_line(&d, &lost), None);
 
-        // Another model chosen in dino: nothing of it is typed again, where its flags would be.
-        let other = Controls { model: Some("opus".into()), ..mode::current(&d, &s) };
-        assert!(typed::restart(&d, &s, other).unwrap_err().to_string().contains("runs in the background"));
-        assert_eq!((runs().lines().count(), s.typed().and_then(|f| f.pid)), (1, Some(first)));
-
         // dinod restarts: the view is typed again in its shell.
         save_live_screens(&d, true);
         kill(&d, &id);
@@ -8242,6 +8226,7 @@ while (1) {
         back.pane.write(path.into_bytes());
         wait_for("it typed again after the restart", || {
             watch_shells(&d2);
+            typed::watch(&d2);
             runs().lines().count() == 2 && back.typed().is_some_and(|f| f.pid.is_some())
         });
         assert_eq!(runs().lines().nth(1), Some("attach 79c1e57a"));

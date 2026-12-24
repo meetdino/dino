@@ -14,7 +14,7 @@ use dino_core::agent::agent;
 use dino_core::controls;
 use dino_core::found::FoundSession;
 
-use super::{Daemon, STOPPING, Session, bump, headless, keep_screen, restart_saying, runner, save, say, stamp, typed};
+use super::{Daemon, STOPPING, Session, bump, headless, keep_screen, restart_saying, runner, say, stamp, typed};
 
 /// How long dino waits before it starts one again. A Mac shutting down, or its user logging out,
 /// ends every program within moments, dinod among them: nothing is started into that, and the
@@ -110,96 +110,75 @@ pub(crate) fn left(s: &Session) -> String {
     s.died.lock().unwrap().as_ref().map(|x| x.how.clone()).unwrap_or_default()
 }
 
-/// An agent typed into a shell that isn't running any more: kept until the shell says how it
-/// ended, to be typed again if it died.
+/// An agent typed into a shell that isn't running any more, until the shell says how it ended.
 pub(crate) struct Gone {
-    pub typed: typed::Typed,
-    /// How long it ran.
-    pub ran: Duration,
-    /// How many prompts the shell had drawn while it ran: one more, and its exit code is known.
-    pub prompts: u64,
-    pub at: Instant,
-    pub died: Option<Died>,
+    /// How long it ran, and how many prompts the shell had drawn before it left: one more, and its
+    /// exit code is known.
+    ran: Duration,
+    prompts: u64,
+    at: Instant,
 }
 
 /// How long a shell has to draw its prompt after its agent went, and say how that ended.
 const SAYS_WITHIN: Duration = Duration::from_secs(5);
 
 /// Agent `f` typed into shell `s`, there since `since` with `prompts` prompts drawn before it, has
-/// gone. Asked before what dino followed of it is let go.
+/// gone: its conversation stays the shell's to go on with (`Session::was`).
 pub(crate) fn left_shell(d: &Daemon, s: &Session, f: &FoundSession, since: Instant, prompts: u64) {
+    // dino is having it back already.
+    if s.back.lock().unwrap().is_some() {
+        return;
+    }
+    let mut was = s.was.lock().unwrap();
     // Ended for its conversation to go on in another session: that one's from now on.
     if runner::ended_by_dino(d, f.pid) {
-        *s.was.lock().unwrap() = None;
+        *was = None;
         return;
     }
     let conversation = s.agent_session.lock().unwrap().clone().or_else(|| Some(f.session_id.clone()).filter(|c| !c.is_empty()));
-    let Some(conversation) = conversation.filter(|_| agent(&f.agent).is_some_and(|a| a.view(&f.args).is_none())) else { return };
     // As it was last saved, its mode and model with it; else as it was typed.
-    let last = s.was.lock().unwrap().clone().filter(|t| t.conversation.as_deref() == Some(&conversation));
-    let typed =
-        last.unwrap_or_else(|| typed::Typed { agent: f.agent.clone(), conversation: Some(conversation), args: f.args.clone(), controls: controls::from_args(&f.agent, &f.args), cwd: f.cwd.clone() });
-    *s.was.lock().unwrap() = Some(typed.clone());
-    *s.typed_gone.lock().unwrap() = Some(Gone { typed, ran: since.elapsed(), prompts, at: Instant::now(), died: None });
+    if was.as_ref().is_none_or(|t| t.conversation != conversation) {
+        let view = agent(&f.agent).is_none_or(|a| a.view(&f.args).is_some());
+        *was = conversation.filter(|_| !view).map(|c| typed::Typed {
+            agent: f.agent.clone(),
+            conversation: Some(c),
+            controls: controls::from_args(&f.agent, &f.args),
+            args: f.args.clone(),
+            cwd: f.cwd.clone(),
+            config: None,
+        });
+    }
+    if was.is_some() {
+        *s.typed_gone.lock().unwrap() = Some(Gone { ran: since.elapsed(), prompts, at: Instant::now() });
+    }
 }
 
-/// The agent typed into `s` that died and is about to be typed again, for `typed::saved`.
-pub(crate) fn typed_back(s: &Session) -> Option<typed::Typed> {
-    s.typed_gone.lock().unwrap().as_ref().filter(|g| g.died.is_some()).map(|g| g.typed.clone())
-}
-
-/// One look at the agent that was typed into shell `s` and has gone.
-fn in_shell(d: &Daemon, s: &Arc<Session>) {
+/// One look at the agent that was typed into shell `s` and has gone: had back if it died, unless the
+/// shell is the user's again (something else runs there, or they type).
+fn in_shell(d: &Daemon, s: &Session) {
     let mut held = s.typed_gone.lock().unwrap();
-    let Some(gone) = held.as_mut() else { return };
-    // Nothing to go by until its shell has drawn its prompt, which says how it ended.
-    if gone.died.is_none() && s.pane.shared.prompts.load(Ordering::Relaxed) == gone.prompts && gone.at.elapsed() <= SAYS_WITHIN {
+    let Some(gone) = held.as_ref() else { return };
+    let user = *s.typed.lock().unwrap();
+    if s.pane.shared.prompts.load(Ordering::Relaxed) == gone.prompts && gone.at.elapsed() < SAYS_WITHIN {
         return;
     }
-    // Something else runs there, or the user is typing: the shell is theirs again.
-    if s.pane.is_exited() || s.pane.foreground() != s.pane.pid() || s.typed.lock().unwrap().is_some_and(|t| t > gone.at) {
-        *held = None;
-        return;
-    }
-    if gone.died.is_none() {
-        if s.pane.shared.prompts.load(Ordering::Relaxed) == gone.prompts {
-            *held = None;
-            return;
-        }
-        // What the shell says of it is how it ended only once it has.
-        if let Some(there) = typed::suspended(s, &gone.typed) {
-            say(s, &format!("{} {there}", gone.typed.agent));
-            *s.came_back.lock().unwrap() = Some((there, Instant::now()));
-            *held = None;
-            return;
-        }
-        let code = s.pane.shared.last_exit.lock().unwrap().unwrap_or(0) as u32;
-        let typed = s.typed.lock().unwrap().map(|t| gone.at.saturating_duration_since(t));
-        let Some(how) = died_of(&gone.typed.agent, code, gone.ran, typed) else {
-            *held = None;
-            return;
-        };
-        let x = note(d, &s.id, how);
-        if x.given_up {
-            say(s, &format!("{} {}", gone.typed.agent, x.how));
-            *held = None;
-            return;
-        }
-        gone.died = Some(x);
-        // Kept with its shell from now: dinod may be ending too (see `WAIT`).
-        drop(held);
-        save(d);
-        return;
-    }
-    let Some(x) = gone.died.clone().filter(|x| x.at.elapsed() >= WAIT && !STOPPING.load(Ordering::SeqCst)) else { return };
-    let t = gone.typed.clone();
+    let theirs = s.pane.is_exited() || s.pane.foreground() != s.pane.pid() || user.is_some_and(|t| t > gone.at);
+    let code = s.pane.shared.last_exit.lock().unwrap().unwrap_or(0) as u32;
+    let (prompts, ran, typed) = (gone.prompts, gone.ran, user.map(|t| gone.at.saturating_duration_since(t)));
     *held = None;
     drop(held);
-    eprintln!("{} dinod: session {}: {} {}; typing it again in its shell", stamp(), s.id, t.agent, x.how);
-    let back = format!("{}; resumed", x.how);
-    say(s, &format!("{} {back}", t.agent));
-    *s.came_back.lock().unwrap() = Some((back, Instant::now()));
-    typed::resume(d, s, t, true);
+    let Some(t) = s.was.lock().unwrap().clone().filter(|_| !theirs && s.pane.shared.prompts.load(Ordering::Relaxed) > prompts) else { return };
+    // What the shell says of it is how it ended only once it has.
+    if let Some(there) = typed::suspended(s, &t) {
+        say(s, &format!("{} {there}", t.agent));
+        return *s.came_back.lock().unwrap() = Some((there, Instant::now()));
+    }
+    let Some(how) = died_of(&t.agent, code, ran, typed) else { return };
+    let x = note(d, &s.id, how);
+    if x.given_up {
+        return say(s, &format!("{} {}", t.agent, x.how));
+    }
+    typed::bring_back(d, s, t, prompts, WAIT, Some(format!("{}; resumed", x.how)));
 }
 
 /// One look at the agents that died: each started again once its wait is over.

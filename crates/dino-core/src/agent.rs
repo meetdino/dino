@@ -381,12 +381,6 @@ pub trait Agent: Sync {
     fn interrupt_keys(&self) -> &'static [u8] {
         b"\x1b"
     }
-    /// What its terminal takes to quit it at its prompt and leave the terminal as it found it, as
-    /// the user would press it; empty when a SIGTERM does that (Claude Code says how to resume and
-    /// goes). Sent to one typed into a dino shell that dino starts again there.
-    fn quit_keys(&self) -> &'static [u8] {
-        b""
-    }
     /// With `StatusSource::Polled`: the model conversation `session` is on, as its store says,
     /// when that was written since a process of it started at `since` (seconds); see `log_model`.
     fn model_now(&self, _session: &str, _since: u64) -> Option<String> {

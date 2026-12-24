@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use dino_core::found::{self, FoundSession, Runner};
 use dino_core::ipc::RunningElsewhere;
 
-use super::{Daemon, Session, bump, headless, keep_screen, moved_note, restart_saying, shown_name, stamp, stop, tty_of, typed};
+use super::{Daemon, Session, bump, headless, keep_screen, moved_note, restart_saying, shown_name, stamp, stop, tty_of};
 
 /// `by` runs a session's conversation outside the session: `headless`, or in dino session `session`.
 fn running(by: &FoundSession, headless: bool, session: Option<String>) -> RunningElsewhere {
@@ -33,8 +33,7 @@ fn running(by: &FoundSession, headless: bool, session: Option<String>) -> Runnin
 /// The conversation `s` is on, with its agent's id as `found::runners` takes it.
 fn on(s: &Session) -> Option<(String, String)> {
     let conversation = s.agent_session.lock().unwrap().clone().filter(|_| s.host.is_none())?;
-    let agent = s.typed_next.lock().unwrap().as_ref().map(|t| t.agent.clone()).unwrap_or_else(|| s.agent_now());
-    Some((agent.trim_end_matches("-free").to_string(), conversation))
+    Some((s.agent_now().trim_end_matches("-free").to_string(), conversation))
 }
 
 /// `r` runs in the terminal of pane process `pid`.
@@ -54,7 +53,7 @@ fn other(d: &Daemon, runners: &[Runner], agent: &str, conversation: &str, id: &s
     else {
         // One of dino's started a moment ago: its agent's records don't say so yet.
         let s = sessions.iter().find(|s| {
-            let runs = s.id != id && !s.pane.is_exited() && !s.replaced.load(Ordering::Relaxed) && s.typed_next.lock().unwrap().is_none();
+            let runs = s.id != id && !s.pane.is_exited() && !s.replaced.load(Ordering::Relaxed) && s.back.lock().unwrap().is_none();
             runs && s.agent_session.lock().unwrap().as_deref() == Some(conversation)
         })?;
         let by = s.typed().unwrap_or_else(|| found::running_as(agent, conversation, s.pane.pid()));
@@ -104,13 +103,7 @@ pub(crate) fn watch(d: &Daemon) {
         if now.is_some_and(|e| !s.takes.load(Ordering::Relaxed) || !end_there(d, &s, &agent, &e)) {
             continue;
         }
-        if s.agent_id == "shell" {
-            // Its shell at its prompt: the agent that was typed there is typed again.
-            let next = (s.pane.foreground() == s.pane.pid()).then(|| s.typed_next.lock().unwrap().take()).flatten();
-            if let Some(t) = next {
-                typed::resume(d, &s, t, true);
-            }
-        } else if s.waits {
+        if s.waits {
             eprintln!("{} dinod: session {}: its conversation ended elsewhere; it goes on here", stamp(), s.id);
             keep_screen(d, &s);
             if let Err(e) = restart_saying(d, &s.id, Some("ran elsewhere; goes on here".into()), |_| {}) {
