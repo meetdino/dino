@@ -3154,10 +3154,10 @@ fn shown_name(s: &Session) -> Option<String> {
 }
 
 /// Whether a session of `agent_id` started with `args` answers one prompt and leaves, with no
-/// screen to open (`SessionInfo::headless`). Not one that failed (`exit_code`, once it has ended):
-/// nobody would know of it, so it's listed as any session is.
-fn headless(agent_id: &str, args: &[String], exit_code: Option<u32>) -> bool {
-    exit_code.unwrap_or(0) == 0 && agent(agent_id).is_some_and(|a| a.is_one_shot(args))
+/// screen to open (`SessionInfo::headless`). Not one that ended without finishing (it failed, or
+/// dinod stopped and it has no exit code): nobody would know, so it's listed as any session is.
+fn headless(agent_id: &str, args: &[String], ended: bool, exit_code: Option<u32>) -> bool {
+    (!ended || exit_code == Some(0)) && agent(agent_id).is_some_and(|a| a.is_one_shot(args))
 }
 
 /// `args` to open a session of `launcher`'s conversation with, to talk to: a run that answered one
@@ -3295,7 +3295,7 @@ fn state(d: &Daemon) -> Response {
                 usage_by_route,
                 instead_of: s.instead_of.clone(),
                 forked_from: s.forked_from.lock().unwrap().clone(),
-                headless: headless(&s.agent_id, &s.args, s.pane.exit_code()),
+                headless: headless(&s.agent_id, &s.args, s.pane.is_exited(), s.pane.exit_code()),
             }
         })
         .collect();
@@ -3762,7 +3762,11 @@ fn restore(d: &Daemon, saved: Vec<SavedSession>) {
     // (Not of those handed over by the dinod before: the proxy's count of them came along.)
     let resumed = saved.iter().filter(|s| !handover::has(&s.id));
     stats::read_ahead(&resumed.map(|s| (s.id.clone(), s.started_at, s.typed.as_ref().and_then(|t| t.conversation.clone()).or_else(|| s.agent_session.clone()))).collect::<Vec<_>>());
-    for s in saved {
+    for mut s in saved {
+        // A run that answers one prompt was given it as it started, and would only fail without:
+        // cut short, it comes back ended, to open on its conversation.
+        let one_shot = d.launcher(&s.launcher).and_then(|l| agent(&l.agent_id)).is_some_and(|a| a.is_one_shot(&s.args));
+        s.ended |= one_shot && !handover::has(&s.id);
         if let Err(e) = spawn(d, Launch { restore: Some(s.clone()), ..Launch::new(&s.launcher, s.args.clone(), Some(s.cwd.clone())) }) {
             eprintln!("restore {} ({}): {e}", s.id, s.name);
         }
@@ -6398,12 +6402,38 @@ while (sysread(STDIN, my $c, 1)) {
         let (id, c) = ended(1);
         assert_eq!(listed(&d, &id), Some(false), "it failed");
         lifecycle::archive(&d, &id).unwrap();
-        let Response::Archived { sessions } = lifecycle::serve(&restarted(&d), Request::Archived) else { panic!("not listed") };
-        assert_eq!(sessions.iter().find(|a| a.id == id).map(|a| a.headless), Some(false));
+        let archived = |d: &Daemon, id: &str| match lifecycle::serve(&restarted(d), Request::Archived) {
+            Response::Archived { sessions } => sessions.iter().find(|a| a.id == id).map(|a| a.headless),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(archived(&d, &id), Some(false));
         opens(&c, &|| match lifecycle::serve(&d, Request::Unarchive { id: id.clone() }) {
             Response::Created { id } => id,
             other => panic!("{other:?}"),
         });
+
+        // Cut short by dinod stopping: the next one doesn't start it again, which could only fail
+        // without its prompt. It's there, ended and listed, and opens on its conversation.
+        std::fs::write(&program, script.replace("DIR", &dir.display().to_string()).replace("exit $(cat", "exec sleep 600 $(cat")).unwrap();
+        let id = spawn(&d, Launch::new("claude", vec!["-p".into(), "Fix it".into(), "--disallowed-tools".into(), "Bash(rm:*)".into(), "WebFetch".into()], Some(dir.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        let c = s.agent_session.lock().unwrap().clone().unwrap();
+        std::fs::write(test_home().join(format!("projects/reopened/{c}.jsonl")), "{}\n").unwrap();
+        assert_eq!(listed(&d, &id), Some(true), "while it runs");
+        let saved = snapshot(&d, &s);
+        s.pane.kill();
+        let before = starts();
+        let next = test_daemon(vec![d.launcher("claude").unwrap()]);
+        restore(&next, vec![saved]);
+        let s = session(&next, &id);
+        assert!(s.pane.is_exited() && s.pane.exit_code().is_none());
+        assert_eq!(listed(&next, &id), Some(false), "it didn't finish");
+        resume(&next, &id).unwrap();
+        wait_for("it to start", || starts().len() > before.len());
+        assert_eq!(starts().len(), before.len() + 1, "only as it was opened");
+        assert!(starts().last().unwrap().ends_with(&format!("--resume {c} --disallowed-tools Bash(rm:*) WebFetch")), "{:?}", starts().last());
+        assert_eq!(listed(&next, &id), Some(false));
+        session(&next, &id).pane.kill();
     }
 
     /// With bypass allowed and Claude's warning about it accepted in its config folder, Claude

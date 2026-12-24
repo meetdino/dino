@@ -852,6 +852,11 @@ mod tests {
         let run = ["-p", "--dangerously-skip-permissions", "--output-format", "text", "--disallowed-tools", "Bash(rm:*)", "WebFetch", "--model=opus"];
         assert_eq!(open("claude", &run).unwrap(), "--dangerously-skip-permissions --disallowed-tools Bash(rm:*) WebFetch --model=opus");
         assert_eq!(open("claude", &["--output-format=json", "--print"]).unwrap(), "");
+        // Claude leaves at once given these without `-p`.
+        for only in ["--no-session-persistence", "--include-partial-messages", "--replay-user-messages", "--forward-subagent-text", "--include-hook-events"] {
+            assert_eq!(open("claude", &["-p", only, "--model", "opus"]).unwrap(), "--model opus", "{only}");
+        }
+        assert_eq!(open("claude", &["-p", "--json-schema", "{}", "--max-budget-usd", "5", "--verbose"]).unwrap(), "--verbose");
         assert_eq!(open("claude", &["--model", "opus"]), None);
         assert_eq!(open("codex", &["exec", "--json", "-s", "read-only", "-c", "a=1", "--skip-git-repo-check", "fix it"]).unwrap(), "-s read-only -c a=1");
         assert_eq!(open("codex", &["e", "-m", "o3", "--", "fix it"]).unwrap(), "-m o3");

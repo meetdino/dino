@@ -513,16 +513,17 @@ impl Agent for Claude {
         out
     }
 
-    // `-p`, and the two options only it takes. (Its prompt is taken out of its arguments as it
-    // starts: see `launch_prompt`.)
+    // `-p`, and the options that only work with it (Claude Code 2.1.357's help says which): Claude
+    // leaves at once given some of them without it. (Its prompt is taken out of its arguments as
+    // it starts: see `launch_prompt`.)
     fn reopened(&self, args: &[String]) -> Option<Vec<String>> {
         super::runs_with(args, &["-p", "--print"], &[]).then(|| {
             let mut out = vec![];
             let mut args = args.iter();
             while let Some(a) = args.next() {
                 match a.split('=').next().unwrap_or(a) {
-                    "-p" | "--print" => {}
-                    "--output-format" | "--input-format" => {
+                    "-p" | "--print" | "--forward-subagent-text" | "--include-hook-events" | "--include-partial-messages" | "--no-session-persistence" | "--replay-user-messages" => {}
+                    "--output-format" | "--input-format" | "--json-schema" | "--max-budget-usd" => {
                         if !a.contains('=') {
                             args.next();
                         }
