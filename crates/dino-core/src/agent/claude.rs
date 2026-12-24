@@ -515,6 +515,10 @@ impl Agent for Claude {
 
     /// Its native binary is named after its version (`…/claude/versions/2.1.288`); the installer's
     /// link is `claude`.
+    fn is_one_shot(&self, args: &[String]) -> bool {
+        super::runs_with(args, &["-p", "--print"], &[])
+    }
+
     // `-p` and its formats (the Agent SDK's way in), and its commands that aren't a conversation.
     fn headless(&self, args: &[String]) -> bool {
         super::runs_with(

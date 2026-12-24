@@ -18,8 +18,9 @@ extension SessionInfo {
 }
 
 extension DinoModel {
-    /// The sessions the sidebar lists: agents, including one started by hand in a shell.
-    var sidebarSessions: [SessionInfo] { sessions.filter { !$0.plainShell } }
+    /// The sessions the sidebar lists: agents, including one started by hand in a shell, but not a
+    /// run with no screen to open.
+    var sidebarSessions: [SessionInfo] { sessions.filter { !$0.plainShell && $0.headless != true } }
 
     /// Drop tabs whose session is gone and give every new shell one, wherever it was started
     /// (⌘T, `dino .`, an agent's tool). Called with the sessions dinod reports.

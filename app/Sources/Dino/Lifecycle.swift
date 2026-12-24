@@ -22,6 +22,8 @@ struct ArchivedInfo: Codable, Identifiable, Equatable {
     var agent: String?
     var agent_session: String?
     var pinned: Bool?
+    /// As `SessionInfo.headless`: not in the archive's list.
+    var headless: Bool?
 
     var display: String { title ?? label ?? name }
 }
@@ -290,6 +292,10 @@ extension DinoModel {
         await MainActor.run { if list != self.archived { self.archived = list } }
     }
 
+    /// The archived sessions listed: not runs that answered one prompt, which archive themselves
+    /// when done and would fill it.
+    var listedArchive: [ArchivedInfo] { archived.filter { $0.headless != true } }
+
     /// Sessions top to bottom as the sidebar lists them.
     var sidebarOrder: [String] {
         let tree = SessionTree.build(repos: repos, sessions: sidebarSessions)
@@ -393,15 +399,15 @@ struct ArchivedSection: View {
 
     private var shown: [ArchivedInfo] {
         let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return model.archived }
-        return model.archived.filter { a in
+        guard !q.isEmpty else { return model.listedArchive }
+        return model.listedArchive.filter { a in
             [a.display, a.name, a.cwd, a.branch ?? "", model.launcherLabel(a.launcher)].contains { $0.localizedCaseInsensitiveContains(q) }
         }
     }
 
     var body: some View {
         Section {
-            if model.archived.isEmpty {
+            if model.listedArchive.isEmpty {
                 Text("Nothing archived. Archiving a session (⇧⌘A) stops it and keeps it here, so you can resume it later.")
                     .font(.callout).foregroundStyle(.tertiary)
                     .lineLimit(4)

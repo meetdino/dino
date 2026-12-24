@@ -623,6 +623,10 @@ impl Agent for Codex {
         out
     }
 
+    fn is_one_shot(&self, args: &[String]) -> bool {
+        super::runs_with(args, &[], &["exec", "e"])
+    }
+
     // Every command but `resume` and `fork` (its TUI on a past session) runs headless or isn't a
     // conversation: `exec`, `review`, the app server, the sandbox…
     fn headless(&self, args: &[String]) -> bool {

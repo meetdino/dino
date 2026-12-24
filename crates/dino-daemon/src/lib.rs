@@ -3153,6 +3153,12 @@ fn shown_name(s: &Session) -> Option<String> {
     })
 }
 
+/// Whether a session of `agent_id` started with `args` answers one prompt and leaves, with no
+/// screen to open (`SessionInfo::headless`).
+fn headless(agent_id: &str, args: &[String]) -> bool {
+    agent(agent_id).is_some_and(|a| a.is_one_shot(args))
+}
+
 fn state(d: &Daemon) -> Response {
     let prs = d.prs.lock().unwrap().clone();
     let previews = d.previews.lock().unwrap().clone();
@@ -3282,6 +3288,7 @@ fn state(d: &Daemon) -> Response {
                 usage_by_route,
                 instead_of: s.instead_of.clone(),
                 forked_from: s.forked_from.lock().unwrap().clone(),
+                headless: headless(&s.agent_id, &s.args),
             }
         })
         .collect();
@@ -6276,6 +6283,45 @@ while (sysread(STDIN, my $c, 1)) {
         assert_eq!(sessions.iter().find(|a| a.id == id).and_then(|a| a.title.as_deref()), Some("Bio rewrite"));
         let older: ipc::ArchivedInfo = serde_json::from_str(r#"{"id":"1","name":"claude-3","label":null,"launcher":"claude","cwd":"/","branch":null,"archived_at":0,"resumable":false,"worktree_removed":false,"agent":"claude","agent_session":null,"pinned":false}"#).unwrap();
         assert_eq!(older.title, None);
+    }
+
+    /// A run that answers one prompt and leaves (`dino new claude -p …`) says so while it's there
+    /// and once archived, also over a restart; nothing else about it is different: it's listed like
+    /// any session. One started to talk to isn't one, whatever its prompt says.
+    #[test]
+    fn a_print_run_is_listed_as_headless() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-headless");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude, shell()]);
+        let start = |launcher: &str, args: &[&str]| spawn(&d, Launch::new(launcher, args.iter().map(|a| a.to_string()).collect(), Some(dir.display().to_string()))).unwrap();
+        let run = start("claude", &["-p", "Fix it", "-n", "lin-1", "--output-format", "text"]);
+        let talk = start("claude", &["what does claude -p do?"]);
+        let sh = start("shell", &[]);
+        let Response::State { sessions, .. } = state(&d) else { panic!("no state") };
+        let said: Vec<_> = sessions.iter().map(|s| (s.id.clone(), s.headless)).collect();
+        assert_eq!(said, [(run.clone(), true), (talk.clone(), false), (sh.clone(), false)]);
+
+        for id in [&run, &talk] {
+            assert!(matches!(lifecycle::serve(&d, Request::Archive { id: id.clone() }), Response::Ok));
+        }
+        let Response::Archived { sessions } = lifecycle::serve(&restarted(&d), Request::Archived) else { panic!("not listed") };
+        let said = |id: &str| sessions.iter().find(|a| a.id == id).map(|a| a.headless);
+        assert_eq!((said(&run), said(&talk)), (Some(true), Some(false)));
+        session(&d, &sh).pane.kill();
     }
 
     /// With bypass allowed and Claude's warning about it accepted in its config folder, Claude
