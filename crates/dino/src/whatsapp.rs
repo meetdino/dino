@@ -65,6 +65,8 @@ const SETTLE: Duration = Duration::from_secs(1);
 /// A receiver's turn over and saying nothing for this long, or its prompt not in its conversation,
 /// said nothing.
 const GIVE_UP: Duration = Duration::from_secs(30);
+/// Said to whoever wrote a message whose answer can't be found (its prompt never showed).
+const LOST: &str = "dino couldn't find the answer to your last message, so it isn't here. Ask again, or see the whatsapp session in dino.";
 /// A question is the user's once it has stood this long: one a hook of theirs answers (a bypass
 /// session's permission prompts), or they do at the Mac, isn't.
 const STANDS: Duration = Duration::from_secs(10);
@@ -592,9 +594,8 @@ impl Bot {
                 self.pending = Some(Pending { n: a.n, text: None, at: now, since: now });
                 return;
             }
-            // A prompt dino doesn't read as one (starting with `<`, `[Image` or `Caveat:`, as
-            // Claude Code's own notes do) never shows: not looked for past the next message's, nor
-            // for longer than `GIVE_UP`.
+            // A prompt dino can't find: not looked for past the next message's, nor for longer than
+            // `GIVE_UP`. Whoever wrote it is told, not left waiting.
             let r = match dino.reply(s, &a) {
                 Err(e) => return self.wait(a.n, None, now, why(&e)),
                 Ok(Some(r)) if later.is_some_and(|l| r.prompt >= l) => None,
@@ -603,6 +604,7 @@ impl Bot {
             };
             let Some(r) = r else {
                 log(&format!("the receiver's answer to message {} isn't sent: its prompt isn't in its conversation", a.n));
+                out.push(Out::To(a.from.clone(), LOST.into()));
                 self.finish(&s.id, a.n, dino);
                 continue;
             };
@@ -2498,8 +2500,9 @@ mod tests {
     }
 
     /// A message whose prompt never shows in the receiver's conversation as one (dino reads text
-    /// starting with `<` as Claude Code's own) isn't looked for forever: not past the next one's
-    /// prompt, nor for longer than `GIVE_UP`. One it can't read just now is looked at again.
+    /// starting with `<` as Claude Code's own, where Claude doesn't say who typed it) isn't looked
+    /// for forever: not past the next one's prompt, nor for longer than `GIVE_UP`; its writer is
+    /// told. One it can't read just now is looked at again.
     #[test]
     fn a_prompt_that_never_shows_is_given_up_on() {
         let mut fake = Fake::default();
@@ -2510,7 +2513,7 @@ mod tests {
         assert!(state(&mut bot, &mut fake, t0).is_empty());
         assert_eq!(bot.next_due(), Some(t0 + SETTLE));
         assert!(tick(&mut bot, &mut fake, t0 + SETTLE).is_empty());
-        assert!(tick(&mut bot, &mut fake, t0 + GIVE_UP + SETTLE).is_empty());
+        assert_eq!(tick(&mut bot, &mut fake, t0 + GIVE_UP + SETTLE), [Out::To(ME.into(), LOST.into())]);
         assert_eq!(bot.next_due(), None, "given up");
         assert!(fake.sessions[0].asked.is_empty(), "dinod told");
         // Another that never shows, and one after it that does: given up at once.
@@ -2518,7 +2521,7 @@ mod tests {
         assert!(from(&mut bot, &mut fake, OTHER, "hello?", NOW_MS).is_empty());
         fake.turn();
         fake.answer = "hello".into();
-        assert!(state(&mut bot, &mut fake, t0).is_empty());
+        assert_eq!(state(&mut bot, &mut fake, t0), [Out::To(ME.into(), LOST.into())]);
         assert_eq!(state(&mut bot, &mut fake, t0 + SETTLE), [Out::To(OTHER.into(), "hello".into())]);
         // Unreadable for a while: looked at again, then answered.
         assert!(from(&mut bot, &mut fake, ME, "and now?", NOW_MS).is_empty());

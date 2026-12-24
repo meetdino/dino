@@ -90,7 +90,8 @@ receiver's turn on it is over, its reply goes back to that number, whole: a long
 messages, split between paragraphs or sentences, at most four (the last says it was cut). What's
 typed into the receiver at the Mac is answered there only, and a message whose conversation the
 receiver left (`/clear`, `/receiver new`) before answering isn't answered on WhatsApp; each
-answer not sent, and why, is in `bot.log`. An answer counts as sent once WhatsApp has taken each
+answer not sent, and why, is in `bot.log`. If dino can't find the answer to a message, it tells
+you so. An answer counts as sent once WhatsApp has taken each
 of its parts: a part WhatsApp didn't take is sent again as soon as WhatsApp is connected again,
 else after 30 seconds, 2 minutes and 10 minutes, and if the bot stops before then, what hadn't
 gone is sent when it starts again. Until that part goes, or 30 seconds have passed, the next
