@@ -197,6 +197,7 @@ in_both_shells! {
     a_question_stands_until_its_answered
     a_killed_agent_comes_back_in_a_shell_slow_to_its_prompt
     an_agent_on_its_way_back_comes_back_under_the_next_dinod
+    a_typed_agent_killed_outright_comes_back_like_any_other
     a_suspended_agent_isnt_started_a_second_time
     of_two_suspended_in_a_shell_neither_is_started_again
     a_message_whose_agent_dies_before_its_return_isnt_lost
@@ -1256,7 +1257,7 @@ fn resuming_a_killed_agent_as_it_comes_back_starts_one() {
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
     let (conversation, pid) = lab.idle_on(&id);
-    signal(pid, libc::SIGTERM);
+    signal(pid, libc::SIGKILL);
     wait(10, "its end", || lab.on(&conversation).is_empty().then_some(()));
     let socket = lab.socket();
     // Asked throughout the wait and past it, from two clients.
@@ -1295,7 +1296,7 @@ fn messages_for_a_killed_agent_wait_for_it() {
         assert_eq!(r["type"], "queued", "{r}");
     };
     say("first");
-    signal(pid, libc::SIGTERM);
+    signal(pid, libc::SIGKILL);
     wait(10, "it gone", || (!lab.claudes().iter().any(|c| c.0 == pid)).then_some(()));
     say("second");
     wait(60, "both given to it", || lab.pong(&id).filter(|(_, w)| w.starts_with("second")));
@@ -1460,7 +1461,7 @@ fn a_shell_is_kept_when_its_agent_starts_again() {
         pid = new;
         new
     };
-    signal(lab.idle_on(&sh).1, libc::SIGTERM);
+    signal(lab.idle_on(&sh).1, libc::SIGKILL);
     again("back after it was killed");
     lab.send(&sh, "/exit");
     wait(30, "it quit", || lab.claudes().is_empty().then_some(()));
@@ -1537,7 +1538,7 @@ fn a_killed_agent_comes_back_in_a_shell_slow_to_its_prompt() {
     lab.turn(&id, "one");
     let (conversation, pid) = lab.idle_on(&id);
     std::fs::write(lab.dir.join("home/slow"), "").unwrap();
-    signal(pid, libc::SIGTERM);
+    signal(pid, libc::SIGKILL);
     wait(60, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
     assert!(lab.session(&id)["came_back"].as_str().unwrap_or_default().ends_with("; resumed"), "{}", lab.session(&id));
 }
@@ -1550,7 +1551,7 @@ fn an_agent_on_its_way_back_comes_back_under_the_next_dinod() {
         let id = lab.shell_with("claude");
         lab.turn(&id, "one");
         let (conversation, pid) = lab.idle_on(&id);
-        signal(pid, libc::SIGTERM);
+        signal(pid, libc::SIGKILL);
         let words = format!("after {after}");
         lab.ask(json!({"type": "user_message", "id": id, "text": words, "from": "lab"}));
         std::thread::sleep(Duration::from_millis(after));
@@ -1559,6 +1560,39 @@ fn an_agent_on_its_way_back_comes_back_under_the_next_dinod() {
         let (now, new) = lab.idle_on(&id);
         assert!(now == conversation && new != pid);
         lab.ask(json!({"type": "kill", "id": id}));
+    }
+}
+
+/// Killed outright (`kill -9`), Claude leaves the terminal as it had it, where the shell takes no
+/// Ctrl-C: it's back all the same, under the next dinod too, and when it's asked for at a prompt with
+/// half a line typed, which is never run.
+fn a_typed_agent_killed_outright_comes_back_like_any_other() {
+    let Some(lab) = Lab::if_installed("outright") else { return };
+    for sig in [libc::SIGKILL, libc::SIGTERM] {
+        let id = lab.shell_with("claude");
+        lab.turn(&id, "one");
+        let (conversation, pid) = lab.idle_on(&id);
+        std::thread::sleep(Duration::from_secs(3));
+        signal(pid, sig);
+        std::thread::sleep(Duration::from_millis(300));
+        lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"}));
+        lab.dino(&["restart"]);
+        let answered = within(40, || lab.pong(&id).filter(|(_, w)| w.starts_with("from the phone")));
+        assert!(answered.is_some(), "signal {sig}, under the next dinod: {}\n{}", lab.session(&id), lab.screen(&id));
+        let (_, pid) = lab.idle_on(&id);
+        std::thread::sleep(Duration::from_secs(3));
+        signal(pid, sig);
+        let back = wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle")).0;
+        lab.send(&id, "/exit");
+        wait(20, "a plain shell", || (!lab.claudes().iter().any(|c| c.0 == back) && lab.session(&id)["inside"].is_null()).then_some(()));
+        std::thread::sleep(Duration::from_secs(2));
+        lab.keys(&id, &["touch half-a-line-ran", "\u{1b}[D", "\u{1b}[D", "\u{1b}[D"]);
+        assert_eq!(lab.ask(json!({"type": "resume", "id": id}))["type"], "ok");
+        let again = within(30, || lab.claudes().into_iter().find(|c| c.1 == conversation && c.2 == "idle"));
+        assert!(again.is_some(), "signal {sig}, asked for: {}\n{}", lab.session(&id), lab.screen(&id));
+        let ran = std::fs::read_dir(lab.proj()).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with("half-a"));
+        assert!(!ran, "{}", lab.screen(&id));
+        assert_eq!(lab.on(&conversation).len(), 1);
     }
 }
 

@@ -2362,7 +2362,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         }
         // Have another drawn.
         if seen_prompt {
-            s.pane.write(b"\x03".to_vec());
+            s.new_prompt();
         }
         if s.server.is_some() && !s.pane.is_exited() {
             agentserver::follow(d.proxy.stats.clone(), s);
