@@ -431,6 +431,12 @@ impl Agent for Claude {
         Some(session_file(pid)?["status"].as_str()? == "busy")
     }
 
+    /// There too: `waiting` for as long as a permission prompt (a subagent's as well) or a question
+    /// is up, whatever its hooks say meanwhile (2.1.358).
+    fn waits_on_user(&self, pid: u32) -> Option<String> {
+        (session_file(pid)?["status"] == "waiting").then(|| "Claude asks".into())
+    }
+
     // `agents` (the list of its background sessions, one of them opened from it) and `attach <id>`:
     // the conversation runs in Claude Code's own background service and goes on when this process
     // ends, which writes no session file (2.1.352). `agents --json` prints and exits.
@@ -732,7 +738,9 @@ mod tests {
         let usage = history::claude_usage_files();
         assert!(usage.contains(&transcript) && usage.contains(&subagent));
         assert_eq!(claude.conversation_of(pid).as_deref(), Some(uuid.as_str()));
-        assert_eq!(claude.busy(pid), Some(true));
+        assert_eq!((claude.busy(pid), claude.waits_on_user(pid)), (Some(true), None));
+        std::fs::write(config.join(format!("sessions/{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"{uuid}","status":"waiting","waitingFor":"permission prompt"}}"#)).unwrap();
+        assert_eq!((claude.busy(pid), claude.waits_on_user(pid)), (Some(false), Some("Claude asks".into())));
         std::fs::remove_dir_all(&config).unwrap();
     }
 

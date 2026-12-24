@@ -491,11 +491,10 @@ impl Bot {
             if self.receiver.as_deref() == Some(s.id.as_str()) {
                 self.answer(s, now, &mut out, dino);
             }
-            if first || !status::is_agent(s) {
-                continue;
-            }
-            if now_is != Status::NeedsYou {
+            if now_is != Status::NeedsYou || !status::is_agent(s) {
                 self.held.remove(&s.id);
+            } else if first {
+                continue;
             } else if was.is_some_and(|w| w != Status::NeedsYou) && !self.muted {
                 let gap = self.pinged.get(&s.id).map_or(now, |t| *t + PING_GAP);
                 self.held.insert(s.id.clone(), gap.max(now + STANDS));
@@ -2107,6 +2106,21 @@ mod tests {
         assert_eq!(bot.next_due(), None);
         assert!(state(&mut bot, &mut fake, at(800)).is_empty());
         assert!(state(&mut bot, &mut fake, at(801)).is_empty());
+    }
+
+    /// A Claude typed into a shell that asked and was quit: the shell isn't waiting on anyone.
+    #[test]
+    fn an_agent_quit_while_it_asks_isnt_messaged() {
+        let mut fake = Fake { sessions: vec![session("1", "claude", "claude", Some("working"))], ..Default::default() };
+        let mut bot = Bot::default();
+        let t0 = Instant::now();
+        state(&mut bot, &mut fake, t0);
+        fake.sessions[0].activity = Some("needs:Bash".into());
+        state(&mut bot, &mut fake, t0);
+        assert!(bot.next_due().is_some());
+        fake.sessions[0] = session("1", "shell-1", "shell", None);
+        assert!(state(&mut bot, &mut fake, t0 + Duration::from_secs(2)).is_empty());
+        assert!(tick(&mut bot, &mut fake, t0 + STANDS).is_empty());
     }
 
     /// Only what dinod typed into the receiver for someone is answered on WhatsApp: not what

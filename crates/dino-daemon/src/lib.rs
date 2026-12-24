@@ -2986,6 +2986,14 @@ fn claude_setup(s: &Session, st: &SessionStats) -> Option<&'static str> {
 /// notices), so its screen does. And Codex on its shared server, which dino can't ask for its
 /// notices (see `Agent::in_shared_server`): it has no rollout open of its own.
 fn on_screen(s: &Session, activity: Option<String>, hooked: bool) -> Option<String> {
+    // Its own record first: a question left standing outlasts what its hooks said of it.
+    if !activity.as_deref().is_some_and(|a| a.starts_with("needs:"))
+        && s.host.is_none()
+        && !s.pane.is_exited()
+        && let Some(what) = s.adapter().zip(s.agent_pid()).and_then(|(a, p)| a.waits_on_user(p))
+    {
+        return Some(format!("needs:{what}"));
+    }
     if activity.as_deref().is_some_and(|a| a != "working") {
         return activity;
     }

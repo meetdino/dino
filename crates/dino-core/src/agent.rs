@@ -306,6 +306,10 @@ pub trait Agent: Sync {
     fn busy(&self, _pid: u32) -> Option<bool> {
         None
     }
+    /// What process `pid` of it says itself that it waits on from the user, in a few words.
+    fn waits_on_user(&self, _pid: u32) -> Option<String> {
+        None
+    }
     /// The conversation process `pid` of it is on, for agents that name it themselves.
     fn conversation_of(&self, _pid: u32) -> Option<String> {
         None
