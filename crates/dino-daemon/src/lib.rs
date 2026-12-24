@@ -3203,9 +3203,16 @@ fn asking(d: &Daemon, s: &Session) -> Option<String> {
 }
 
 /// Whether a session of `agent_id` started with `args` answers one prompt and leaves, with no
-/// screen to open (`SessionInfo::headless`).
-fn headless(agent_id: &str, args: &[String]) -> bool {
-    agent(agent_id).is_some_and(|a| a.is_one_shot(args))
+/// screen to open (`SessionInfo::headless`). Not one that failed (`exit_code`, once it has ended):
+/// nobody would know of it, so it's listed as any session is.
+fn headless(agent_id: &str, args: &[String], exit_code: Option<u32>) -> bool {
+    exit_code.unwrap_or(0) == 0 && agent(agent_id).is_some_and(|a| a.is_one_shot(args))
+}
+
+/// `args` to open a session of `launcher`'s conversation with, to talk to: a run that answered one
+/// prompt and left would only do so again.
+fn reopened(d: &Daemon, launcher: &str, args: Vec<String>) -> Vec<String> {
+    d.launcher(launcher).and_then(|l| agent(&l.agent_id)).and_then(|a| a.reopened(&args)).unwrap_or(args)
 }
 
 fn state(d: &Daemon) -> Response {
@@ -3317,7 +3324,7 @@ fn state(d: &Daemon) -> Response {
                 unsent: s.draft.lock().unwrap().unsent(st.turns),
                 asked: peers::asked(d, s, queues.get(&s.id)),
                 receiver: peers::is_receiver(d, &s.id),
-                headless: headless(&s.agent_id, &s.args),
+                headless: headless(&s.agent_id, &s.args, s.pane.exit_code()),
             }
         })
         .collect();
@@ -3683,6 +3690,9 @@ fn restart(d: &Daemon, id: &str, controls: Controls) -> anyhow::Result<()> {
             d.proxy.stats.reset_context(id);
         }
         saved.controls = controls;
+        if saved.ended {
+            saved.args = reopened(d, &saved.launcher, std::mem::take(&mut saved.args));
+        }
     })
 }
 
@@ -6750,6 +6760,78 @@ while (1) {
         let said = |id: &str| sessions.iter().find(|a| a.id == id).map(|a| a.headless);
         assert_eq!((said(&run), said(&talk)), (Some(true), Some(false)));
         session(&d, &sh).pane.kill();
+    }
+
+    /// Opened again (resumed, unarchived, forked), a run that answered one prompt and left is a
+    /// session to talk to on its conversation, with what it was denied; one that failed at it is
+    /// listed as any session is, archived too, or nobody would know.
+    #[test]
+    fn a_print_run_opens_as_a_session_to_talk_to_and_is_listed_when_it_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-reopened");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        // Leaves with the code in `code` when it's asked to print, and stays otherwise.
+        let script = "#!/bin/sh\necho \"$@\" >> 'DIR/args'\ncase \" $* \" in *' -p '*) exit $(cat 'DIR/code');; esac\nexec sleep 600\n";
+        std::fs::write(&program, script.replace("DIR", &dir.display().to_string())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude]);
+        let ended = |code: u32| {
+            std::fs::write(dir.join("code"), code.to_string()).unwrap();
+            let args = ["-p", "Fix it", "--output-format", "text", "--disallowed-tools", "Bash(rm:*)", "WebFetch"];
+            let id = spawn(&d, Launch::new("claude", args.map(String::from).to_vec(), Some(dir.display().to_string()))).unwrap();
+            let s = session(&d, &id);
+            wait_for("the run to end", || s.pane.is_exited() && s.pane.exit_code() == Some(code));
+            let conversation = s.agent_session.lock().unwrap().clone().unwrap();
+            let projects = test_home().join("projects/reopened");
+            std::fs::create_dir_all(&projects).unwrap();
+            std::fs::write(projects.join(format!("{conversation}.jsonl")), "{}\n").unwrap();
+            (id, conversation)
+        };
+        let listed = |d: &Daemon, id: &str| match state(d) {
+            Response::State { sessions, .. } => sessions.iter().find(|s| s.id == id).map(|s| s.headless),
+            _ => None,
+        };
+        let starts = || std::fs::read_to_string(dir.join("args")).unwrap().lines().map(String::from).collect::<Vec<_>>();
+        // `open` starts one session, to talk to, on `conversation`.
+        let opens = |conversation: &str, open: &dyn Fn() -> String| {
+            let before = starts().len();
+            let id = open();
+            wait_for("it to start", || starts().len() > before);
+            let args = starts().pop().unwrap();
+            assert!(args.contains(&format!("--resume {conversation}")) && args.contains("--disallowed-tools Bash(rm:*) WebFetch"), "{args}");
+            assert!(!args.contains("-p ") && !args.contains("Fix it") && !args.contains("--output-format"), "{args}");
+            assert_eq!(listed(&d, &id), Some(false));
+            session(&d, &id).pane.kill();
+        };
+
+        let (id, c) = ended(0);
+        assert_eq!(listed(&d, &id), Some(true), "done, it has nothing to show");
+        opens(&c, &|| fork::fork(&d, &id, None, false, None).unwrap());
+        opens(&c, &|| {
+            resume(&d, &id).unwrap();
+            id.clone()
+        });
+
+        let (id, c) = ended(1);
+        assert_eq!(listed(&d, &id), Some(false), "it failed");
+        lifecycle::archive(&d, &id).unwrap();
+        let Response::Archived { sessions } = lifecycle::serve(&restarted(&d), Request::Archived) else { panic!("not listed") };
+        assert_eq!(sessions.iter().find(|a| a.id == id).map(|a| a.headless), Some(false));
+        opens(&c, &|| match lifecycle::serve(&d, Request::Unarchive { id: id.clone() }) {
+            Response::Created { id } => id,
+            other => panic!("{other:?}"),
+        });
     }
 
     /// With bypass allowed and Claude's warning about it accepted in its config folder, Claude

@@ -296,6 +296,16 @@ extension DinoModel {
     /// when done and would fill it.
     var listedArchive: [ArchivedInfo] { archived.filter { $0.headless != true } }
 
+    /// What quitting may stop: not a run that answered its one prompt and is over, which isn't in
+    /// the sidebar to be told of.
+    var quitAsksAbout: [SessionInfo] { sessions.filter { $0.headless != true || !$0.exited } }
+
+    /// Its name is shown somewhere to type a new one over: in the sidebar or a tab. A run with no
+    /// screen, opened from a notification or a search, may have neither.
+    func canRename(_ id: String?) -> Bool {
+        sidebarSessions.contains { $0.id == id } || tab(of: id) != nil
+    }
+
     /// Sessions top to bottom as the sidebar lists them.
     var sidebarOrder: [String] {
         let tree = SessionTree.build(repos: repos, sessions: sidebarSessions)

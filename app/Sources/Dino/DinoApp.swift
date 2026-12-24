@@ -199,7 +199,7 @@ struct DinoApp: App {
                     Button("Mark as Unread") { if let id = model.selectedSession?.id { model.markUnread(id) } }
                         .disabled(model.selectedSession == nil || model.selectedSession?.exited == true)
                     Button("Rename…") { if let id = model.selectedSession?.id { model.startRenaming(id) } }
-                        .disabled(model.selectedSession == nil)
+                        .disabled(!model.canRename(model.selected))
                     if let s = model.selectedSession {
                         Divider()
                         CopyItems(session: s)
@@ -435,7 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return quit ? .terminateNow : .terminateCancel
         }
         // Another Mac's sessions run on there whatever this app does: nothing to ask.
-        guard let model, !model.daemonDown, !model.sessions.isEmpty, !QuitChoice.systemIsGoingDown, !DinoEnvironment.isRemote else {
+        guard let model, !model.daemonDown, !model.quitAsksAbout.isEmpty, !QuitChoice.systemIsGoingDown, !DinoEnvironment.isRemote else {
             return .terminateNow
         }
         let choice = QuitChoice(rawValue: UserDefaults.standard.string(forKey: QuitChoice.key) ?? "") ?? ask(model)
@@ -449,10 +449,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func ask(_ model: DinoModel) -> QuitChoice {
-        let count = model.sessions.count
-        let working = model.sessions.filter { [.thinking, .working, .waiting, .needsYou].contains(model.status(of: $0)) }.count
+        let sessions = model.quitAsksAbout
+        let count = sessions.count
+        let working = sessions.filter { [.thinking, .working, .waiting, .needsYou].contains(model.status(of: $0)) }.count
         // Shells aren't agents: "your 2 agents" for one agent and a shell said what isn't there.
-        let agents = model.sessions.filter { !$0.plainShell }.count
+        let agents = sessions.filter { !$0.plainShell }.count
         let shells = count - agents
         let what = agents == 0 ? (shells == 1 ? "shell" : "\(shells) shells")
             : shells == 0 ? (agents == 1 ? "agent" : "\(agents) agents")

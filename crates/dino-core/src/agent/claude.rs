@@ -514,10 +514,25 @@ impl Agent for Claude {
         out
     }
 
-    /// Its native binary is named after its version (`…/claude/versions/2.1.288`); the installer's
-    /// link is `claude`.
-    fn is_one_shot(&self, args: &[String]) -> bool {
-        super::runs_with(args, &["-p", "--print"], &[])
+    // `-p`, and the two options only it takes. (Its prompt is taken out of its arguments as it
+    // starts: see `launch_prompt`.)
+    fn reopened(&self, args: &[String]) -> Option<Vec<String>> {
+        super::runs_with(args, &["-p", "--print"], &[]).then(|| {
+            let mut out = vec![];
+            let mut args = args.iter();
+            while let Some(a) = args.next() {
+                match a.split('=').next().unwrap_or(a) {
+                    "-p" | "--print" => {}
+                    "--output-format" | "--input-format" => {
+                        if !a.contains('=') {
+                            args.next();
+                        }
+                    }
+                    _ => out.push(a.clone()),
+                }
+            }
+            out
+        })
     }
 
     // `-p` and its formats (the Agent SDK's way in), and its commands that aren't a conversation.
@@ -551,6 +566,8 @@ impl Agent for Claude {
         )
     }
 
+    /// Its native binary is named after its version (`…/claude/versions/2.1.288`); the installer's
+    /// link is `claude`.
     fn may_be(&self, comm: &str) -> bool {
         !self.free && (comm.contains("/claude/versions/") || comm.rsplit('/').next() == Some("claude"))
     }

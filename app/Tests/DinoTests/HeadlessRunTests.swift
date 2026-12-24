@@ -44,12 +44,78 @@ final class HeadlessRunTests: XCTestCase {
         XCTAssertEqual(model.selected, "a2")
         model.cycle(by: 1)
         XCTAssertEqual(model.selected, "a1", "round past it")
-        // Finished with nobody looking: not where Jump to Attention goes either.
-        model.markUnread("run")
+    }
+
+    /// Quitting asks about one that's still going, and not about one that's done.
+    func testQuittingAsksAboutOneOnlyWhileItRuns() {
+        let model = DinoModel()
+        model.sessions = [run]
+        XCTAssertEqual(model.quitAsksAbout.map(\.id), ["run"])
+        model.sessions = [session("run", "lin-rea-1", ["headless": true, "exited": true, "exit_code": 0])]
+        XCTAssertEqual(model.quitAsksAbout, [])
+        // Failed, dinod lists it as any session.
+        model.sessions = [session("run", "lin-rea-1", ["exited": true, "exit_code": 1])]
+        XCTAssertEqual(model.quitAsksAbout.map(\.id), ["run"])
+        XCTAssertEqual(model.sidebarOrder, ["run"])
+    }
+
+    /// Rename… needs a name on screen to type over: an opened run may have no row and no tab.
+    func testRenameIsOffWithNoNameToTypeOver() {
+        let model = DinoModel()
+        model.sessions = [docs, run]
+        // Tabs are kept from one model to the next.
+        model.tabs = []
+        XCTAssertTrue(model.canRename("a2"))
+        XCTAssertFalse(model.canRename("run"))
+        XCTAssertFalse(model.canRename(nil))
+        model.tabs = ["run"]
+        XCTAssertTrue(model.canRename("run"), "in its tab")
+    }
+
+    /// What dino notifies about while `body` runs, by title and by the session a click opens.
+    private func notified(_ body: () -> Void) -> [String] {
+        let deliver = Notifier.deliver
+        defer { Notifier.deliver = deliver }
+        var out: [String] = []
+        Notifier.deliver = { out.append("\($0.content.title) → \($0.content.userInfo["session"] as? String ?? "")") }
+        body()
+        return out
+    }
+
+    /// Done, it's said of an agent and not of a run: there's no row to go to, and Jump to Attention
+    /// doesn't go there either.
+    func testNothingIsSaidWhenItFinishes() {
+        let model = DinoModel()
+        let said = notified {
+            model.apply([fleet, run], [])
+            model.select("a1")
+            model.apply([fleet, session("run", "lin-rea-1", ["headless": true, "activity": "done"])], [])
+        }
+        XCTAssertEqual(said, [])
         model.jumpToAttention()
         XCTAssertEqual(model.selected, "a1")
-        // Still a session: what counts running work (the question before quitting) sees it.
-        XCTAssertEqual(model.sessions.count, 3)
+        XCTAssertEqual(notified { model.apply([session("a1", "Fleet rewrite", ["activity": "done"]), run], []) }, ["Fleet rewrite finished → a1"])
+    }
+
+    /// One that needs you is said, and both its notification and Jump to Attention show it: its
+    /// terminal, though it has no row, and it stays shown as dinod's next answers come in.
+    func testOneThatNeedsYouIsSaidAndShown() {
+        let asking = session("run", "lin-rea-1", ["headless": true, "activity": "needs:Edit ci.yml?"])
+        let model = DinoModel()
+        let said = notified {
+            model.apply([docs, run], [])
+            model.select("a2")
+            model.apply([docs, asking], [])
+        }
+        XCTAssertEqual(said, ["lin-rea-1 needs you → run"])
+        for open in [{ model.select("run") }, { model.jumpToAttention() }] {
+            model.select("a2")
+            open()
+            model.apply([docs, asking], [])
+            XCTAssertEqual(model.selected, "run")
+            XCTAssertEqual(model.selectedSession?.name, "lin-rea-1")
+            XCTAssertNotNil(PaneLayout(split: model.shownSplit, selected: model.selected, size: CGSize(width: 800, height: 600)).surface("run"), "its terminal fills the window")
+        }
     }
 
     func testNeverFallenBackTo() {

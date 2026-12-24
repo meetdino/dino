@@ -571,7 +571,8 @@ final class DinoModel: ObservableObject {
                 // ends (Claude Code does): its Needs you and Done already say what it means.
                 if s.bells > prev.bells, !s.reportsStatus, !attention.contains(s.id) { attention.insert(s.id) }
                 let wasBusy = prev.activity == "working" || prev.needs != nil || prev.waitingOn != nil
-                if s.activity == "done", wasBusy {
+                // A run with no screen has nothing to look at when it's done.
+                if s.activity == "done", wasBusy, s.headless != true {
                     unseenDone.insert(s.id)
                     if s.scheduled == nil {
                         Notifier.post(session: s, title: "\(s.display) finished", body: s.title ?? "Ready for your review")
@@ -819,7 +820,7 @@ final class DinoModel: ObservableObject {
         let start = order.firstIndex(of: selected ?? "") ?? -1
         let rotated = (1 ... max(order.count, 1)).map { order[(start + $0 + order.count) % max(order.count, 1)] }
         let pick = rotated.first { id in sessions.first { $0.id == id }.map { status(of: $0) == .needsYou } ?? false }
-            ?? rotated.first { id in unseenDone.contains(id) && sessions.first { $0.id == id }?.headless != true }
+            ?? rotated.first { unseenDone.contains($0) }
         if let pick { select(pick) }
     }
 

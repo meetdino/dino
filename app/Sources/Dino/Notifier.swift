@@ -40,6 +40,14 @@ enum Notifier {
         post(key: "session-\(session.id)", title: title, body: body, session: session.id)
     }
 
+    /// Hands a notification to macOS; a test, which has no notification center, keeps it instead.
+    @MainActor static var deliver: (UNNotificationRequest) -> Void = { request in
+        let key = request.identifier
+        center.add(request) { error in
+            if let error { NSLog("dino notification failed: \(error)") } else { NSLog("dino notification posted: \(key)") }
+        }
+    }
+
     /// `key` names what the notification is about; a newer one with the same key replaces it.
     @MainActor static func post(key: String, title: String, body: String, session: String? = nil) {
         if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
@@ -48,10 +56,7 @@ enum Notifier {
         content.body = body
         content.sound = .default
         if let session { content.userInfo = ["session": session] }
-        let request = UNNotificationRequest(identifier: key, content: content, trigger: nil)
-        center.add(request) { error in
-            if let error { NSLog("dino notification failed: \(error)") } else { NSLog("dino notification posted: \(key)") }
-        }
+        deliver(UNNotificationRequest(identifier: key, content: content, trigger: nil))
     }
 
     final class Delegate: NSObject, UNUserNotificationCenterDelegate {

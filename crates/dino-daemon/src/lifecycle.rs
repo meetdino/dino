@@ -121,7 +121,8 @@ fn archive_as(d: &Daemon, id: &str, put_away: bool) -> anyhow::Result<()> {
         messaged_by: s.messaged_by.lock().unwrap().clone(),
         host: s.host.clone(),
         ended: false,
-        exit_code: None,
+        // How it ended, if it had: one that failed is listed (see `headless`).
+        exit_code: s.pane.exit_code(),
         route: s.route.clone(),
         instead_of: s.instead_of.clone(),
         account: s.account.clone(),
@@ -188,7 +189,7 @@ fn list(d: &Daemon) -> Vec<ipc::ArchivedInfo> {
             worktree_removed: a.worktree_removed,
             agent_session: a.saved.agent_session.clone().or_else(|| a.saved.typed.as_ref().and_then(|t| t.conversation.clone())),
             pinned: a.saved.pinned,
-            headless: super::headless(&launched, &a.saved.args),
+            headless: super::headless(&launched, &a.saved.args, a.saved.exit_code),
             agent: a.saved.typed.as_ref().map(|t| t.agent.clone()).unwrap_or(launched),
         }
     };
@@ -233,8 +234,9 @@ fn unarchive(d: &Daemon, id: &str) -> anyhow::Result<String> {
         let taken = |n: &str| sessions.iter().any(|s| s.name == n);
         let stem = a.saved.name.clone();
         let name = std::iter::once(stem.clone()).chain((2..).map(|n| format!("{stem}-{n}"))).find(|n| !taken(n)).unwrap();
+        let args = super::reopened(d, &a.saved.launcher, a.saved.args.clone());
         // A new id: the old one may be a live session's by now.
-        SavedSession { id: d.next_id.fetch_add(1, Ordering::Relaxed).to_string(), name, cwd: cwd.display().to_string(), ..a.saved.clone() }
+        SavedSession { id: d.next_id.fetch_add(1, Ordering::Relaxed).to_string(), name, args, exit_code: None, cwd: cwd.display().to_string(), ..a.saved.clone() }
     };
     // Its usage so far, under the id it had: before it starts, so the start finds it metered.
     crate::stats::seed(d, &saved.id, Some(id), saved.started_at, saved.agent_session.as_deref());
