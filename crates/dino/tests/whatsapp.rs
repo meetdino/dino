@@ -209,6 +209,7 @@ impl Dir {
             reveal: false,
             tmux: None,
             stay: true,
+            chosen: false,
         };
         let Response::Created { id } = self.ask(&req) else { panic!("not started") };
         assert!(matches!(self.ask(&Request::Rename { id: id.clone(), name: name.into() }), Response::Ok));
@@ -505,6 +506,13 @@ fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
     assert!(phone.say("/help").contains("/receiver new"));
     std::thread::sleep(Duration::from_secs(2));
     assert!(!transcript(&quick).contains("two"), "never reached it");
+    // One left waiting is typed in by dinod once what was half typed is sent, and the user told.
+    assert!(phone.say(&format!("send {quick}: three")).starts_with(&format!("Did: Queued for session {quick}")));
+    assert!(matches!(dir.ask(&Request::SendInput { id: quick.clone(), text: String::new(), submit: true }), Response::Ok));
+    self::until("the waiting message typed in", 30, || transcript(&quick).contains("\"content\":\"three\""));
+    assert!(dir.session(&quick).queued.is_empty());
+    let told = phone.next(Duration::from_secs(20), |t| !is_ping(t));
+    assert!(told.starts_with("Sent to quick now (waited ") && told.ends_with("): \"three\""), "{told}");
 
     // Sent long before it came: not carried out.
     phone.send_at("send other: late", Duration::from_secs(11 * 60));

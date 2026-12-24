@@ -136,13 +136,8 @@ struct Session {
     /// What it was started with to put modes in its own mode key's cycle without starting in
     /// them (see `Agent::reach_args`).
     reach: Vec<String>,
-    /// Asked for and not yet in effect: switched to in place (see `mode`) or restarted with
-    /// once the turn is over.
-    pending: Mutex<Option<Controls>>,
     /// The permission mode its agent has shown since it started (see `mode`).
     mode_seen: Mutex<mode::Seen>,
-    /// Its mode is being switched in place.
-    switching: AtomicBool,
     /// Being replaced by a restart (see `restart`): its program is stopped, and clients wait for
     /// the one taking its place rather than attach to it.
     replaced: AtomicBool,
@@ -521,7 +516,6 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                apply_pending(&d);
                 peers::deliver(&d);
             }
         });
@@ -1568,10 +1562,6 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                     Err(e) => Response::Error { message: e.to_string() },
                 }
             }
-            Request::SetControls { id, controls } => match set_controls(d, &id, controls) {
-                Ok(()) => Response::Ok,
-                Err(e) => Response::Error { message: e.to_string() },
-            },
             Request::KeepTerminal { id, on } => match d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned() {
                 Some(s) if s.agent_id == "shell" => {
                     let mark = keep_terminal_mark(&id);
@@ -2244,9 +2234,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         auto: Mutex::new(restore.as_ref().map(|r| r.auto.clone()).unwrap_or_default()),
         controls,
         reach,
-        pending: Mutex::default(),
         mode_seen: Mutex::default(),
-        switching: AtomicBool::new(false),
         replaced: AtomicBool::new(false),
         scheduled: restore.as_ref().map_or(scheduled, |r| r.scheduled.clone()),
         started_by: restore.as_ref().map_or(started_by, |r| r.started_by.clone()),
@@ -2539,7 +2527,7 @@ fn local_spec(
     let controls = Controls { model: if provider.is_some() { None } else { controls.model.clone() }, ..controls.clone() };
     wired_args.extend(controls::args(&l.agent_id, &controls, &d.knobs(&l.agent_id, true)));
     // Bypass in the cycle of the agent's own mode key while the policies allow it (Claude's
-    // Shift+Tab): switching into it later is a keypress, not a restart once its turn is over.
+    // Shift+Tab): switching into it in the agent is a keypress, not a new session.
     let reach = match adapter {
         Some(a) if settings.policies.allow_bypass && controls.mode.as_deref() != Some("bypass") => a.reach_args("bypass", &cwd, claude_config.as_deref()),
         _ => vec![],
@@ -2699,64 +2687,6 @@ fn repo_env(settings: &Settings, dir: &Path) -> Vec<(String, String)> {
     let Some(main) = main_of(dir) else { return vec![] };
     let repo = |k: &String| real(Path::new(k)) == main || main_of(Path::new(k)).as_ref() == Some(&main);
     settings.repos.iter().filter(|(k, r)| !r.env.is_empty() && repo(k)).flat_map(|(_, r)| r.env.clone()).collect()
-}
-
-/// Change session `id`'s controls: a mode its agent switches in place (Claude's Shift+Tab) as
-/// soon as that's safe, anything else by restarting it, now if nothing of its own is running,
-/// else once it's done. Until then it's pending, never shown as in effect.
-fn set_controls(d: &Daemon, id: &str, controls: Controls) -> anyhow::Result<()> {
-    let settings = Settings::load();
-    let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
-    // What it runs with now: its mode as the agent says it is, which may not be the one it was
-    // started in (switched in the agent itself, or in place since).
-    let have = mode::current(d, &s);
-    if have.mode != controls.mode {
-        check_bypass(&controls, &settings)?;
-    }
-    kept_on_resume(&s, &have, &controls)?;
-    if controls == have {
-        *s.pending.lock().unwrap() = None;
-        return Ok(());
-    }
-    // `apply_pending` switches it in place, mid-turn too where no step on the way lets more
-    // through: nothing it runs is cut short.
-    if in_place(&s, &have, &controls) {
-        *s.pending.lock().unwrap() = Some(controls);
-        return Ok(());
-    }
-    // An ended session keeps them for when it's resumed: it doesn't start again on its own.
-    if restartable(d, &s) && !s.pane.is_exited() {
-        *s.pending.lock().unwrap() = None;
-        restart(d, id, controls)
-    } else {
-        *s.pending.lock().unwrap() = Some(controls);
-        Ok(())
-    }
-}
-
-/// `want` differs from what `s` runs with (`have`) only in a mode its agent can switch to in place.
-fn in_place(s: &Session, have: &Controls, want: &Controls) -> bool {
-    let mode_only = Controls { mode: have.mode.clone(), ..want.clone() } == *have;
-    mode_only && want.mode.as_deref().is_some_and(|m| mode::switchable(s, m))
-}
-
-/// A change session `s`'s agent would ignore on resuming its conversation (see
-/// `Agent::resume_keeps`) is refused, rather than shown as if it applied. `have` is what it runs
-/// with now.
-fn kept_on_resume(s: &Session, have: &Controls, controls: &Controls) -> anyhow::Result<()> {
-    let Some(a) = s.adapter() else { return Ok(()) };
-    if s.agent_session.lock().unwrap().is_none() {
-        return Ok(());
-    }
-    let id = s.agent_now();
-    let name = dino_core::KNOWN_AGENTS.iter().find(|k| k.id == id).map_or(id.as_str(), |k| k.name);
-    let keeps = a.resume_keeps();
-    anyhow::ensure!(!keeps.contains(&"model") || controls.model == have.model, "{name} keeps a conversation's model; start a new session to change it");
-    if let Some(m) = controls.mode.as_deref().filter(|m| keeps.contains(m) && s.launched_controls().mode.as_deref() != Some(*m)) {
-        let label = a.mode_label(m).unwrap_or(m);
-        anyhow::bail!("{name} can't resume a conversation in {label} mode; start a new session in {label} mode instead");
-    }
-    Ok(())
 }
 
 /// See `state`: how long a working agent can be silent before its turn counts as over.
@@ -3312,7 +3242,6 @@ fn state(d: &Daemon) -> Response {
             // them in another order (`agent_session`, then `auto`): both waited on each other.
             let auto = s.auto.lock().unwrap().pr.clone();
             let local_url = s.local_url.lock().unwrap().clone();
-            let pending = s.pending.lock().unwrap().clone();
             let messaged_by = s.messaged_by.lock().unwrap().clone();
             let conversation = s.agent_session.lock().unwrap().clone();
             let peer_name = peer_name_of(s);
@@ -3346,11 +3275,8 @@ fn state(d: &Daemon) -> Response {
                 auto,
                 previews: previews.iter().filter(|p| p.session == s.id).map(|p| p.info()).collect(),
                 local_url,
-                // What it runs with as its agent says (its screen, its hooks, its record), never
-                // what's only asked for: that's `pending` until it's in effect.
-                controls: Controls { mode: agent_mode.clone().or_else(|| launched.mode.clone()), model: model.clone(), ..launched },
-                pending,
-                agent_mode,
+                // What it runs with as its agent says (its screen, its hooks, its record).
+                controls: Controls { mode: agent_mode.or_else(|| launched.mode.clone()), model: model.clone(), ..launched },
                 agent_model,
                 context_tokens,
                 context_limit,
@@ -3798,46 +3724,16 @@ fn take_place(d: &Daemon, old: &Arc<Session>) {
 }
 
 /// Start session `id`'s program again after it ended: the agent resumes its conversation, a
-/// shell starts afresh, in the same place and with any controls chosen meanwhile.
+/// shell starts afresh, in the same place.
 fn resume(d: &Daemon, id: &str) -> anyhow::Result<()> {
     let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
     anyhow::ensure!(s.pane.is_exited(), "{} is still running", s.name);
     if let Some(other) = s.agent_session.lock().unwrap().clone().and_then(|c| holder(d, &c, Some(id))).filter(|o| !o.pane.is_exited()) {
         anyhow::bail!("its conversation is running in {} already", other.name);
     }
-    // Else in the mode it was last in, which it may have switched to since it started.
-    let pending = s.pending.lock().unwrap().take();
-    let controls = pending.unwrap_or_else(|| mode::current(d, &s));
+    // In the mode it was last in, which it may have switched to since it started.
+    let controls = mode::current(d, &s);
     restart(d, id, controls)
-}
-
-/// Apply controls asked for and not yet in effect: a mode switched in place as soon as that's
-/// safe, the rest by restarting once the agent is done.
-fn apply_pending(d: &Daemon) {
-    let sessions: Vec<Arc<Session>> = d.sessions.lock().unwrap().iter().filter(|s| !s.pane.is_exited() && s.pending.lock().unwrap().is_some()).cloned().collect();
-    for s in sessions {
-        let Some(want) = s.pending.lock().unwrap().clone() else { continue };
-        let have = mode::current(d, &s);
-        if in_place(&s, &have, &want) {
-            // Kept on disk by the next `save`, which takes the mode it's in.
-            if want.mode.as_deref().is_some_and(|m| mode::switch(d, &s, m)) {
-                // Unless something else was chosen meanwhile.
-                s.pending.lock().unwrap().take_if(|p| *p == want);
-            }
-            continue;
-        }
-        if want == have {
-            s.pending.lock().unwrap().take_if(|p| *p == want);
-            continue;
-        }
-        if !restartable(d, &s) {
-            continue;
-        }
-        let Some(want) = s.pending.lock().unwrap().take() else { continue };
-        if let Err(e) = restart(d, &s.id, want) {
-            eprintln!("restart {}: {e}", s.id);
-        }
-    }
 }
 
 fn restore(d: &Daemon, saved: Vec<SavedSession>) {
@@ -5995,6 +5891,30 @@ while (sysread(STDIN, my $c, 1)) {
 }
 "#;
 
+    /// `FAKE_CLAUDE` with bypass in its Shift+Tab cycle too, after plan.
+    fn fake_claude_with_bypass() -> String {
+        let fake = FAKE_CLAUDE.replace("my $i = 0;", "push @modes, \"\\x{23F5}\\x{23F5} bypass permissions on (shift+tab to cycle)\";\nmy $i = 0;");
+        assert_ne!(fake, FAKE_CLAUDE);
+        fake
+    }
+
+    /// Shift+Tab in `s`'s Claude, as the user presses it, until its screen shows `mode`.
+    fn shift_tab_to(s: &Session, mode: &str) {
+        for _ in 0..5 {
+            let was = mode::now(s, None);
+            if was.as_deref() == Some(mode) {
+                return;
+            }
+            s.pane.write(b"\x1b[Z".to_vec());
+            let t = Instant::now();
+            while mode::now(s, None) == was {
+                assert!(t.elapsed() < std::time::Duration::from_secs(10), "Shift+Tab did nothing: {}", s.pane.text(0));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        panic!("never in {mode}: {}", s.pane.text(0));
+    }
+
     /// The user's message (`Request::UserMessage`, from `dino whatsapp`) reaches an agent in bypass
     /// mode, which another session's agent's (`Request::Message`, `dino mcp`) doesn't. Mid-turn,
     /// while someone types into it, or with unsent text in its input, the agent's is refused and the
@@ -6007,7 +5927,7 @@ while (sysread(STDIN, my $c, 1)) {
         let dir = test_home().join("fake-claude-user-message");
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("claude");
-        std::fs::write(&program, FAKE_CLAUDE).unwrap();
+        std::fs::write(&program, fake_claude_with_bypass()).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let claude = LauncherInfo {
             short: "claude".into(),
@@ -6039,8 +5959,9 @@ while (sysread(STDIN, my $c, 1)) {
         wait("its footer", &|| mode::now(&s, None).is_some());
         d.proxy.stats.reports_turns(&id);
         wait("it's quiet", &|| idle(&d, &s));
-        // About to be in bypass mode, as when switched to it.
-        *s.pending.lock().unwrap() = Some(Controls { mode: Some("bypass".into()), ..Controls::default() });
+        // Switched to bypass mode in it.
+        shift_tab_to(&s, "bypass");
+        wait("it's quiet again", &|| idle(&d, &s));
         assert!(agent(&d).contains("bypass mode"));
 
         // Ready: typed in at once.
@@ -6064,7 +5985,7 @@ while (sysread(STDIN, my $c, 1)) {
         // Mid-turn: the agent's refused, the user's waits for it.
         d.proxy.stats.report(&id, Activity::Working);
         assert!(agent(&d).contains("bypass mode"), "refused for what it is first");
-        *s.pending.lock().unwrap() = None;
+        shift_tab_to(&s, "ask");
         assert!(agent(&d).contains("working"));
         peers::deliver(&d);
         assert_eq!(queue(&d).1, 1);
@@ -6119,7 +6040,7 @@ while (sysread(STDIN, my $c, 1)) {
         let dir = test_home().join("fake-claude-receiver");
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("claude");
-        std::fs::write(&program, FAKE_CLAUDE).unwrap();
+        std::fs::write(&program, fake_claude_with_bypass()).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let claude = LauncherInfo {
             short: "claude".into(),
@@ -6144,7 +6065,8 @@ while (sysread(STDIN, my $c, 1)) {
         wait("its footer", &|| mode::now(&s, None).is_some());
         d.proxy.stats.reports_turns(&id);
         wait("it's quiet", &|| idle(&d, &s));
-        *s.pending.lock().unwrap() = Some(Controls { mode: Some("bypass".into()), ..Controls::default() });
+        shift_tab_to(&s, "bypass");
+        wait("it's quiet again", &|| idle(&d, &s));
         let send = |d: &Daemon, by: &str, text: &str| peers::message_request(d, &id, text, Some(by.into()));
         let refused = |r: Response| matches!(r, Response::Error { message } if message.contains("bypass mode"));
 
@@ -6406,7 +6328,7 @@ while (1) {
     /// the same process going on; one Shift+Tab doesn't reach waits as pending (never shown as
     /// in effect), and the mode it's in is what it resumes with.
     #[test]
-    fn claudes_mode_switches_in_place_and_shows_only_what_it_is_in() {
+    fn claudes_mode_is_the_one_its_screen_shows() {
         use std::os::unix::fs::PermissionsExt;
         let dir = test_home().join("fake-claude");
         std::fs::create_dir_all(&dir).unwrap();
@@ -6426,7 +6348,6 @@ while (1) {
         let d = test_daemon(vec![claude]);
         let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
         let s = session(&d, &id);
-        let pid = s.pane.pid();
         let wait = |what: &str, f: &dyn Fn() -> bool| {
             let t = Instant::now();
             while !f() {
@@ -6437,50 +6358,12 @@ while (1) {
         wait("its footer", &|| mode::now(&s, None).as_deref() == Some("ask"));
         assert_eq!(s.controls.mode, None, "started without a mode flag");
 
-        let want = |m: &str| Controls { mode: Some(m.into()), ..s.controls.clone() };
-        set_controls(&d, &id, want("plan")).unwrap();
-        assert_eq!(s.pending.lock().unwrap().as_ref().and_then(|c| c.mode.as_deref()), Some("plan"), "on its way, not in effect");
-        assert_eq!(mode::now(&s, None).as_deref(), Some("ask"));
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("plan"), "{}", s.pane.text(0));
-        assert!(s.pending.lock().unwrap().is_none());
-        assert_eq!(session(&d, &id).pane.pid(), pid, "the same process: no restart");
-        // What it resumes with after a dinod restart or unarchive is the mode it's in.
-        assert_eq!(snapshot(&d, &s).controls.mode.as_deref(), Some("plan"));
-        // Round the end of its cycle: plan → manual.
-        set_controls(&d, &id, want("ask")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("ask"));
-
-        // The user's own Shift+Tab: the mode shown follows it.
+        // The user's own Shift+Tab: the mode shown follows it, and it's what it resumes with
+        // after a dinod restart or unarchive.
         s.pane.write(b"\x1b[Z".to_vec());
         wait("its own switch", &|| mode::now(&s, None).as_deref() == Some("edits"));
         assert_eq!(mode::current(&d, &s).mode.as_deref(), Some("edits"));
-
-        // Not in its cycle: bypass, without it allowed, isn't tried; auto, which this one turns
-        // out not to have, is gone round once, then left for a restart, never claimed.
-        assert!(!mode::switchable(&s, "bypass"));
-        assert!(mode::switchable(&s, "auto"));
-        assert!(!mode::switch(&d, &s, "auto"));
-        assert_eq!(mode::now(&s, None).as_deref(), Some("edits"), "back where it was");
-        assert!(!mode::switchable(&s, "auto"), "not tried again");
-
-        // Mid-turn, a tool call could come any moment: on through modes that let less through
-        // (accept edits → plan → manual), but never through one that lets more through than both
-        // ends (manual → accept edits → plan): that waits for the turn to end.
-        d.proxy.stats.reports_turns(&id);
-        d.proxy.stats.report(&id, Activity::Working);
-        set_controls(&d, &id, want("ask")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("ask"), "{}", s.pane.text(0));
-        set_controls(&d, &id, want("plan")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("ask"), "not through accept edits mid-turn");
-        assert!(s.pending.lock().unwrap().is_some());
-        d.proxy.stats.end_turn(&id);
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("plan"));
-        assert_eq!(session(&d, &id).pane.pid(), pid, "the same process throughout");
+        assert_eq!(snapshot(&d, &s).controls.mode.as_deref(), Some("edits"));
         s.pane.kill();
     }
 
@@ -6508,9 +6391,7 @@ while (1) {
         let opus = Controls { model: Some("opus".into()), ..Controls::default() };
         let id = spawn(&d, Launch { controls: opus, ..Launch::new("claude", vec![], Some(dir.display().to_string())) }).unwrap();
         let s = session(&d, &id);
-        // Up, its footer drawn, as Claude is by the time it's told `/model`. The mode it runs with
-        // is read off its screen: drawn between the choice made below and set_controls' own read,
-        // the footer made choosing the model it's on a change (of mode), left pending.
+        // Up, its footer drawn, as Claude is by the time it's told `/model`.
         wait_for("its footer", || mode::now(&s, None).is_some());
         let shown = |d: &Daemon| match state(d) {
             Response::State { sessions, .. } => sessions.into_iter().find(|x| x.id == id).unwrap(),
@@ -6530,13 +6411,6 @@ while (1) {
         assert_eq!(mode::current(&d, &s).model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(snapshot(&d, &s).controls.model.as_deref(), Some("claude-sonnet-5-5"), "what it resumes with");
 
-        // Choosing the model it's on is no change (a choice builds on what it runs with, as the
-        // app's does); the one it was started with is one.
-        let pid = s.pane.pid();
-        set_controls(&d, &id, Controls { model: Some("claude-sonnet-5-5".into()), ..mode::current(&d, &s) }).unwrap();
-        assert!(s.pending.lock().unwrap().is_none());
-        assert_eq!(session(&d, &id).pane.pid(), pid);
-
         // dinod restarts: the agent starts again on the model it was on, and that's what shows.
         save(&d);
         let saved = load_saved(&d.home);
@@ -6548,11 +6422,6 @@ while (1) {
         assert_eq!((back.controls.model.as_deref(), back.agent_model), (Some("claude-sonnet-5-5"), None));
         let s2 = session(&d2, &id);
         assert_eq!(s2.controls.model.as_deref(), Some("claude-sonnet-5-5"));
-
-        set_controls(&d2, &id, Controls { model: Some("opus".into()), ..mode::current(&d2, &s2) }).unwrap();
-        let restarted = session(&d2, &id);
-        assert!(s2.pending.lock().unwrap().is_some() || !Arc::ptr_eq(&restarted, &s2), "back to opus is a change");
-        restarted.pane.kill();
         s2.pane.kill();
     }
 
@@ -6839,10 +6708,10 @@ while (1) {
 
     /// With bypass allowed and Claude's warning about it accepted in its config folder, Claude
     /// starts with bypass in its Shift+Tab cycle without starting in it, so switching into it is a
-    /// keypress in the same process, as is switching back out; a stand-in that has bypass in its
-    /// cycle only when started with `--allow-dangerously-skip-permissions`, as Claude 2.1 does.
+    /// keypress in Claude; never before it's accepted, when the flag would put the warning up as
+    /// every session starts.
     #[test]
-    fn bypass_switches_in_place_once_claude_starts_with_it_in_reach() {
+    fn claude_starts_with_bypass_in_reach_once_its_warning_is_accepted() {
         use std::os::unix::fs::PermissionsExt;
         let dir = test_home().join("fake-claude-bypass");
         let config = dir.join("config");
@@ -6885,28 +6754,13 @@ while (1) {
             s
         };
 
-        // Never accepted: the flag would put Claude's warning up as it starts. A switch to bypass
-        // takes a restart, as before.
+        // Never accepted: the flag would put Claude's warning up as it starts.
         let s = start(false, "9301");
         assert!(s.reach.is_empty());
-        assert!(!mode::switchable(&s, "bypass"));
         s.pane.kill();
 
         let s = start(true, "9302");
         assert_eq!(s.reach, ["--allow-dangerously-skip-permissions"]);
-        let pid = s.pane.pid();
-        let want = |m: &str| Controls { mode: Some(m.into()), ..s.controls.clone() };
-        set_controls(&d, "9302", want("bypass")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("bypass"), "{}", s.pane.text(0));
-        assert!(s.pending.lock().unwrap().is_none());
-        set_controls(&d, "9302", want("ask")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("ask"));
-        set_controls(&d, "9302", want("bypass")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("bypass"));
-        assert_eq!(session(&d, "9302").pane.pid(), pid, "the same process throughout");
         s.pane.kill();
     }
 
@@ -7117,12 +6971,6 @@ while (1) {
         wait_for("the shell to exit", || s.pane.is_exited() && s.pane.exit_code().is_some());
         assert_eq!(s.pane.exit_code(), Some(3));
         assert_eq!(String::from_utf8(ended_note(&d, &s)).unwrap(), "Shell (sh) exited with code 3 · Enter starts a new one");
-
-        // Controls chosen meanwhile wait for the resume: nothing starts on its own.
-        *s.pending.lock().unwrap() = Some(Controls::default());
-        apply_pending(&d);
-        assert!(Arc::ptr_eq(&session(&d, &id), &s));
-        assert!(s.pending.lock().unwrap().is_some());
 
         save(&d);
         let saved = load_saved(&d.home);
@@ -7902,21 +7750,6 @@ while (1) {
             codex::watch(&d2);
             back.agent_session.lock().unwrap().as_deref() == Some(conversation)
         });
-        let second = back.typed().and_then(|f| f.pid).unwrap();
-        let second_started = dino_core::procinfo::process(second).unwrap().started_us;
-
-        // Another model chosen in dino: it quits with its own keys and is typed again in its shell.
-        set_controls(&d2, &id, Controls { model: Some("gpt-test-2".into()), ..mode::current(&d2, &back) }).unwrap();
-        wait_for("it typed again", || {
-            apply_pending(&d2);
-            watch_shells(&d2);
-            runs().lines().count() == 3 && back.typed().and_then(|f| f.pid).is_some_and(|p| p != second)
-        });
-        assert_eq!(runs().lines().nth(2), Some(format!("resume -m gpt-test-2 {conversation}").as_str()));
-        wait_for("the one before quit", || !dino_core::procinfo::alive(second, second_started));
-        assert_eq!(back.agent_session.lock().unwrap().as_deref(), Some(conversation));
-        assert_eq!(session(&d2, &id).pane.pid(), back.pane.pid(), "the same shell");
-
         // It exits: a plain shell again.
         back.pane.write(b"\x03".to_vec());
         wait_for("a plain shell", || {

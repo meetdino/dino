@@ -380,6 +380,20 @@ struct Renaming: Equatable {
 
 extension DinoModel {
     enum RenamePlace { case sidebar, tab }
+
+    /// Session › Rename… and Ghostty's `prompt_title`: the field opens where its name is shown, in
+    /// its own tab (a shell's), else in the sidebar (an agent's, or one in a split), the sidebar
+    /// opened if it's hidden.
+    func startRenaming(_ id: String) {
+        let own = tab(of: id) == id && split(of: id) == nil
+        let listed = sidebarSessions.contains { $0.id == id }
+        if !own, listed {
+            if columns == .detailOnly { columns = .all }
+            renaming = Renaming(id: id, place: .sidebar)
+        } else {
+            renaming = Renaming(id: id, place: .tab)
+        }
+    }
 }
 
 // MARK: - Archived sessions

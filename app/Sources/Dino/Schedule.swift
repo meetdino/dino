@@ -621,7 +621,7 @@ extension DinoModel {
         return RunState(label: finished ?? "Gone", color: finished == nil ? .secondary : finishedColor, title: nil, help: "Started\(when); its session has since been closed or deleted", reachable: false)
     }
 
-    /// A run's session, selected and its tab opened, while it's around; an archived one's
+    /// A run's session, selected, while it's around; an archived one's
     /// conversation, in the main area (`archivedRun`).
     func openRun(_ session: String, keepKeyboard: Bool = false) {
         if sessions.contains(where: { $0.id == session }) {

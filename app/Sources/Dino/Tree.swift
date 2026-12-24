@@ -848,22 +848,6 @@ extension SessionInfo {
     var here: String? { agent_id == "shell" && host == nil ? shell_cwd ?? cwd : cwd }
 }
 
-/// The SSH host a session runs on, beside its name in the toolbar.
-struct HostChip: View {
-    let host: String
-
-    var body: some View {
-        Label(host, systemImage: "server.rack")
-            .labelStyle(.titleAndIcon)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(.quaternary, in: Capsule())
-            .help("Running on \(host) over SSH")
-    }
-}
-
 /// The sessions on one SSH host, under the host's name.
 struct HostRows: View {
     let host: String

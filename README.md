@@ -85,7 +85,7 @@ starts when a dino command needs it.
 
 1. Open dino. Each tab is a shell (<kbd>⌘T</kbd>), as in any terminal.
 2. Type `claude`, `codex` or another [supported agent](#supported-agents). It shows in the sidebar
-   with its status, and the toolbar shows its mode, model and effort.
+   with its status.
 3. <kbd>⌘N</kbd> starts an agent in the current project, <kbd>⌥⌘N</kbd> in a new git worktree of
    its own.
 4. <kbd>⌘K</kbd> goes to a session: type a few letters of its name, its folder or what was said

@@ -124,11 +124,9 @@ fn called(s: &Session) -> String {
 fn check(d: &Daemon, s: &Session, text: &str, user: bool) -> anyhow::Result<()> {
     anyhow::ensure!(!text.trim().is_empty(), "the message is empty");
     anyhow::ensure!(!s.pane.is_exited(), "{} has exited", called(s));
-    // Its mode as dino started it, as the agent says it is now (Claude's Shift+Tab), and as
-    // it's about to become.
+    // Its mode as dino started it, and as the agent says it is now (Claude's Shift+Tab).
     let now = super::mode::now(s, d.proxy.stats.session(&s.id).agent_mode.as_deref());
-    let pending = s.pending.lock().unwrap().as_ref().and_then(|c| c.mode.clone());
-    check_messageable(&called(s), &s.agent_id, &[s.controls.mode.as_deref(), now.as_deref(), pending.as_deref()], user)
+    check_messageable(&called(s), &s.agent_id, &[s.controls.mode.as_deref(), now.as_deref()], user)
 }
 
 /// Why session `s` can't take a message this moment, if it can't: typed into a permission prompt
@@ -762,12 +760,12 @@ mod tests {
 
     #[test]
     fn only_agents_that_still_ask_can_be_messaged() {
-        assert!(check_messageable("claude", "claude", &[Some("ask"), None, None], false).is_ok());
-        assert!(check_messageable("codex", "codex", &[None, None, None], false).is_ok());
-        assert!(check_messageable("zsh", "shell", &[None, None, None], false).is_err());
-        // Set by dino, switched to in the agent, or about to be.
-        for i in 0..3 {
-            let mut modes = [Some("ask"), None, None];
+        assert!(check_messageable("claude", "claude", &[Some("ask"), None], false).is_ok());
+        assert!(check_messageable("codex", "codex", &[None, None], false).is_ok());
+        assert!(check_messageable("zsh", "shell", &[None, None], false).is_err());
+        // Set by dino, or switched to in the agent.
+        for i in 0..2 {
+            let mut modes = [Some("ask"), None];
             modes[i] = Some("bypass");
             let e = check_messageable("claude", "claude", &modes, false).unwrap_err().to_string();
             assert!(e.contains("bypass"), "{e}");

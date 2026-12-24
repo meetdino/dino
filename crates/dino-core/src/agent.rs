@@ -149,14 +149,8 @@ pub trait Agent: Sync {
     fn at_prompt(&self, _screen: &str) -> bool {
         false
     }
-    /// The key that steps it to its next permission mode in place, without a restart (Claude's
-    /// Shift+Tab), and the modes it steps through in order as far as dino knows, for a session
-    /// started with `args` (its mode flags included). `None` when it has no such key.
-    fn mode_cycle(&self, _args: &[String]) -> Option<(&'static str, Vec<&'static str>)> {
-        None
-    }
-    /// Arguments that put `mode` in its mode key's cycle (see `mode_cycle`) without starting in
-    /// it (Claude's `--allow-dangerously-skip-permissions` for bypass), for a session in `cwd`
+    /// Arguments that put `mode` in its own mode key's cycle (Claude's Shift+Tab) without starting
+    /// in it (Claude's `--allow-dangerously-skip-permissions` for bypass), for a session in `cwd`
     /// whose config folder is `config` (its `CLAUDE_CONFIG_DIR`, if it has one). None when it has
     /// no such flag, or when the flag would bring up a question as it starts.
     fn reach_args(&self, _mode: &str, _cwd: &Path, _config: Option<&Path>) -> Vec<String> {
@@ -266,11 +260,6 @@ pub trait Agent: Sync {
     /// without what dino adds for itself.
     fn resume_args(&self, session: &str) -> (Vec<String>, Vec<String>) {
         self.session_args(&mut Some(session.to_string()), true)
-    }
-    /// What a conversation it resumes keeps as it was saved, whatever its flags say: "model", or a
-    /// mode id. Those can't be changed for a session that has one.
-    fn resume_keeps(&self) -> &'static [&'static str] {
-        &[]
     }
     /// `c`, as it will run when it resumes conversation `session`: what that keeps, and the mode
     /// it falls back to.
@@ -1017,16 +1006,5 @@ mod tests {
         assert_eq!(said("kimi", r#"{"type":"config.update","agentId":"main","modelAlias":"__kimi_env_model__"}"#), None, "its environment's, which `-m` can't name");
         assert_eq!(said("kimi", r#"{"type":"llm.request","agentId":"main","model":"kimi-k2","time":1790739703600}"#), None);
         assert_eq!(said("cursor", r#"{"role":"user","message":{"content":[]}}"#), None, "its record names no model");
-    }
-
-    #[test]
-    fn claude_steps_through_bypass_only_when_started_with_it_allowed() {
-        let claude = agent("claude").unwrap();
-        let cycle = |args: &[&str]| claude.mode_cycle(&strings(args)).map(|(key, order)| (key, order.join(" ")));
-        assert_eq!(cycle(&["--model", "haiku"]), Some(("\x1b[Z", "ask edits plan auto".into())));
-        assert_eq!(cycle(&["--permission-mode", "bypassPermissions"]).unwrap().1, "ask edits plan bypass auto");
-        assert_eq!(cycle(&["--allow-dangerously-skip-permissions"]).unwrap().1, "ask edits plan bypass auto");
-        assert_eq!(cycle(&["--permission-mode", "plan"]).unwrap().1, "ask edits plan auto");
-        assert_eq!(agent("codex").unwrap().mode_cycle(&[]), None);
     }
 }
