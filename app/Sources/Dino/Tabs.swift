@@ -84,7 +84,8 @@ extension DinoModel {
         for m in shells { endShell(m) }
         let rest = shownTabs
         if rest.isEmpty {
-            selected = nil
+            // The last tab: an agent it was split with is still there to show.
+            select(members.first { m in sessions.contains { $0.id == m && $0.agent_id != "shell" } })
         } else if members.contains(selected ?? "") || selected == nil {
             select(rest[min(at, rest.count - 1)])
         }

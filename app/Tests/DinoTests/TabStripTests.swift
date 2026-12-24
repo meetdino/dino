@@ -66,6 +66,64 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(s.id, "sh1")
     }
 
+    /// Rename… opens the field where the name is shown: an agent's in the sidebar (opened if it
+    /// was hidden), as it has no tab of its own; a shell's in its tab.
+    func testRenameOpensWhereTheNameIsShown() {
+        let model = fixture(selected: "a1")
+        model.columns = .detailOnly
+        model.startRenaming("a1")
+        XCTAssertEqual(model.renaming, Renaming(id: "a1", place: .sidebar))
+        XCTAssertEqual(model.columns, .all, "the sidebar opens to rename in")
+        model.startRenaming("a2")
+        XCTAssertEqual(model.renaming, Renaming(id: "a2", place: .sidebar), "a split's tab names its panes, and isn't renamed in place")
+        model.startRenaming("sh1")
+        XCTAssertEqual(model.renaming, Renaming(id: "sh1", place: .tab))
+    }
+
+    /// With no shell open, the agent shown going (ended, killed) shows the one beside it in the
+    /// sidebar, not an empty window still on the one gone.
+    func testAnAgentThatGoesIsFollowedByTheOneBesideIt() {
+        let model = DinoModel()
+        model.apply(agents, [])
+        model.select("a2")
+        model.apply(agents.filter { $0.id != "a2" }, [])
+        XCTAssertNotNil(model.selected)
+        XCTAssertTrue(["a1", "a3"].contains(model.selected ?? ""), "\(String(describing: model.selected))")
+    }
+
+    /// ⌘W never ends or archives an agent: its pane in a split only leaves the split.
+    func testCommandWOnAnAgentsPaneLeavesTheAgent() {
+        let model = fixture(selected: "a2")
+        model.closePaneAndSession("a2")
+        XCTAssertNil(model.split(of: "a2"))
+        XCTAssertTrue(model.sessions.contains { $0.id == "a2" })
+        XCTAssertEqual(model.selected, "sh2", "the pane beside it")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertNil(model.error, "nothing was asked of dinod: no archive")
+    }
+
+    /// Closing the last tab, split with an agent, shows that agent rather than nothing.
+    func testClosingTheLastTabShowsTheAgentItWasSplitWith() {
+        let model = DinoModel()
+        model.sessions = [shells[1], agents[1]]
+        model.syncTabs(model.sessions)
+        model.splits = [mixed]
+        model.selected = "sh2"
+        model.dropTab("sh2")
+        XCTAssertEqual(model.selected, "a2")
+    }
+
+    /// ⇧⌘] and ⇧⌘[ go to the one tab from an agent shown on its own.
+    func testTheOneTabCanBeReachedFromAnAgent() {
+        let model = DinoModel()
+        model.sessions = [shells[0], agents[0]]
+        model.syncTabs(model.sessions)
+        model.selected = "a1"
+        XCTAssertTrue(model.canCycleTabs)
+        model.selected = "sh1"
+        XCTAssertFalse(model.canCycleTabs, "already there")
+    }
+
     /// Under the toolbar it scrolls sideways only, and only once the tabs don't fit. Touching the
     /// toolbar's edge, its scroll view reached under the toolbar and took its height as room to
     /// scroll: the strip went up and down by that much.
@@ -108,7 +166,9 @@ final class TabStripTests: XCTestCase {
     private func window(_ model: DinoModel, width: CGFloat) -> NSWindow {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 160), styleMask: [.titled, .fullSizeContentView, .resizable, .closable, .miniaturizable], backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false
-        w.title = model.selectedSession?.display ?? "dino"
+        // As the app's (`.hiddenTitleBar`): no title over the toolbar.
+        w.titleVisibility = .hidden
+        w.titlebarAppearsTransparent = true
         let root = VStack(spacing: 0) {
             TabStrip()
             Color(nsColor: .textBackgroundColor)

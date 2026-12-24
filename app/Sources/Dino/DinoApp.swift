@@ -129,7 +129,8 @@ struct DinoApp: App {
                 Button("Quick Terminal") { QuickTerminal.shared.toggle() }
                     .disabled(model.launchers.isEmpty)
                 Divider()
-                // The toolbar's panes, with its keys: ⌥⌘C, ⌥⌘P, ⌥⌘T. ⇧⌘D is Split Down, as in Ghostty.
+                // The side panes, with their keys: ⌥⌘C, ⌥⌘P, ⌥⌘T (Tasks too while the toolbar has no
+                // button for it). ⇧⌘D is Split Down, as in Ghostty.
                 Button(model.showReview ? "Hide Changes" : "Show Changes") { model.showReview.toggle() }
                     .keyboardShortcut("c", modifiers: [.command, .option])
                     .disabled(!model.showReview && model.selectedSession?.host != nil)
@@ -185,7 +186,7 @@ struct DinoApp: App {
                     .disabled(model.selectedSession == nil)
                     Button("Mark as Unread") { if let id = model.selectedSession?.id { model.markUnread(id) } }
                         .disabled(model.selectedSession == nil || model.selectedSession?.exited == true)
-                    Button("Rename…") { if let id = model.selectedSession?.id { model.renaming = Renaming(id: id, place: .tab) } }
+                    Button("Rename…") { if let id = model.selectedSession?.id { model.startRenaming(id) } }
                         .disabled(model.selectedSession == nil)
                     if let s = model.selectedSession {
                         Divider()
@@ -225,10 +226,10 @@ struct DinoApp: App {
                     // Along the tab bar, as in Ghostty, Safari and every terminal.
                     Button("Show Next Tab") { model.cycleTabs(by: 1) }
                         .keyboardShortcut("]", modifiers: [.command, .shift])
-                        .disabled(model.shownTabs.count < 2)
+                        .disabled(!model.canCycleTabs)
                     Button("Show Previous Tab") { model.cycleTabs(by: -1) }
                         .keyboardShortcut("[", modifiers: [.command, .shift])
-                        .disabled(model.shownTabs.count < 2)
+                        .disabled(!model.canCycleTabs)
                     // ⌘1…⌘9: the tabs, as in Ghostty and browsers.
                     ForEach(Array(model.shownTabs.prefix(9).enumerated()), id: \.element) { i, id in
                         if let s = model.sessions.first(where: { $0.id == id }) {
@@ -508,7 +509,7 @@ struct ContentView: View {
     @EnvironmentObject var model: DinoModel
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $model.columns) {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 230, ideal: 260, max: 340)
         } detail: {

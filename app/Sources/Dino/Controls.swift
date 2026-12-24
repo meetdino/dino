@@ -244,11 +244,8 @@ struct SessionToolbarItem: View {
         } else if let route = session.route {
             Label(route.label, systemImage: "arrow.triangle.branch")
                 .labelStyle(.titleAndIcon)
-                .font(.caption.weight(.medium))
+                .lineLimit(1)
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(.quaternary, in: Capsule())
                 .help("Runs on \(route.label) through dino, not \(AgentNames.of(session.agent))'s own account")
         }
     }

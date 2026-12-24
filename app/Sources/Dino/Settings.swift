@@ -769,7 +769,6 @@ private struct TerminalChoicesSync: ViewModifier {
 private struct GeneralPane: View {
     @AppStorage(QuitChoice.key) private var quitChoice = ""
     @AppStorage(StartWith.key) private var startWith = StartWith.last.rawValue
-    @AppStorage(DinoModel.askBeforeClosingKey) private var askBeforeClosing = true
     @State private var isDefault = false
     @State private var makingDefault = false
 
@@ -793,11 +792,6 @@ private struct GeneralPane: View {
                     Text("Quitting doesn't stop your agents unless you choose “Stop them”. Stopped agents resume their conversations the next time you open dino.")
                 }
                 .settingAnchor("on-quit")
-                Toggle(isOn: $askBeforeClosing) {
-                    Text("Ask before ⌘W closes an agent")
-                    Text("Closing an agent's pane in a split stops it and archives the session, to resume from Archived.")
-                }
-                .settingAnchor("ask-close")
             } header: {
                 Text("Starting and Quitting")
             }

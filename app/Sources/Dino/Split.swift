@@ -190,37 +190,32 @@ extension DinoModel {
         dropPane(id)
     }
 
-    /// ⌘W in a split: the pane closes with what's in it, as in Ghostty: a shell ends, an agent is
-    /// archived. Asks first (`confirmClosing`).
+    /// ⌘W in a split: the pane closes. A shell in it ends, as in Ghostty (asking first when
+    /// something runs in it); an agent only leaves the split, and stays in the sidebar.
     func closePaneAndSession(_ id: String) {
         guard split(of: id) != nil, let s = sessions.first(where: { $0.id == id }) else { return }
-        guard confirmClosing([s], in: "pane") else { return }
+        guard s.agent_id == "shell" else { return dropPane(id) }
+        guard confirmEnding([s], in: "pane") else { return }
         dropPane(id, ending: true)
     }
 
-    /// The tree without pane `id`, without asking; ⌘Z puts the pane back. `ending` (⌘W): its
-    /// session goes too, as a helper shell's always does: a shell ends (⌘Z brings it back for a
-    /// while) and an agent is archived (resumed from Archived; ⌘Z can't). Focus goes where Ghostty
-    /// sends it: the pane before, or after the first one.
+    /// The tree without pane `id`, without asking; ⌘Z puts the pane back. `ending` (⌘W on a
+    /// shell's pane): the shell ends too, as a helper shell's always does (⌘Z brings it back for a
+    /// while). Focus goes where Ghostty sends it: the pane before, or after the first one.
     private func dropPane(_ id: String, ending: Bool = false) {
         guard let i = splits.firstIndex(where: { $0.contains(id) }) else { return }
         let t = splits[i]
         let next = t.afterClosing(id)
-        let shell = sessions.first { $0.id == id }?.agent_id == "shell"
-        let endsShell = t.isHelper(id) || ending && shell
-        let archives = ending && !shell && sessions.contains { $0.id == id }
+        let endsShell = t.isHelper(id) || ending
         let before = layoutBefore()
         if let rest = t.removing(id) { splits[i] = rest } else { splits.remove(at: i) }
         if ending { leaveTabs(id, splitWith: t) }
-        if !archives {
-            closed(since: before, members: [id], shells: endsShell ? [id] : [], name: "Close Pane") { [weak self] in
-                guard let self, self.split(of: id) != nil else { return }
-                self.dropPane(id, ending: ending)
-            }
+        closed(since: before, members: [id], shells: endsShell ? [id] : [], name: "Close Pane") { [weak self] in
+            guard let self, self.split(of: id) != nil else { return }
+            self.dropPane(id, ending: ending)
         }
         if endsShell { endShell(id) }
         if selected == id, let next { select(next) }
-        if archives { archiveNow(id) }
     }
 
     /// Session `id` leaves the tabs with its pane. Its split's tab stays where it was: when it
@@ -616,9 +611,9 @@ struct SplitWindowItems: View {
 }
 
 /// ⌘W closes what you're in, innermost first, like a tab in a terminal: the split pane you're
-/// typing in, else the side pane, else the tab, and the window only when nothing is shown. A pane
-/// closes with what's in it (a shell ends, an agent is archived); a tab ends its shells. An agent
-/// shown on its own has no tab: ⌘W leaves it be (the sidebar archives it).
+/// typing in, else the side pane, else the tab, and the window only when nothing is shown. A shell
+/// closes with its pane or tab; ⌘W never ends or archives an agent: its pane only leaves the split,
+/// and one shown on its own is left be (the sidebar archives it).
 struct CloseCommand: View {
     @EnvironmentObject var model: DinoModel
 
@@ -656,6 +651,13 @@ extension DinoModel {
         if let p = sidePane { return .sidePane(p) }
         if let s = selectedSession { return tab(of: s.id) == nil ? .nothing : .tab(s) }
         return .window
+    }
+
+    /// ⇧⌘] and ⇧⌘[ have somewhere to go: a tab besides the one shown, or any tab from an agent
+    /// shown on its own.
+    var canCycleTabs: Bool {
+        let at = tab(of: selected)
+        return shownTabs.contains { $0 != at }
     }
 
     func closeCurrent() {

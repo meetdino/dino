@@ -261,6 +261,7 @@ struct FallbackSection: View {
 struct FallbackChip: View {
     let fallback: FallbackInfo
     var usage: [RouteUsage] = []
+    @State private var showing = false
 
     var body: some View {
         if fallback.isAccount {
@@ -276,18 +277,28 @@ struct FallbackChip: View {
         }
     }
 
+    /// The route answering, by name, in orange; why, and since when, in its tooltip and in the
+    /// popover a click opens. No capsule of its own: the toolbar draws one around it.
     private var chip: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "arrow.triangle.branch").font(.caption)
-            Text(fallback.label).lineLimit(1)
+        Button { showing.toggle() } label: {
+            Label(fallback.name, systemImage: "arrow.triangle.branch")
+                .labelStyle(.titleAndIcon)
+                .lineLimit(1)
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 4)
         }
-        .font(.callout)
-        .foregroundStyle(.orange)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(Color.orange.opacity(0.12), in: Capsule())
+        .buttonStyle(.plain)
         .help(FallbackChip.detail(fallback, usage))
-        .accessibilityElement(children: .combine)
+        .accessibilityLabel(fallback.label)
+        .popover(isPresented: $showing, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(fallback.label).font(.headline)
+                Text(FallbackChip.detail(fallback, usage)).font(.callout).foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(12)
+            .frame(width: 320, alignment: .leading)
+        }
     }
 
     static func detail(_ f: FallbackInfo, _ usage: [RouteUsage]) -> String {

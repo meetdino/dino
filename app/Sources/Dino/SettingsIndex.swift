@@ -231,8 +231,6 @@ extension SettingsEntry {
               synonyms: ["startup", "launch", "restore", "open"], keys: ["terminal.start_with"]),
         .init(id: "on-quit", pane: .general, title: "When you quit with agents running", detail: "Ask, keep them running, or stop them.",
               synonyms: ["quit", "exit", "close", "stop agents", "keep running"], keys: ["terminal.on_quit"]),
-        .init(id: "ask-close", pane: .general, title: "Ask before ⌘W closes an agent", detail: "Closing an agent's pane in a split stops it and archives the session.",
-              synonyms: ["close", "confirm", "tab", "pane", "cmd w"], keys: ["app:askBeforeClosingAgents"]),
         .init(id: "default-terminal", pane: .general, title: "Default terminal", detail: "Open scripts, programs and man pages from the Finder and other apps in dino.",
               synonyms: ["default", "handler", "command file", "finder", "open with"]),
         .init(id: "settings-folder", pane: .general, title: "Settings and keys folder", detail: "Where settings.toml and your keys are kept.",

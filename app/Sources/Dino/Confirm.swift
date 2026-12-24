@@ -138,51 +138,6 @@ extension DinoModel {
         }
     }
 
-    /// ⌘W asks before closing an agent (Settings → General), until "Don't ask again".
-    static let askBeforeClosingKey = "askBeforeClosingAgents"
-    static var askBeforeClosing: Bool { UserDefaults.standard.object(forKey: askBeforeClosingKey) as? Bool ?? true }
-
-    /// Before ⌘W closes `sessions` with their pane in a split:
-    /// an agent stops and is archived, a shell ends. One question, "Close …?", saying so, asked for
-    /// an agent until "Don't ask again" is ticked. Shells alone ask as they always have, as Ghostty's
-    /// `confirm-close-surface` says, and never a second time. True to go ahead.
-    func confirmClosing(_ sessions: [SessionInfo], in place: String) -> Bool {
-        let agents = sessions.filter { $0.agent_id != "shell" }
-        let shells = sessions.filter { $0.agent_id == "shell" && !$0.exited }
-        guard !agents.isEmpty, Self.askBeforeClosing else { return confirmEnding(shells, in: place) }
-        let working = agents.filter { s in
-            switch status(of: s) {
-            case .thinking, .working, .waiting: true
-            default: false
-            }
-        }
-        var lines: [String] = []
-        if agents.count == 1, let a = agents.first {
-            let agent = launcherLabel(a.agent_id)
-            lines.append(a.exited ? "The session is archived, and you can resume it from Archived."
-                : working.isEmpty ? "\(agent) stops and the session is archived. You can resume it from Archived."
-                : "\(agent) is working: it stops in the middle of what it's doing, and the session is archived. You can resume it from Archived.")
-        } else {
-            lines.append("Its \(agents.count) agents stop and their sessions are archived. You can resume them from Archived."
-                + (working.isEmpty ? "" : working.count == agents.count ? " They're working." : " \(working.count) of them are working."))
-        }
-        if !shells.isEmpty {
-            let busy = running(in: shells)
-            lines.append(busy.isEmpty ? (shells.count == 1 ? "Its shell ends." : "Its shells end.")
-                : busy.map { s, what in "\(what) is running in “\(tabName(s))”, and closing ends it." }.joined(separator: " "))
-        }
-        let alert = NSAlert()
-        alert.messageText = "Close “\(sessions.map { tabName($0) }.joined(separator: " | "))”?"
-        alert.informativeText = lines.joined(separator: "\n")
-        alert.addButton(withTitle: "Close")
-        alert.addButton(withTitle: "Cancel")
-        alert.showsSuppressionButton = true
-        alert.suppressionButton?.title = "Don't ask again"
-        guard alert.runModal() == .alertFirstButtonReturn else { return false }
-        if alert.suppressionButton?.state == .on { UserDefaults.standard.set(false, forKey: Self.askBeforeClosingKey) }
-        return true
-    }
-
     /// Session `id`'s foreground right now, from dinod: nil when it couldn't say (an older dinod,
     /// or no answer within half a second), `.some(nil)` at a shell's prompt.
     nonisolated static func foregroundNow(_ id: String) -> ForegroundProcess?? {
