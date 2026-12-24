@@ -241,7 +241,7 @@ fn describe(s: &SessionInfo, all: &[SessionInfo], me: Option<&str>) -> String {
 fn status(s: &SessionInfo) -> String {
     let quiet = s.output_ms_ago.is_none_or(|ms| ms > 2500);
     match s.activity.as_deref() {
-        _ if s.exited => s.running_elsewhere.as_ref().map_or("exited".into(), |e| format!("not here: its conversation runs {}", e.place())),
+        _ if s.exited => s.running_elsewhere.as_ref().map_or("exited".into(), |e| format!("not here: its conversation runs {}", e.place)),
         Some(a) if a.starts_with("needs:") => format!("waiting on the user ({})", &a[6..]),
         _ if s.in_flight == 0 && s.activity.as_deref() != Some("working") && quiet => "idle".into(),
         Some("working") => "working".into(),

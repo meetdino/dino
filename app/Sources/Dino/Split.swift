@@ -477,7 +477,7 @@ struct SessionMenu: View {
                 .help(server.command)
         }
         if let e = session.running_elsewhere, session.exited {
-            Button("Continue Here Now") { model.adopt(e.by) }
+            Button("Continue Here Now") { model.continueHere(session.id) }
                 .help(e.headless ? "Stops that run now, and goes on here" : "Stops it there once its turn is over, and goes on here")
         } else if session.exited, session.running_elsewhere?.then_here != true {
             Button(session.agent_id == "shell" ? "Restart" : "Resume") { model.resume(session.id) }

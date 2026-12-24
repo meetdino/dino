@@ -16,6 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dino_core::ipc;
@@ -35,6 +36,13 @@ fn fake_api() -> u16 {
         }
     });
     port
+}
+
+/// An id no other answer has: with one for all, Claude Code takes two branches of a conversation
+/// for one, and hides what's missing from it.
+fn uid(kind: &str) -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    format!("{kind}_01lab{}x{}", std::process::id(), LAST.fetch_add(1, Ordering::Relaxed))
 }
 
 fn text_of(content: &Value) -> String {
@@ -94,22 +102,20 @@ fn answer(conn: TcpStream) -> std::io::Result<()> {
     let usage = json!({"input_tokens": 100, "output_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0});
     let model = req["model"].as_str().unwrap_or("claude-lab").to_string();
     let (block, stop) = match sleep {
-        Some(secs) => {
-            (json!({"type": "tool_use", "id": format!("toolu_lab{}", std::process::id()), "name": "Bash", "input": {"command": format!("sleep {secs}"), "description": "lab sleep"}}), "tool_use")
-        }
+        Some(secs) => (json!({"type": "tool_use", "id": uid("toolu"), "name": "Bash", "input": {"command": format!("sleep {secs}"), "description": "lab sleep"}}), "tool_use"),
         None if ends_on_a_result(&last) => (json!({"type": "text", "text": "tool done"}), "end_turn"),
         None if side => (json!({"type": "text", "text": "lab conversation"}), "end_turn"),
         None => (json!({"type": "text", "text": format!("pong {turns}: {words}")}), "end_turn"),
     };
     if req["stream"] != true {
-        let b = json!({"id": "msg_lab", "type": "message", "role": "assistant", "model": model, "content": [block], "stop_reason": stop, "stop_sequence": null, "usage": usage}).to_string();
+        let b = json!({"id": uid("msg"), "type": "message", "role": "assistant", "model": model, "content": [block], "stop_reason": stop, "stop_sequence": null, "usage": usage}).to_string();
         return write!(w, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
     }
     write!(w, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n")?;
     let mut ev = |name: &str, data: Value| write!(w, "event: {name}\ndata: {data}\n\n").and_then(|_| w.flush());
     ev(
         "message_start",
-        json!({"type": "message_start", "message": {"id": "msg_lab", "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": null, "stop_sequence": null, "usage": usage}}),
+        json!({"type": "message_start", "message": {"id": uid("msg"), "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": null, "stop_sequence": null, "usage": usage}}),
     )?;
     let (start, delta) = if block["type"] == "tool_use" {
         (json!({"type": "tool_use", "id": block["id"], "name": "Bash", "input": {}}), json!({"type": "input_json_delta", "partial_json": block["input"].to_string()}))
@@ -389,15 +395,28 @@ impl Lab {
         idle.unwrap_or_else(|| panic!("session {id}'s Claude isn't idle: {}\n{:?}\n{}\n{}", self.session(id), self.claudes(), self.screen(id), log()))
     }
 
-    /// Continue Here Now on row `id`, as the app asks it; the session it goes on in.
-    fn continue_here(&self, id: &str) -> String {
-        let r = self.ask(json!({"type": "adopt", "session": self.session(id)["running_elsewhere"], "cwd": null}));
-        r["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()
+    /// Continue Here Now on row `id`.
+    fn continue_here(&self, id: &str) {
+        let r = self.ask(json!({"type": "continue_here", "id": id}));
+        assert_eq!(r["type"], "ok", "{r}");
     }
 
-    /// Row `id` has left its conversation to what runs it elsewhere.
-    fn left(&self, id: &str) {
-        wait(30, "dino's leaving it", || (self.session(id)["running_elsewhere"]["then_here"] == true).then_some(()));
+    /// End row `id`'s own agent, have `other` run its conversation, and Resume the row: it waits.
+    fn waits_for<T>(&self, id: &str, other: impl FnOnce(&str) -> T) -> (String, T) {
+        let (conversation, _) = self.idle_on(id);
+        self.send(id, "/exit");
+        wait(30, "it ended", || (self.session(id)["exited"] == true && self.on(&conversation).is_empty()).then_some(()));
+        let other = other(&conversation);
+        wait(30, "the other one on it", || (self.on(&conversation).len() == 1).then_some(()));
+        let said = self.ask(json!({"type": "resume", "id": id}));
+        assert!(said["message"].as_str().unwrap_or_default().contains("goes on here when that ends"), "{said}");
+        assert_eq!(self.session(id)["running_elsewhere"]["then_here"], true);
+        (conversation, other)
+    }
+
+    /// Where row `id` says its conversation runs besides.
+    fn place(&self, id: &str) -> String {
+        self.session(id)["running_elsewhere"]["place"].as_str().unwrap_or_default().to_string()
     }
 
     fn shell_with(&self, line: &str) -> String {
@@ -650,7 +669,7 @@ fn a_busy_claude_outside_opens_in_dino_without_waiting_for_its_turn() {
     let id = r["id"].as_str().unwrap();
     let pid = f["pid"].as_u64().unwrap() as u32;
     std::thread::sleep(Duration::from_secs(6));
-    assert_eq!((&lab.session(id)["running_elsewhere"]["pid"], lab.claudes().len()), (&f["pid"], 1), "its turn goes on there");
+    assert!(lab.place(id).contains(&format!("(process {pid})")) && lab.claudes().len() == 1, "its turn goes on there: {}", lab.place(id));
     wait(60, "it here", || (lab.session(id)["exited"] == false).then_some(()));
     let (_, here) = lab.idle_on(id);
     assert!(here != pid && lab.claudes().len() == 1);
@@ -733,26 +752,21 @@ fn keep_as_terminal_doesnt_lose_the_claude_running_there() {
 }
 
 /// One conversation runs in one session, however its Claude was started: a conversation dino's
-/// session runs, typed again in a shell, isn't run by both (and dinod's restart doesn't start both
-/// again); nor is an archived shell's, continued in another shell meanwhile, when it's unarchived.
+/// session runs, typed again in a shell, is run by both as long as they run, and by one of them once
+/// dinod starts them again.
 #[test]
 fn one_conversation_runs_in_one_session_however_it_was_started() {
     let Some(mut lab) = Lab::if_installed("one") else { return };
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
     let conversation = lab.session(&id)["conversation"].as_str().unwrap().to_string();
-    let _sh = lab.shell_with(&format!("claude --resume {conversation}"));
-    // dino can't refuse what's typed: its own agent leaves the conversation once it's between turns.
-    let since = Instant::now();
-    wait(20, "dino's own leaving it", || (lab.on(&conversation).len() == 1).then_some(()));
-    eprintln!("both ran for {:.1?}", since.elapsed());
-    std::thread::sleep(Duration::from_secs(3));
-    let now = lab.on(&conversation).len();
+    let sh = lab.shell_with(&format!("claude --resume {conversation}"));
+    lab.idle_on(&sh);
     lab.stop();
     lab.start();
     std::thread::sleep(Duration::from_secs(15));
     let after = lab.on(&conversation).len();
-    assert!(now <= 1 && after <= 1, "Claudes on {conversation}: {now} before dinod's restart, {after} after");
+    assert_eq!(after, 1, "Claudes on {conversation} after dinod's restart");
 }
 
 /// A Claude typed in a shell comes back after dinod restarts however long the shell takes to
@@ -797,15 +811,8 @@ fn a_headless_run_is_waited_for_and_gone_on_from() {
     let Some(lab) = Lab::if_installed("headless") else { return };
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
-    let conversation = lab.session(&id)["conversation"].as_str().unwrap().to_string();
-    lab.send(&id, "/exit");
-    wait(30, "it ended", || (lab.session(&id)["exited"] == true).then_some(()));
-    let mut headless = lab.headless_run(&conversation, 12);
-    wait(20, "the headless run", || (lab.on(&conversation) == [headless.id()]).then_some(()));
-    let said = lab.ask(json!({"type": "resume", "id": id}));
-    assert!(said["message"].as_str().unwrap_or_default().contains("goes on here when that ends"), "{said}");
-    let there = lab.session(&id)["running_elsewhere"].clone();
-    assert_eq!((there["pid"].as_u64(), &there["headless"], &there["then_here"]), (Some(headless.id() as u64), &json!(true), &json!(true)), "{there}");
+    let (conversation, mut headless) = lab.waits_for(&id, |c| lab.headless_run(c, 12));
+    assert!(lab.place(&id).contains(&format!("without a terminal (process {})", headless.id())), "{}", lab.place(&id));
     while headless.try_wait().unwrap().is_none() {
         let on = lab.on(&conversation);
         assert!(on.len() <= 1, "Claudes on it: {on:?}");
@@ -817,54 +824,74 @@ fn a_headless_run_is_waited_for_and_gone_on_from() {
     assert_eq!(lab.turn(&id, "after it"), 3, "after both turns before");
 }
 
-/// So is one a tool starts through dino (`dino new claude -- -p --resume …`) while dino's own agent
-/// is on the conversation, idle: that one leaves it to the run, then goes on.
+/// So is one started through dino (`dino new claude -- -p --resume …`).
 #[test]
-fn a_headless_run_dino_starts_gets_the_conversation_and_gives_it_back() {
+fn a_headless_run_dino_starts_is_waited_for_too() {
     let Some(lab) = Lab::if_installed("dino-headless") else { return };
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
-    let conversation = lab.session(&id)["conversation"].as_str().unwrap().to_string();
-    let run = lab.new_session("claude", &["-p", "--resume", &conversation, "SLEEP 20"]);
-    let there = within(15, || Some(lab.session(&id)["running_elsewhere"].clone()).filter(|e| e.is_object()));
-    let there = there.unwrap_or_else(|| panic!("the run wasn't seen: {}\n{}", lab.session(&run), lab.screen(&run)));
-    assert_eq!((&there["session"], &there["headless"]), (&json!(run), &json!(true)), "{there}");
-    wait(15, "dino's own leaving it", || (lab.session(&id)["running_elsewhere"]["then_here"] == true).then_some(()));
-    wait(5, "the run alone on it", || (lab.on(&conversation).len() == 1).then_some(()));
-    wait(60, "it back", || (lab.session(&id)["exited"] == false && lab.claudes().iter().any(|c| c.1 == conversation && c.2 == "idle")).then_some(()));
+    let (conversation, run) = lab.waits_for(&id, |c| lab.new_session("claude", &["-p", "--resume", c, "SLEEP 15"]));
+    assert!(lab.place(&id).starts_with(&format!("in dino session {run} ")), "{}", lab.place(&id));
+    wait(60, "it back", || (lab.session(&id)["exited"] == false).then_some(()));
+    assert_eq!(lab.idle_on(&id).0, conversation);
     assert_eq!(lab.turn(&id, "after the run"), 3);
 }
 
-/// A Claude you open on a conversation dino's agent is running gets it: both show while dino's
-/// works, dino's leaves once its turn is over, waits (across dinod's restart too), and goes on
-/// with it when yours ends.
+/// dino never ends its own agent because another process is on the conversation: what that one said
+/// since would be gone from it. Not mid-turn as a tool's run comes and goes, nor for words of yours
+/// sent while a run is on, nor for a Claude you open in a terminal. The row says what else runs it.
 #[test]
-fn a_claude_you_open_on_dinos_conversation_takes_it_over() {
+fn dinos_running_agent_is_never_ended_for_another() {
+    let Some(lab) = Lab::if_installed("stays") else { return };
+    // Mid-turn as a run starts, which ends after it.
+    let a = lab.new_session("claude", &[]);
+    lab.turn(&a, "one");
+    let (conversation, pid) = lab.idle_on(&a);
+    lab.send(&a, "SLEEP 10");
+    wait(30, "it working", || (lab.session(&a)["activity"] == "working").then_some(()));
+    let mut run = lab.headless_run(&conversation, 20);
+    wait(15, "the run shown", || lab.place(&a).contains(&format!("(process {})", run.id())).then_some(()));
+    assert_eq!(lab.session(&a)["running_elsewhere"]["then_here"], false);
+    let _ = run.wait();
+    // A draft, sent while another run is on.
+    let b = lab.new_session("claude", &[]);
+    lab.turn(&b, "one");
+    let (other, second) = lab.idle_on(&b);
+    lab.keys(&b, &["my ", "words"]);
+    let mut run = lab.headless_run(&other, 15);
+    wait(15, "the run shown", || lab.session(&b)["running_elsewhere"].is_object().then_some(()));
+    lab.keys(&b, &["\r"]);
+    wait(20, "the answer to them", || lab.pong(&b).filter(|(_, w)| w.starts_with("my words")));
+    let _ = run.wait();
+    // Then in a terminal, talked to there and left.
+    lab.outside("out", &["--resume", &other]);
+    lab.outside_say("out", "out there");
+    std::thread::sleep(Duration::from_secs(8));
+    lab.outside_say("out", "/exit");
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(lab.on(&conversation) == [pid] && lab.on(&other) == [second], "the same agents: {:?}", lab.claudes());
+    assert_eq!(lab.turn(&a, "after"), 3, "after its own long turn");
+    assert_eq!(lab.turn(&b, "after"), 3, "after the words sent meanwhile");
+    assert!(lab.session(&b)["running_elsewhere"].is_null());
+}
+
+/// A row whose conversation you have open in a terminal waits for it, across dinod's restart, and
+/// goes on with it when yours ends.
+#[test]
+fn a_row_waits_for_the_claude_you_opened_on_its_conversation() {
     let Some(lab) = Lab::if_installed("yours") else { return };
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
-    let conversation = lab.session(&id)["conversation"].as_str().unwrap().to_string();
-    let dinos = lab.on(&conversation);
-    lab.send(&id, "SLEEP 20");
-    wait(30, "it working", || (lab.session(&id)["activity"] == "working").then_some(()));
-    lab.outside("out", &["--resume", &conversation]);
-    let there = wait(10, "yours shown", || Some(lab.session(&id)["running_elsewhere"].clone()).filter(|e| e.is_object()));
-    let yours = there["pid"].as_u64().unwrap() as u32;
-    assert_eq!((there["then_here"].clone(), lab.session(&id)["exited"].clone()), (json!(false), json!(false)), "both run while dino's works");
-    assert!(lab.on(&conversation).contains(&dinos[0]));
-
-    wait(60, "dino's leaving it to yours", || (lab.on(&conversation) == [yours]).then_some(()));
-    assert_eq!(lab.session(&id)["running_elsewhere"]["then_here"], true);
+    let (conversation, ()) = lab.waits_for(&id, |c| lab.outside("out", &["--resume", c]));
+    let yours = lab.on(&conversation);
     let said = String::from_utf8_lossy(&lab.dino(&["restart"]).stdout).into_owned();
     assert!(said.contains("kept running"), "{said}");
     std::thread::sleep(Duration::from_secs(5));
-    assert_eq!(lab.on(&conversation), [yours]);
-    assert_eq!(lab.session(&id)["running_elsewhere"]["then_here"], true);
-
+    assert_eq!((lab.on(&conversation), &lab.session(&id)["running_elsewhere"]["then_here"]), (yours, &json!(true)));
     lab.outside_say("out", "/exit");
-    wait(40, "it back here", || lab.claudes().iter().any(|c| c.1 == conversation && c.0 != yours && c.2 == "idle").then_some(()));
-    lab.turn(&id, "back here");
-    assert_eq!(lab.on(&conversation).len(), 1);
+    wait(40, "it back here", || (lab.session(&id)["exited"] == false).then_some(()));
+    assert_eq!(lab.idle_on(&id).0, conversation);
+    assert_eq!(lab.turn(&id, "back here"), 2);
 }
 
 /// The same for one typed in a dino shell: opened elsewhere while dinod was stopped, it isn't
@@ -914,40 +941,6 @@ fn a_new_session_told_which_conversation_to_go_on_with_does() {
     assert_eq!(lab.on(&conversation).len(), 1);
 }
 
-/// dino's own agent leaves its conversation to a headless run only when nothing is lost by it: not
-/// with something typed and not sent yet.
-#[test]
-fn an_unsent_draft_keeps_dinos_agent_where_it_is() {
-    let Some(lab) = Lab::if_installed("draft") else { return };
-    let id = lab.new_session("claude", &[]);
-    lab.turn(&id, "one");
-    let (conversation, pid) = lab.idle_on(&id);
-    lab.keys(&id, &["rewrite the ", "handover ", "carefully"]);
-    std::thread::sleep(Duration::from_secs(5));
-    let mut run = lab.headless_run(&conversation, 8);
-    wait(20, "the run shown", || lab.session(&id)["running_elsewhere"].is_object().then_some(()));
-    // A message from the phone waits meanwhile: it would go on from before the run.
-    let queued = lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"}));
-    assert_eq!(queued["type"], "queued", "{queued}");
-    let _ = run.wait();
-    std::thread::sleep(Duration::from_secs(6));
-    assert!(lab.on(&conversation).contains(&pid), "still the same agent");
-    assert!(lab.screen(&id).contains("rewrite the handover carefully"), "{}", lab.screen(&id));
-}
-
-/// A run too short for dino's agent to have left for it is still gone on from: the agent starts
-/// again on the conversation as it is now.
-#[test]
-fn what_a_short_headless_run_said_isnt_lost() {
-    let Some(lab) = Lab::if_installed("short") else { return };
-    let id = lab.new_session("claude", &[]);
-    lab.turn(&id, "one");
-    let (conversation, pid) = lab.idle_on(&id);
-    let _ = lab.headless_run(&conversation, 2).wait();
-    wait(30, "it started again", || (lab.idle_on(&id).1 != pid).then_some(()));
-    assert_eq!(lab.turn(&id, "after it"), 3, "after both turns before");
-}
-
 /// A headless run that hangs doesn't lock you out: Resume says where the conversation runs, a
 /// message waits for it, and Continue Here Now ends the run and goes on here, mid-turn or not.
 #[test]
@@ -955,16 +948,12 @@ fn a_hung_headless_run_doesnt_lock_you_out() {
     let Some(lab) = Lab::if_installed("hung") else { return };
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
-    let (conversation, _) = lab.idle_on(&id);
-    let mut run = lab.headless_run(&conversation, 900);
-    lab.left(&id);
+    let (conversation, mut run) = lab.waits_for(&id, |c| lab.headless_run(c, 900));
     let said = lab.ask(json!({"type": "resume", "id": id}))["message"].as_str().unwrap_or_default().to_string();
     assert!(said.contains(&format!("without a terminal (process {})", run.id())) && said.contains("Continue Here Now"), "{said}");
     let queued = lab.ask(json!({"type": "user_message", "id": id, "text": "are you there", "from": "lab"}));
     assert_eq!(queued["type"], "queued", "{queued}");
-    let asked = Instant::now();
-    assert_eq!(lab.continue_here(&id), id);
-    assert!(asked.elapsed() < Duration::from_secs(5), "answered in {:?}", asked.elapsed());
+    lab.continue_here(&id);
     wait(20, "the run stopped", || run.try_wait().unwrap());
     wait(60, "the message given to it here", || lab.pong(&id).filter(|(_, w)| w.starts_with("are you there")));
     assert_eq!(lab.on(&conversation).len(), 1);
@@ -978,10 +967,8 @@ fn a_one_shot_run_never_takes_a_sessions_place() {
     let Some(mut lab) = Lab::if_installed("one-shot") else { return };
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
-    let (conversation, _) = lab.idle_on(&id);
     lab.ask(json!({"type": "rename", "id": id, "name": "cicd"}));
-    lab.new_session("claude", &["-p", "--resume", &conversation, "SLEEP 60"]);
-    lab.left(&id);
+    let (conversation, _) = lab.waits_for(&id, |c| lab.new_session("claude", &["-p", "--resume", c, "SLEEP 60"]));
     let said = String::from_utf8_lossy(&lab.dino(&["restart"]).stdout).into_owned();
     assert!(said.contains("kept running"), "{said}");
     std::thread::sleep(Duration::from_secs(3));
@@ -999,10 +986,8 @@ fn continue_here_now_leaves_the_shell_it_ran_in_alone() {
     let Some(lab) = Lab::if_installed("from-shell") else { return };
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
-    let (conversation, _) = lab.idle_on(&id);
-    let sh = lab.shell_with(&format!("claude --dangerously-skip-permissions --resume {conversation}"));
-    lab.left(&id);
-    assert_eq!(lab.continue_here(&id), id);
+    let (conversation, sh) = lab.waits_for(&id, |c| lab.shell_with(&format!("claude --dangerously-skip-permissions --resume {c}")));
+    lab.continue_here(&id);
     wait(30, "it here", || (lab.session(&id)["exited"] == false).then_some(()));
     assert_eq!(lab.idle_on(&id).0, conversation);
     assert_eq!(lab.turn(&id, "here"), 2);
@@ -1010,13 +995,6 @@ fn continue_here_now_leaves_the_shell_it_ran_in_alone() {
     assert_eq!((&lab.session(&sh)["exited"], lab.on(&conversation).len()), (&json!(false), 1));
     lab.send(&sh, "echo still-$((6*7))");
     wait(10, "the shell answering", || lab.screen(&sh).contains("still-42").then_some(()));
-    // Asked again with nothing running it elsewhere, it's here already: one you open later is yours.
-    lab.ask(json!({"type": "adopt", "session": {"source": "running", "agent": "claude", "session_id": conversation, "title": "", "updated_at": 0, "pid": 999999}, "cwd": null}));
-    std::thread::sleep(Duration::from_secs(4));
-    lab.send(&sh, &format!("claude --resume {conversation}"));
-    lab.left(&id);
-    std::thread::sleep(Duration::from_secs(6));
-    assert_eq!((&lab.session(&id)["running_elsewhere"]["session"], lab.on(&conversation).len()), (&json!(sh), 1), "left running there");
 }
 
 /// A prompt given along with the conversation (`dino claude --resume <id> "…"`) reaches it when
@@ -1026,9 +1004,7 @@ fn a_prompt_for_a_waiting_session_is_kept_for_it() {
     let Some(lab) = Lab::if_installed("prompt") else { return };
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
-    let (conversation, _) = lab.idle_on(&id);
-    let mut run = lab.headless_run(&conversation, 12);
-    lab.left(&id);
+    let (conversation, mut run) = lab.waits_for(&id, |c| lab.headless_run(c, 14));
     let new = lab.ask(json!({"type": "new", "launcher": "claude", "args": ["--resume", conversation, "check the build"], "cwd": lab.proj(), "cols": 100, "rows": 30}));
     assert_eq!(new["id"], id.as_str(), "{new}");
     let _ = run.wait();

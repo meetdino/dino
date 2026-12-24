@@ -240,16 +240,11 @@ final class AgentCronTests: XCTestCase {
 /// process's fields are the object's own), and written back the same.
 final class RunningElsewhereTests: XCTestCase {
     func testWhereItRunsIsReadAndSaid() throws {
-        let there: [String: Any] = [
-            "source": "running", "agent": "claude", "session_id": "0b5c-uuid", "title": "Faster CI", "updated_at": 1, "pid": 123,
-            "status": "busy", "terminal": "iTerm2", "args": [], "then_here": true, "headless": false,
-        ]
+        let there: [String: Any] = ["place": "in iTerm2 (process 123)", "headless": false, "busy": true, "then_here": true]
         let s = session("7", "Faster CI", ["exited": true, "running_elsewhere": there])
-        XCTAssertEqual(s.running_elsewhere?.by.pid, 123)
         XCTAssertEqual(s.running_elsewhere?.line, "Runs in iTerm2 (process 123), then here")
-        XCTAssertEqual(try JSONDecoder().decode(SessionInfo.self, from: JSONEncoder().encode(s)), s)
-        let headless = session("7", "Faster CI", ["running_elsewhere": there.merging(["headless": true, "then_here": false]) { $1 }])
-        XCTAssertEqual(headless.running_elsewhere?.line, "Runs without a terminal (process 123)")
+        let both = session("7", "Faster CI", ["running_elsewhere": there.merging(["then_here": false]) { $1 }])
+        XCTAssertEqual(both.running_elsewhere?.line, "Also runs in iTerm2 (process 123)")
     }
 }
 

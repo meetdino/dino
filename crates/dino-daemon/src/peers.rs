@@ -134,8 +134,7 @@ fn check(d: &Daemon, s: &Session, text: &str, user: bool) -> anyhow::Result<()> 
 /// they typed and haven't sent, it would join their words and be sent with them.
 fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     let busy = |why: String| Some(NotReady::Busy(why));
-    // Here, it would go on from before what that one adds (see `runner`).
-    if let Some(e) = s.elsewhere.lock().unwrap().as_ref() {
+    if let Some(e) = s.elsewhere.lock().unwrap().as_ref().filter(|_| s.waits) {
         return busy(format!("{}'s conversation runs {}", called(s), e.place()));
     }
     // A question on its screen too (Claude's folder trust, its bypass warning, Codex's

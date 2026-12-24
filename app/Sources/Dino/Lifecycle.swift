@@ -114,6 +114,11 @@ extension DinoConnection {
         _ = try send(["type": "pin", "id": id, "pinned": pinned])
     }
 
+    /// Session `id`'s conversation goes on in it, ending what runs it elsewhere.
+    func continueHere(_ id: String) throws {
+        _ = try send(["type": "continue_here", "id": id])
+    }
+
     func keepTerminal(_ id: String, _ on: Bool) throws {
         _ = try send(["type": "keep_terminal", "id": id, "on": on])
     }
@@ -192,6 +197,11 @@ extension DinoModel {
             sessions[i].pinned = pinned
         }
         lifecycle { try $0.pin(id, pinned) }
+    }
+
+    /// Session `id`'s conversation goes on in it now: what runs it elsewhere is ended.
+    func continueHere(_ id: String) {
+        lifecycle { try $0.continueHere(id) }
     }
 
     func keepTerminal(_ id: String, _ on: Bool) {

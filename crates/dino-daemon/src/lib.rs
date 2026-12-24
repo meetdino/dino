@@ -124,7 +124,7 @@ struct Session {
     asked: Mutex<Option<Asked>>,
     /// The user's last keystroke, resize, focus change or attach.
     poked: Arc<Mutex<Option<Instant>>>,
-    /// The user's last keystroke: a message may be on its way (see `restartable`).
+    /// The user's last keystroke.
     typed: Mutex<Option<Instant>>,
     /// The last local web address the agent printed.
     local_url: Arc<Mutex<Option<String>>>,
@@ -186,13 +186,11 @@ struct Session {
     waits: bool,
     /// The user wants it here now: what runs it elsewhere is ended (see `runner`).
     takes: AtomicBool,
-    /// Something else added to its conversation since its agent started: that one doesn't know.
-    behind: AtomicBool,
     /// The agent that was typed into this shell, to type there again once its conversation, which
     /// something else runs, is free.
     typed_next: Mutex<Option<typed::Typed>>,
     /// What else runs its conversation, as last looked at (see `runner`).
-    elsewhere: Mutex<Option<ipc::RunningElsewhere>>,
+    elsewhere: Mutex<Option<runner::Elsewhere>>,
     /// Its agent has moved to another conversation, seen then, whose record isn't written yet:
     /// what kind of move it was waits a moment for it (see `fork::follow`).
     moving_to: Mutex<Option<(String, Instant)>>,
@@ -1701,6 +1699,10 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 Some(page) => Response::Conversation { page },
                 None => Response::Error { message: "no transcript for that session on this Mac".into() },
             },
+            Request::ContinueHere { id } => match local_session(d, &id).and_then(|s| continue_here(d, &s)) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error { message: e.to_string() },
+            },
             Request::Adopt { session, cwd } => match adopt(d, session, cwd) {
                 Ok(id) => {
                     save(d);
@@ -2126,7 +2128,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     // One conversation, one agent: with another process on it, this one's isn't started. It comes
     // up as one that ended does, and starts once that one has (see `runner`).
     let elsewhere = match &agent_session {
-        Some(c) if named.is_none() && ended.is_none() && handed.is_none() && host.is_none() => runner::elsewhere(d, &l.agent_id, c, &id).map(|e| ipc::RunningElsewhere { then_here: true, ..e }),
+        Some(c) if named.is_none() && ended.is_none() && handed.is_none() && host.is_none() => runner::elsewhere(d, &l.agent_id, c, &id),
         _ => None,
     };
     let waits = elsewhere.is_some();
@@ -2295,7 +2297,6 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         typed_next: Mutex::default(),
         elsewhere: Mutex::new(elsewhere),
         takes: AtomicBool::new(waits && restore.as_ref().is_some_and(|r| r.takes)),
-        behind: AtomicBool::new(false),
         moving_to: Mutex::default(),
         looked_unused: AtomicBool::new(false),
         draft: Mutex::new(peers::Draft::carried(draft)),
@@ -2745,10 +2746,6 @@ fn repo_env(settings: &Settings, dir: &Path) -> Vec<(String, String)> {
 /// See `state`: how long a working agent can be silent before its turn counts as over.
 const TURN_OVER_QUIET: std::time::Duration = std::time::Duration::from_millis(2500);
 
-/// See `restartable`: how long after the user's last keystroke a restart waits. Only a keystroke:
-/// choosing a mode in the app moves its focus, which isn't a message on its way.
-const TYPED_QUIET: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// How long after a keystroke, resize or attach the agent's output is taken as its answer to
 /// that (an echo, a redraw) rather than as work of its own.
 const USER_ECHO: std::time::Duration = std::time::Duration::from_millis(700);
@@ -3154,19 +3151,6 @@ fn context_use(s: &Session, st: &SessionStats) -> (u64, Option<u64>) {
     (st.context().map_or(0, |(_, used)| used), None)
 }
 
-/// Whether a restart would cut nothing short: between turns, with no subagent or background
-/// command of its own still running, since those end with the agent.
-fn restartable(d: &Daemon, s: &Session) -> bool {
-    if s.pane.is_exited() {
-        return true;
-    }
-    let st = d.proxy.stats.session(&s.id);
-    // A message just typed may not have started a turn yet: on a busy Mac the agent can take
-    // seconds to say so, and a restart then would lose it.
-    let typing = s.typed.lock().unwrap().is_some_and(|t| t.elapsed() < TYPED_QUIET);
-    idle(d, s) && !typing && !st.subagents.iter().any(|a| a.running) && !st.background.iter().any(|b| b.running)
-}
-
 /// "1 agent", "2 commands", "1 agent, 1 command": what a turn ended on and still runs.
 fn ports(servers: &[servers::Server]) -> String {
     servers.iter().flat_map(|x| x.ports.iter().map(u16::to_string)).collect::<Vec<_>>().join(", ")
@@ -3321,7 +3305,12 @@ fn state(d: &Daemon) -> Response {
             let local_url = s.local_url.lock().unwrap().clone();
             let messaged_by = s.messaged_by.lock().unwrap().clone();
             let conversation = s.agent_session.lock().unwrap().clone();
-            let running_elsewhere = s.elsewhere.lock().unwrap().clone();
+            let running_elsewhere = s.elsewhere.lock().unwrap().as_ref().map(|e| ipc::RunningElsewhere {
+                place: e.place(),
+                headless: e.headless,
+                busy: e.by.status.as_deref() == Some("busy"),
+                then_here: s.waits || s.typed_next.lock().unwrap().is_some(),
+            });
             let peer_name = peer_name_of(s);
             let network_address = network::conversation(s).and_then(|c| d.network.of(&s.id, &c));
             let shell_cwd = s.pane.shared.cwd.lock().unwrap().clone();
@@ -3841,7 +3830,7 @@ fn resume(d: &Daemon, id: &str) -> anyhow::Result<()> {
 }
 
 /// Start `s`'s ended agent again; what runs its conversation elsewhere, which it then waits for.
-fn start_again(d: &Daemon, s: &Session) -> anyhow::Result<Option<ipc::RunningElsewhere>> {
+fn start_again(d: &Daemon, s: &Session) -> anyhow::Result<Option<runner::Elsewhere>> {
     if !s.waits {
         // In the mode it was last in, which it may have switched to since it started.
         restart(d, &s.id, mode::current(d, s))?;
@@ -4009,11 +3998,8 @@ fn adopt(d: &Daemon, f: FoundSession, cwd: Option<String>) -> anyhow::Result<Str
         anyhow::bail!("{} It keeps running in {}.", u.why, f.terminal.as_deref().unwrap_or("its terminal"));
     }
     let held = holder(d, &f.session_id);
-    if let (Some(h), None) = (&held, running) {
-        // Nothing to stop: it's that session's already. One that ended starts again.
-        if h.pane.is_exited() {
-            start_again(d, h)?;
-        }
+    // It's that session's already, whose agent goes on.
+    if let Some(h) = held.as_ref().filter(|h| !h.pane.is_exited()) {
         return Ok(h.id.clone());
     }
 
@@ -4033,32 +4019,25 @@ fn adopt(d: &Daemon, f: FoundSession, cwd: Option<String>) -> anyhow::Result<Str
         runner::leaving(d, Some(pid));
         stop(pid)?;
     }
-    let id = match held {
-        Some(h) => {
-            if h.pane.is_exited() && !h.waits {
-                restart_with(d, &h.id, |saved| saved.takes = true)?;
-            }
-            h.takes.store(true, Ordering::Relaxed);
-            h.id.clone()
-        }
-        None => {
-            let id = d.next_id.fetch_add(1, Ordering::Relaxed).to_string();
-            let restore = SavedSession {
-                id: id.clone(),
-                name: session_name(&f.title),
-                launcher: launcher.clone(),
-                // It keeps whatever the conversation ran with.
-                args: f.args.clone(),
-                cwd: f.cwd.clone().unwrap_or_else(|| home().display().to_string()),
-                started_at: now_secs(),
-                agent_session: Some(f.session_id.clone()),
-                account,
-                takes: true,
-                ..Default::default()
-            };
-            spawn(d, Launch { restore: Some(restore.clone()), ..Launch::new(&launcher, restore.args.clone(), Some(restore.cwd.clone())) })?
-        }
+    if let Some(h) = held {
+        continue_here(d, &h)?;
+        return Ok(h.id.clone());
+    }
+    let id = d.next_id.fetch_add(1, Ordering::Relaxed).to_string();
+    let restore = SavedSession {
+        id: id.clone(),
+        name: session_name(&f.title),
+        launcher: launcher.clone(),
+        // It keeps whatever the conversation ran with.
+        args: f.args.clone(),
+        cwd: f.cwd.clone().unwrap_or_else(|| home().display().to_string()),
+        started_at: now_secs(),
+        agent_session: Some(f.session_id.clone()),
+        account,
+        takes: true,
+        ..Default::default()
     };
+    let id = spawn(d, Launch { restore: Some(restore.clone()), ..Launch::new(&launcher, restore.args.clone(), Some(restore.cwd.clone())) })?;
     if let Some(tty) = tty {
         moved_note(&tty, &f.title, &id);
     }
@@ -4074,6 +4053,17 @@ fn moved_note(tty: &str, title: &str, id: &str) {
 /// What chose the account of agent `agent_id` running as `pid` (see `agent::account_env`).
 fn account_of(agent_id: &str, pid: u32) -> Vec<(String, String)> {
     dino_core::procinfo::args_and_env(pid).map(|(_, env)| dino_core::agent::account_env(agent_id, &env)).unwrap_or_default()
+}
+
+/// Session `s`'s conversation goes on in it, whatever runs it elsewhere: that one is ended (see
+/// `runner::watch`), and `s` waits for it.
+fn continue_here(d: &Daemon, s: &Session) -> anyhow::Result<()> {
+    if s.waits {
+        s.takes.store(true, Ordering::Relaxed);
+    } else if s.pane.is_exited() {
+        restart_with(d, &s.id, |saved| saved.takes = true)?;
+    }
+    Ok(())
 }
 
 /// The session of dino's whose conversation `conversation` is: one running it first, else one that
@@ -5792,7 +5782,7 @@ mod tests {
         let waiting = session(&d, &second);
         assert!(waiting.waits && waiting.pane.is_exited());
         let there = waiting.elsewhere.lock().unwrap().clone().unwrap();
-        assert_eq!((there.session.as_deref(), there.then_here), (Some("9001"), true));
+        assert_eq!(there.session.as_deref(), Some("9001"));
         assert!(!snapshot(&d, &waiting).ended);
         kill(&d, &second);
         // One saved as ended comes back ended. (Resumed, it waits too: `tests/lifecycle_lab.rs`.)
@@ -7055,24 +7045,6 @@ while (1) {
         }
         wait_for("the prompt", || s.pane.reads_keys());
         assert!(!s.pane.text(0).contains("105;9u"), "{}", s.pane.text(0));
-        kill(&d, &id);
-    }
-
-    /// A mode switched right after a message is typed waits: the agent may not have started on it
-    /// yet. Not after a focus change or resize: choosing the mode in the app moves the focus.
-    #[test]
-    fn a_restart_waits_for_the_users_typing_to_settle() {
-        let home = test_home().to_path_buf();
-        let d = shell_daemon();
-        let id = spawn(&d, Launch::new("shell", vec![], Some(home.display().to_string()))).unwrap();
-        let s = session(&d, &id);
-        let ago = |secs| Instant::now().checked_sub(std::time::Duration::from_secs(secs));
-        *s.last_output.lock().unwrap() = ago(10);
-        *s.typed.lock().unwrap() = ago(10);
-        s.poke();
-        assert!(restartable(&d, &s), "focus moved, nothing typed");
-        *s.typed.lock().unwrap() = Some(Instant::now());
-        assert!(!restartable(&d, &s));
         kill(&d, &id);
     }
 
