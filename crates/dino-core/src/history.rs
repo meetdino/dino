@@ -94,19 +94,26 @@ pub(crate) fn cached(p: &Path, parse: fn(&Path) -> Meta) -> Meta {
 
 /// The whole lines in bytes `from..to` of `p`. A range starting mid-line drops that fragment.
 pub(crate) fn read_range(p: &Path, from: u64, to: u64) -> Option<String> {
+    read_lines(p, from, to).map(|(_, text)| text)
+}
+
+/// `read_range`, and where in the file what it read starts (after the fragment it dropped).
+pub(crate) fn read_lines(p: &Path, from: u64, to: u64) -> Option<(u64, String)> {
     let mut f = std::fs::File::open(p).ok()?;
     f.seek(SeekFrom::Start(from)).ok()?;
     let mut buf = vec![];
     f.take(to.saturating_sub(from)).read_to_end(&mut buf).ok()?;
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    // Counted in bytes, before any is read as text: where each line is stays exact.
+    let mut start = 0;
     if from > 0 {
-        text = text.split_once('\n').map_or(String::new(), |(_, rest)| rest.to_string());
+        start = buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1);
     }
+    let mut end = buf.len();
     if to < p.metadata().ok()?.len() {
         // Ends mid-line: drop the fragment.
-        text.truncate(text.rfind('\n').map_or(0, |i| i + 1));
+        end = buf[start..].iter().rposition(|&b| b == b'\n').map_or(start, |i| start + i + 1);
     }
-    Some(text)
+    Some((from + start as u64, String::from_utf8_lossy(&buf[start..end]).into_owned()))
 }
 
 /// The start and end of `p` (all of it when small), in file order.
@@ -557,6 +564,10 @@ fn named(f: &FoundSession, query: &str) -> bool {
 pub struct Turn {
     pub role: String,
     pub text: String,
+    /// Where in its file the line it was read from starts, when read from a page of one (Claude's):
+    /// which turn it is, however the conversation has grown since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 /// Part of a conversation, oldest first. `start` is where it begins in the file: pass it as
@@ -582,10 +593,8 @@ pub fn conversation(agent: &str, session_id: &str, before: Option<u64>) -> Optio
 pub fn page(agent: &dyn crate::agent::Agent, path: &Path, before: Option<u64>) -> Option<Page> {
     let len = path.metadata().ok()?.len();
     let end = before.unwrap_or(len).min(len);
-    let start = end.saturating_sub(PAGE);
-    let text = read_range(path, start, end)?;
     // The fragment dropped at the start belongs to the page before.
-    let start = if start == 0 { 0 } else { end - text.len() as u64 };
+    let (start, text) = read_lines(path, end.saturating_sub(PAGE), end)?;
     let turns = agent.turns(&text, path, start);
     Some(Page { turns, start, path: Some(path.display().to_string()) })
 }
@@ -603,7 +612,7 @@ pub(crate) fn is_subagent(path: &Path) -> bool {
 }
 
 pub(crate) fn turn(role: &str, text: impl Into<String>) -> Turn {
-    Turn { role: role.into(), text: text.into() }
+    Turn { role: role.into(), text: text.into(), at: None }
 }
 
 /// Longer lines are tool results carrying images or files, never something shown.
@@ -614,9 +623,22 @@ const LONGEST_SHOWN_LINE: usize = 256 << 10;
 /// file. `subagent`: this is a subagent's own file; `Some(true)` when read from its start, where
 /// its first message is its task (a fork's comes after the boilerplate that says it's a fork).
 pub(crate) fn claude_turns(jsonl: &str, subagent: Option<bool>) -> Vec<Turn> {
-    let mut out = vec![];
+    claude_turns_at(jsonl, subagent, None)
+}
+
+/// `claude_turns`, each turn with where its line starts (`Turn::at`), `jsonl` being its file from
+/// byte `start` on.
+pub(crate) fn claude_turns_at(jsonl: &str, subagent: Option<bool>, start: Option<u64>) -> Vec<Turn> {
+    let mut out: Vec<Turn> = vec![];
     let mut tasked = subagent != Some(true);
-    for line in jsonl.lines().filter(|l| l.len() <= LONGEST_SHOWN_LINE) {
+    let mut offset = 0u64;
+    for raw in jsonl.split_inclusive('\n') {
+        let (line, at) = (raw.trim_end_matches(['\n', '\r']), start.map(|s| s + offset));
+        offset += raw.len() as u64;
+        let before = out.len();
+        if line.len() > LONGEST_SHOWN_LINE {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         if v["isMeta"] == true || (subagent.is_none() && v["isSidechain"] == true) {
             continue;
@@ -658,6 +680,9 @@ pub(crate) fn claude_turns(jsonl: &str, subagent: Option<bool>) -> Vec<Turn> {
                 }
             }
             _ => {}
+        }
+        for t in &mut out[before..] {
+            t.at = at;
         }
     }
     out.retain(|t| !t.text.is_empty());
@@ -743,6 +768,44 @@ pub(crate) fn short(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page cut at both ends (a long file, read up to the middle of a line) still says where
+    /// each line is: from the bytes dropped at its start, not its length.
+    #[test]
+    fn a_page_cut_at_both_ends_says_where_its_lines_are() {
+        let dir = std::env::temp_dir().join(format!("dino-page-at-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.jsonl");
+        let line = |i: usize| format!(r#"{{"type":"user","message":{{"role":"user","content":"prompt {i} {}"}}}}"#, "x".repeat(200));
+        let text: String = (0..12_000).map(|i| line(i) + "\n").collect();
+        std::fs::write(&path, &text).unwrap();
+        let claude = crate::agent::agent("claude").unwrap();
+        let before = text.len() as u64 - 100;
+        let page = page(claude, &path, Some(before)).unwrap();
+        assert!(page.start > 0);
+        for t in &page.turns {
+            let at = t.at.unwrap() as usize;
+            let i: usize = t.text.split(' ').nth(1).unwrap().parse().unwrap();
+            assert_eq!(&text[at..at + line(i).len()], line(i), "{t:?}");
+        }
+        assert_eq!(page.start, page.turns[0].at.unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each turn of a Claude page says where its line is in the file: which prompt it is, however
+    /// the conversation grows (WhatsApp's receiver reads each prompt's answer by it).
+    #[test]
+    fn claudes_turns_say_where_they_are() {
+        let user = r#"{"type":"user","message":{"role":"user","content":"hi"}}"#;
+        let said = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"},{"type":"tool_use","name":"Bash","input":{}}]}}"#;
+        let jsonl = format!("{user}\n{said}\r\n{user}\n");
+        let turns = claude_turns_at(&jsonl, None, Some(1000));
+        let at: Vec<(&str, Option<u64>)> = turns.iter().map(|t| (t.role.as_str(), t.at)).collect();
+        let second = 1000 + user.len() as u64 + 1;
+        let third = second + said.len() as u64 + 2;
+        assert_eq!(at, [("user", Some(1000)), ("assistant", Some(second)), ("tool", Some(second)), ("user", Some(third))]);
+        assert!(claude_turns(&jsonl, None).iter().all(|t| t.at.is_none()), "read from no file");
+    }
 
     /// As Claude Code 2.1.289's `/branch` and Codex 0.160's `/fork` write them (from real ones).
     #[test]

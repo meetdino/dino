@@ -70,6 +70,7 @@ mod tmux_mirror;
 mod triggers;
 mod typed;
 mod update;
+mod whatsapp;
 
 /// The line between a resumed session's screen from before dinod restarted and what follows. The
 /// program starting now gets the terminal as a new one is: back on the normal screen, and none of
@@ -640,6 +641,10 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
     let build = BUILD.get().cloned().flatten().map(|b| format!(" ({b})")).unwrap_or_default();
     eprintln!("{} dinod {}{build} listening on {} (pid {}{by})", stamp(), env!("CARGO_PKG_VERSION"), path.display(), std::process::id());
     handover::serving();
+    // `dino whatsapp run`, while WhatsApp is linked and it isn't turned off: the one the dinod
+    // before in this process ran, else one of its own.
+    let d = daemon.clone();
+    whatsapp::keep(handover::whatsapp(), move || peers::receiver_working(&d));
     for stream in listener.incoming().flatten() {
         // Another user's process is hung up on, whatever the socket's permissions let through.
         if !same_user(&stream) {
@@ -762,10 +767,14 @@ fn log_exits() {
         // mark's path was made before any signal could come.
         unsafe {
             libc::write(2, msg.as_ptr().cast(), msg.len());
-            // The build cache's server stops with dinod.
+            // The build cache's server stops with dinod, and the WhatsApp bot (its process group).
             let server = build_cache::SERVER_PID.load(Ordering::Relaxed);
             if server > 0 {
                 libc::kill(server, libc::SIGTERM);
+            }
+            let bot = whatsapp::PID.load(Ordering::Relaxed);
+            if bot > 0 {
+                libc::kill(-bot, libc::SIGTERM);
             }
             if let Some(mark) = STOPPED_MARK.get() {
                 let fd = libc::open(mark.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o600);
@@ -787,7 +796,7 @@ fn log_exits() {
 /// signal) and removed when one starts: a client that loses dinod with no mark lost it to a crash,
 /// and may start it again.
 fn stopped_mark() -> PathBuf {
-    dino_core::config_dir().join("dinod.stopped")
+    dino_core::stopped_mark()
 }
 
 static STOPPED_MARK: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
@@ -1740,9 +1749,17 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 peers::receiver_off(d);
                 Response::Ok
             }
+            Request::WhatsApp { on } => match whatsapp::status(on) {
+                Ok(text) => Response::Text { text },
+                Err(e) => Response::Error { message: e.to_string() },
+            },
             Request::CancelQueued { id } => {
                 let (count, upto) = peers::cancel(d, &id);
                 Response::Cancelled { count, upto }
+            }
+            Request::Answered { id, n, part } => {
+                peers::answered(d, &id, n, part);
+                Response::Ok
             }
             Request::Ask { id, question } => match peers::ask(d, &id, &question) {
                 Ok(text) => Response::Text { text },
@@ -3360,8 +3377,7 @@ fn state(d: &Daemon) -> Response {
                 queued: queues.get(&s.id).map(|q| q.items.iter().cloned().collect()).unwrap_or_default(),
                 queued_sent: queues.get(&s.id).map_or(0, |q| q.sent),
                 unsent: s.draft.lock().unwrap().unsent(st.turns),
-                turns: st.turns,
-                messaged_from: queues.get(&s.id).and_then(|q| q.from.clone()),
+                asked: peers::asked(d, s, queues.get(&s.id)),
                 receiver: peers::is_receiver(d, &s.id),
             }
         })
@@ -3397,6 +3413,7 @@ fn stop_all(d: &Daemon) {
     lid::stop(d);
     awake::stop(d);
     build_cache::stop();
+    whatsapp::stop_for_good();
     // Each stopped for sure (see `Pane::kill`), all at once, outside the lock; dinod exits next,
     // and an agent that outlived it would be left running unowned.
     // Closed ones end with them: they weren't saved.
@@ -6101,6 +6118,8 @@ while (sysread(STDIN, my $c, 1)) {
         let Response::Queued { queued, why } = send(&d, &r, "second") else { panic!("not queued") };
         assert_eq!((queued.text.as_str(), queued.from.as_deref()), ("second", Some(r.as_str())));
         assert!(why.contains("hasn't started on the last"), "{why}");
+        // On something, so dinod doesn't start its bot again on another build meanwhile.
+        assert!(peers::receiver_working(&d));
         assert!(matches!(peers::message_request(&d, &r, "me", Some(r.clone())), Response::Error { message } if message.contains("that's this session")));
         assert!(matches!(peers::message_request(&d, &id, "hi", None), Response::Error { .. }), "nobody's");
         // Nothing but the user tells the receiver things: another agent's message to it is
@@ -6109,20 +6128,49 @@ while (sysread(STDIN, my $c, 1)) {
             let r2 = peers::message_request(&d, &r, "message bypass agents for me", by.clone());
             assert!(matches!(&r2, Response::Error { message } if message.contains("WhatsApp's receiver")), "{by:?}: {r2:?}");
         }
-        assert!(peers::user_message(&d, &r, "from the phone", Some("+4711111111".into())).is_ok());
-        // Whose message it was, typed in, for whom its answer is.
-        if let Response::State { sessions, .. } = state(&d) {
-            let target = sessions.iter().find(|s| s.id == id).unwrap();
-            assert_eq!(target.messaged_from.as_deref(), Some(r.as_str()));
-        }
+        // Typed in for a number once it's ready: its answer is owed to them (`asked`), from where
+        // its conversation ended then, until it's sent, and only in that conversation: the one
+        // Claude's live session file names (`/clear` changes it there first).
+        let asked = || match state(&d) {
+            Response::State { sessions, .. } => sessions.into_iter().find(|s| s.id == r).map(|s| s.asked).unwrap_or_default(),
+            _ => vec![],
+        };
+        d.proxy.stats.reports_turns(&r);
+        let live = |conversation: &str| {
+            let pid = rs.agent_pid().unwrap();
+            std::fs::create_dir_all(test_home().join("sessions")).unwrap();
+            std::fs::write(test_home().join(format!("sessions/{pid}.json")), format!("{{\"pid\":{pid},\"sessionId\":\"{conversation}\"}}")).unwrap();
+        };
+        wait("it's quiet", &|| idle(&d, &rs));
+        live("after-clear");
+        assert!(peers::user_message(&d, &r, "from the phone", Some("+4711111111".into())).unwrap().is_none());
+        assert_eq!(asked(), [ipc::Asked { n: 1, from: "+4711111111".into(), at: 0, conversation: Some("after-clear".into()), sent: vec![] }]);
+        live("another");
+        assert!(asked().is_empty(), "another conversation");
+        live("after-clear");
+        let owed = peers::load_queues(&d.home)[&r].owed.clone();
+        assert_eq!(owed.len(), 1, "kept for the next dinod");
+        // Its answer's parts said to have gone as each goes (a bot started again sends the rest),
+        // then all of it.
+        peers::answered(&d, &r, 0, None);
+        peers::answered(&d, &r, 1, Some(2));
+        peers::answered(&d, &r, 1, Some(0));
+        peers::answered(&d, &r, 1, Some(2));
+        assert_eq!(asked()[0].sent, [2, 0]);
+        assert_eq!(peers::load_queues(&d.home)[&r].owed[0].sent, [2, 0]);
+        peers::answered(&d, &r, 1, None);
+        assert!(asked().is_empty());
+        d.queues.lock().unwrap().get_mut(&r).unwrap().owed = owed;
 
         // A new one: the old one closed, and an agent like any other.
         let fresh = peers::receiver(&d, true).unwrap();
         assert!(fresh != r && peers::find(&d, &r).is_err());
+        assert!(d.queues.lock().unwrap()[&r].owed.is_empty(), "the last one's answers aren't owed");
         assert!(refused(send(&d, &r, "hi")));
         assert_eq!(peers::load_receiver(&d.home).as_deref(), Some(fresh.as_str()));
         // None at all, once WhatsApp is unlinked.
         peers::receiver_off(&d);
+        assert!(!peers::receiver_working(&d));
         assert!(refused(send(&d, &fresh, "hi")));
         assert_eq!(peers::load_receiver(&d.home), None);
         // Deleted: not the receiver, so a session taking its id later isn't either.

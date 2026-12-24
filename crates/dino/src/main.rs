@@ -92,7 +92,7 @@ Setup
   dino ai suggest|agent -- <request> | search [--json|--pick]
                                     the shell's AI line and history search
   dino mcp [--read-only]            serve dino's sessions to agents over MCP (stdio)
-  dino whatsapp link|allow <number>|disallow <number>|allowed|unlink|run
+  dino whatsapp [status]|on|off|link|allow <number>|disallow <number>|allowed|unlink|run
                                     check on and message your agents from WhatsApp
   dino ping | stop | restart | daemon | --version
 

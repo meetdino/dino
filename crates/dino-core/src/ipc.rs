@@ -613,9 +613,23 @@ pub enum Request {
         #[serde(default)]
         from: Option<String>,
     },
+    /// Whether dinod keeps `dino whatsapp run` running, and how it is (`Text`); with `on`, turned
+    /// on or off first (kept, across restarts).
+    WhatsApp {
+        #[serde(default)]
+        on: Option<bool>,
+    },
     /// Drop the messages queued for session `id` (`Cancelled`).
     CancelQueued {
         id: String,
+    },
+    /// WhatsApp's receiver's answer to its `asked` message `n` was sent (`Ok`): its `part`
+    /// (counted from 0), else all of it.
+    Answered {
+        id: String,
+        n: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<u32>,
     },
     /// The session WhatsApp talks to (`dino whatsapp`): the one kept, started again in place if
     /// it ended, or, with `new` or none kept, a new Claude in a folder of its own (answers
@@ -1322,15 +1336,29 @@ pub struct SessionInfo {
     /// messages wait for it to be sent or a turn to start, and other agents' are refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsent: bool,
-    /// Who sent the user's message dinod typed into it last (its `from`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub messaged_from: Option<String>,
-    /// Turns its agent has started, as dino counts them: a prompt taken, not a permission answered.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub turns: u64,
+    /// WhatsApp's receiver: the messages dinod typed into it for someone whose answers aren't
+    /// sent yet, oldest first (`Answered` once one is).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<Asked>,
     /// It's the session WhatsApp talks to (`Request::Receiver`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub receiver: bool,
+}
+
+/// A message dinod typed into WhatsApp's receiver for someone, its answer owed to them: its prompt
+/// is the first in the receiver's conversation at or after `at`, where that ended as it went in.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct Asked {
+    /// Counts up for the receiver, across dinod restarts.
+    pub n: u64,
+    pub from: String,
+    pub at: u64,
+    /// The conversation it went into (`SessionInfo::conversation` may not say yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    /// The parts of its answer sent so far (counted from 0): not sent again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<u32>,
 }
 
 /// A message from the user waiting for its session's turn to end (`Request::UserMessage`).
@@ -1877,10 +1905,6 @@ pub struct ModelRow {
     #[serde(flatten)]
     pub model: crate::providers::ProviderModel,
     pub agents: Vec<crate::compat::Verdict>,
-}
-
-fn is_zero(n: &u64) -> bool {
-    *n == 0
 }
 
 #[cfg(test)]

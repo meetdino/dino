@@ -4,7 +4,7 @@
 messaging apps through, say. You message a spare WhatsApp number linked to dino, in plain words.
 What you write goes to the **receiver**, a Claude session dino starts and keeps for this, which
 checks on your other sessions, messages them and starts new ones for you, and answers you there.
-dino itself tells you when another session is done or needs you.
+dino itself tells you when another session starts waiting on you.
 
 ## Before you use it
 
@@ -37,9 +37,29 @@ dino itself tells you when another session is done or needs you.
 2. On the Mac, `dino whatsapp link`, and on the spare number's phone, open WhatsApp → Settings →
    Linked devices → Link a device, and scan the code it shows.
 3. `dino whatsapp allow +4712345678`, with your own number, in international form.
-4. `dino whatsapp run`, and leave it running (Ctrl-C stops it). It doesn't start dino: dino has
-   to be running too, as it is while the app is open or a dino command has started it. One runs at
-   a time: a second says the first is running and stops.
+4. That's all: once WhatsApp is linked, dino runs `dino whatsapp run` itself and keeps it
+   running for as long as dino's background service runs: through its crashes, updates and
+   restarts, and a little later each time it stops by itself (up to a minute). After an update
+   it's started again on the new dino once the receiver isn't working on a message; an answer
+   the receiver is writing as it restarts is still sent, to whoever asked. Nothing needs a
+   shell left open, and dino adds nothing to launchd for it.
+
+**After the Mac restarts, it isn't back by itself.** dino's background service doesn't start at
+login: the bot starts again once the dino app is opened or any dino command runs. With FileVault
+on, a restarted Mac also waits at its login screen until someone logs in there. So if you're away
+from the Mac, keep it from restarting (updates included), or have someone who can log in and open
+dino.
+
+`dino whatsapp` (or `dino whatsapp status`) says whether dino keeps it running and how it is.
+`dino whatsapp off` stops it and keeps it stopped, across restarts too, until `dino whatsapp on`.
+It isn't started again after WhatsApp unlinks it, until it's linked again. What it says, its
+errors included, goes to `whatsapp/bot.log` in dino's folder, kept under a megabyte (the part
+before in `bot.log.1`). You can still run `dino whatsapp run` yourself, in a shell, with dino's
+turned off; one runs at a time, and dino's waits while yours runs. `/status` says which it is.
+While `dino whatsapp link` or `unlink` runs, dino stops the bot it keeps and starts none, so the
+two never use the linked account at once; it starts again once linking is done. If dino's
+background service crashes, the bot it ran starts it again (unless it was stopped on purpose, with
+`dino stop` or by quitting dino) and ends, and the new one starts the bot.
 
 What whatspipe keeps (the linked account's keys and the numbers allowed) is in `whatsapp/` in dino's
 folder (`~/.config/dino`, or `DINO_HOME`), private to you. `dino whatsapp allowed` lists the
@@ -65,10 +85,20 @@ change its model in the app like any session's. It shows in dino with your other
 can see what it did.
 
 What you write goes to it as if you'd typed it. If it's busy, the message is queued in dino (you're
-told) and goes in once it's ready. When it finishes a turn, its reply comes back to whoever sent
-the message that started that turn, whole: a long one in several messages, split between
-paragraphs or sentences, at most four (the last says it was cut). Other sessions' agents can't
-message the receiver: only you, from WhatsApp or at the Mac, tell it things.
+told) and goes in once it's ready. dino notes who sent each message it types in, and when the
+receiver's turn on it is over, its reply goes back to that number, whole: a long one in several
+messages, split between paragraphs or sentences, at most four (the last says it was cut). What's
+typed into the receiver at the Mac is answered there only, and a message whose conversation the
+receiver left (`/clear`, `/receiver new`) before answering isn't answered on WhatsApp; each
+answer not sent, and why, is in `bot.log`. An answer counts as sent once WhatsApp has taken each
+of its parts: a part WhatsApp didn't take is sent again as soon as WhatsApp is connected again,
+else after 30 seconds, 2 minutes and 10 minutes, and if the bot stops before then, what hadn't
+gone is sent when it starts again. Until that part goes, or 30 seconds have passed, the next
+answer waits, so answers arrive in order; one sent later than the answer after it starts with the
+question it answers. A part that can never go (the number isn't allowed, or isn't one) is given up
+on at once. If whatspipe says nothing for 2 minutes about what it was given to send, the bot
+stops it (said in `bot.log`) and starts it again, and what it didn't say went is sent again. Other sessions' agents can't message the receiver: only you, from WhatsApp or at the
+Mac, tell it things.
 
 What the receiver sends another session counts as yours: it reaches agents in bypass mode, which
 another session's agent can't message, and if that session is busy, has a question on its screen
@@ -84,7 +114,7 @@ whatever the receiver is doing, in any case:
 | --- | --- |
 | `/status` | Your sessions, one line each: waiting on you first, then working, then idle, with how many messages are queued for each |
 | `/cancel <name>` | Drops what's queued for that session: its whole name as dino shows it, the name it started with, or its id |
-| `/mute`, `/unmute` | Stops or starts the messages below (the receiver still answers) |
+| `/mute`, `/unmute` | Stops or starts the messages below (the receiver still answers); kept when dino or the bot restarts or updates |
 | `/receiver new` | Closes the receiver and starts a fresh one, its conversation forgotten |
 | `/help` | This list, short |
 
@@ -93,11 +123,11 @@ restarts meanwhile, and you're told when they go in once it's running again; the
 restarting or updating too. A message queued for a session that ends is dropped, and you're
 told.
 
-While not muted, each allowed number gets a message when a session's agent (not the receiver's)
-finishes a turn its hooks told dino of, or starts waiting on you, with what it said last: at most
-one a minute for each session, the next one sent when the minute is up. An agent drawing its
-screen as it starts isn't a turn. What's already done or waiting when `dino whatsapp run` starts
-isn't sent; `/status` shows it.
+While not muted, each allowed number gets a message when a session's agent starts waiting on you
+(a permission prompt, a question only on its screen), with what it said last: at most one a minute
+for each session, the next one sent when the minute is up if it's still waiting. A turn ending
+isn't messaged: ask the receiver, or send `/status`. What's already waiting when
+`dino whatsapp run` starts isn't sent; `/status` shows it.
 
 A message that reaches the Mac more than 10 minutes after you sent it (your phone was offline, the
 Mac was asleep) isn't passed to the receiver or carried out: you're told, and can send it again.
