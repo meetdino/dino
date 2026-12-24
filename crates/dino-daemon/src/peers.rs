@@ -137,7 +137,8 @@ fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     if let Some(e) = s.elsewhere.lock().unwrap().as_ref().filter(|_| s.waits) {
         return busy(format!("{}'s conversation runs {}", called(s), e.place));
     }
-    if s.pane.is_exited() || s.agent_pid().is_none() {
+    // What it's to be told as it's back goes in first (see `killed::there`).
+    if s.pane.is_exited() || s.agent_pid().is_none() || s.back.lock().unwrap().is_some() {
         return busy(format!("{} is starting again", called(s)));
     }
     // Quiet as it starts, too: what's typed before it reads keys is lost.
@@ -213,6 +214,30 @@ pub(crate) struct Queue {
     /// The `n` of the last of `owed`.
     #[serde(default)]
     owed_last: u64,
+    /// The turn (`SessionStats::turns`) in which the last of `owed` is answered.
+    #[serde(default)]
+    pub(crate) answering: Option<u64>,
+}
+
+/// Have session `id`'s agent, which died (`how`) in the middle of a turn, told to go on with it:
+/// before whatever waits for it, once it's at its input.
+pub(crate) fn go_on(d: &Daemon, id: &str, how: &str) {
+    let turn = d.proxy.stats.session(id).turns;
+    let mut queues = d.queues.lock().unwrap();
+    let q = queues.entry(id.into()).or_default();
+    // Killed again before it was told.
+    if q.items.front().is_some_and(|m| m.n == 0) {
+        return;
+    }
+    let text = format!(
+        "{} {how}, in the middle of a turn, and started again. Its last command may or may not have finished: check before you repeat it, and don't repeat it if it may be what ended you. Then go on with what you were doing.",
+        dino_proxy::GO_ON
+    );
+    // Whoever it was answering is still who it answers.
+    let from = q.owed.last().filter(|_| q.answering == Some(turn)).map(|o| o.from.clone());
+    // Numbered below the user's own: they're told by number which of theirs went.
+    q.items.push_front(ipc::Queued { n: 0, text, from, at: super::now_secs() * 1000 });
+    save_queues(&d.home, &queues);
 }
 
 /// How long an agent that didn't read a message is left before it's tried again.
@@ -253,10 +278,10 @@ fn save_queues(home: &Path, queues: &HashMap<String, Queue>) {
 
 /// Type `text` into `s` and submit it, for the user, and wait for it to be taken. Into WhatsApp's
 /// receiver for someone (`from`), its answer is owed to them: its prompt comes after where its
-/// conversation ends now. The queues aren't held meanwhile (its own says `typing`): that takes
-/// seconds with an agent that isn't reading. An error, and nothing of it done, when it doesn't
-/// read, or isn't there.
-fn hand(d: &Daemon, s: &Session, text: &str, from: Option<String>) -> anyhow::Result<()> {
+/// conversation ends now. Told to go on with one (`goes_on`), it's the same answer still, from
+/// there. The queues aren't held meanwhile (its own says `typing`): that takes seconds with an
+/// agent that isn't reading. An error, and nothing of it done, when it doesn't read, or isn't there.
+fn hand(d: &Daemon, s: &Session, text: &str, from: Option<String>, goes_on: bool) -> anyhow::Result<()> {
     let from = from.filter(|_| is_receiver(d, &s.id));
     let conversation = from.as_ref().and_then(|_| conversation_now(s));
     let file = conversation.as_ref().and_then(|c| s.adapter()?.transcript(c));
@@ -270,7 +295,12 @@ fn hand(d: &Daemon, s: &Session, text: &str, from: Option<String>) -> anyhow::Re
     went?;
     *s.messaged_by.lock().unwrap() = None;
     forget(d, s, q);
-    if let Some(from) = from {
+    if from.is_some() {
+        q.answering = Some(st.turns + 1);
+    }
+    if let Some(o) = q.owed.last_mut().filter(|_| goes_on && from.is_some()) {
+        o.at = at;
+    } else if let Some(from) = from {
         q.owed_last += 1;
         q.owed.push(ipc::Asked { n: q.owed_last, from, at, conversation, sent: vec![] });
         if q.owed.len() > OWED_KEPT {
@@ -313,7 +343,7 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
     if why.is_none() {
         q.typing = true;
         drop(queues);
-        match hand(d, &s, text, from.clone()) {
+        match hand(d, &s, text, from.clone(), false) {
             Ok(()) => return Ok(None),
             Err(e) => why = Some(e.to_string()),
         }
@@ -356,18 +386,40 @@ fn next(d: &Daemon, id: &str) {
         return;
     }
     q.handed = None;
+    // Told to go on, but the user has typed to it since it's back: what it does now is theirs.
+    let typed = s.typed.lock().unwrap().map(|t| t.elapsed().as_secs());
+    if m.n == 0 && typed.is_some_and(|t| m.at / 1000 + t < super::now_secs()) {
+        q.items.pop_front();
+        return save_queues(&d.home, &queues);
+    }
     if not_ready(d, &s).is_some() {
         return;
     }
+    // dino's own goes at most once: off the list first, whatever becomes of dinod meanwhile.
+    let own = m.n == 0;
     q.typing = true;
-    drop(queues);
-    if hand(d, &s, &m.text, m.from).is_ok() {
-        let mut queues = d.queues.lock().unwrap();
-        let q = queues.entry(id.into()).or_default();
-        q.items.retain(|x| x.n != m.n);
-        q.sent = m.n;
+    if own {
+        q.items.pop_front();
         save_queues(&d.home, &queues);
     }
+    drop(queues);
+    let went = hand(d, &s, &m.text, m.from.clone(), own).is_ok();
+    let mut queues = d.queues.lock().unwrap();
+    let q = queues.entry(id.into()).or_default();
+    match (own, went) {
+        (true, true) => {
+            if let Some((why, _)) = s.came_back.lock().unwrap().as_mut() {
+                *why += " and told to go on";
+            }
+        }
+        (true, false) => q.items.push_front(m),
+        (false, true) => {
+            q.items.retain(|x| x.n != m.n);
+            q.sent = m.n;
+        }
+        (false, false) => {}
+    }
+    save_queues(&d.home, &queues);
 }
 
 /// What's owed of session `s`'s answers (see `hand`): none once it isn't the receiver, nor from a

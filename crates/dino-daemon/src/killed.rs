@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use dino_core::agent::agent;
 use dino_core::controls;
 use dino_core::found::FoundSession;
+use dino_proxy::Activity;
 
-use super::{Daemon, STOPPING, Session, bump, headless, keep_screen, restart_saying, runner, say, stamp, typed};
+use super::{Daemon, STOPPING, Session, bump, headless, keep_screen, peers, restart_saying, runner, say, stamp, stats, typed};
 
 /// How long dino waits before it starts one again. A Mac shutting down, or its user logging out,
 /// ends every program within moments, dinod among them: nothing is started into that, and the
@@ -38,6 +39,8 @@ pub(crate) struct Died {
     at: Instant,
     /// When, on the clock, and how: "was killed by signal 15 at 16:34".
     how: String,
+    /// That cut a turn off.
+    cut: bool,
     /// Left ended: it died too often, or couldn't be started again.
     given_up: bool,
 }
@@ -61,7 +64,7 @@ fn died_of(agent: &str, code: u32, ran: Duration, typed: Option<Duration>) -> Op
     (failed && ran >= GOT_GOING && typed.is_none_or(|t| t > TYPED)).then(|| format!("stopped with an error (code {code})"))
 }
 
-fn note(d: &Daemon, id: &str, how: String) -> Died {
+fn note(d: &Daemon, id: &str, how: String, cut: bool) -> Died {
     let mut deaths = d.deaths.lock().unwrap();
     let mine = deaths.entry(id.to_string()).or_default();
     mine.retain(|t| t.elapsed() < WINDOW);
@@ -74,11 +77,29 @@ fn note(d: &Daemon, id: &str, how: String) -> Died {
     if given_up {
         how += &format!("; it died {} times within 10 minutes, so dino left it", MOST + 1);
     }
-    Died { at: Instant::now(), how, given_up }
+    Died { at: Instant::now(), how, cut, given_up }
+}
+
+/// How long ago at most a model call was dropped for that to have been its agent's end.
+const HUNG_UP: Duration = Duration::from_secs(10);
+
+/// Whether `s`'s agent, just gone, was at work on a turn, as its hooks said last: not asking, unless
+/// that was answered since. Asked before what they said is let go.
+pub(crate) fn on_a_turn(d: &Daemon, s: &Session) -> bool {
+    let st = d.proxy.stats.session(&s.id);
+    let user = *s.typed.lock().unwrap();
+    // The call its end dropped, not one the user's Esc did.
+    let dropped = st.hung_up.is_some_and(|at| at.elapsed() < HUNG_UP && user.is_none_or(|t| at.saturating_duration_since(t) > Duration::from_secs(1)));
+    st.hooked
+        && match st.activity {
+            Some(Activity::Working) => true,
+            Some(Activity::NeedsPermission(_)) => s.answered.load(Ordering::Relaxed),
+            _ => dropped,
+        }
 }
 
 /// Session `s`'s agent (one dino started) died: noted the first time it's asked after it did.
-fn died(d: &Daemon, s: &Session) -> Option<Died> {
+pub(crate) fn died(d: &Daemon, s: &Session) -> Option<Died> {
     let mut died = s.died.lock().unwrap();
     if died.is_none()
         && s.agent_id != "shell"
@@ -95,7 +116,7 @@ fn died(d: &Daemon, s: &Session) -> Option<Died> {
     {
         let typed = s.typed.lock().unwrap().map(|t| t.elapsed());
         let how = died_of(&s.agent_id, s.pane.exit_code().unwrap_or(0), s.since.elapsed(), typed)?;
-        *died = Some(note(d, &s.id, how));
+        *died = Some(note(d, &s.id, how, on_a_turn(d, s)));
     }
     died.clone()
 }
@@ -103,6 +124,24 @@ fn died(d: &Daemon, s: &Session) -> Option<Died> {
 /// `s`'s agent died, and dino is about to start it again.
 pub(crate) fn comes_back(d: &Daemon, s: &Session) -> bool {
     if s.agent_id == "shell" { !s.pane.is_exited() && typed::may_come_back(s) } else { died(d, s).is_some_and(|x| !x.given_up) }
+}
+
+/// `s`'s agent is on its way back, to go on with the turn its death cut off.
+pub(crate) fn goes_on(s: &Session) -> bool {
+    let typed = s.back.lock().unwrap().as_ref().is_some_and(|b| b.cut && b.ran.is_none());
+    (typed && s.elsewhere.lock().unwrap().is_none()) || s.died.lock().unwrap().as_ref().is_some_and(|x| x.cut && !x.given_up)
+}
+
+/// `s`'s `agent` died, `how`, in the middle of a turn, and is started again now: it's to be told to
+/// go on. Not twice in a turn, which its row then says; nor when something else has its conversation.
+pub(crate) fn tell(d: &Daemon, s: &Session, agent: &str, conversation: Option<&str>, how: &str) -> &'static str {
+    if d.proxy.stats.session(&s.id).told {
+        return ", cut off again in the same turn";
+    }
+    if conversation.is_some_and(|c| runner::elsewhere(d, agent, c, &s.id).is_none()) {
+        peers::go_on(d, &s.id, how);
+    }
+    ""
 }
 
 /// What a client is told of `s`'s agent, which died and is left ended.
@@ -115,8 +154,8 @@ pub(crate) fn left(s: &Session) -> String {
 const SAYS_WITHIN: Duration = Duration::from_secs(60);
 
 /// Agent `f` typed into shell `s`, there since `since` with `prompts` prompts drawn before it, has
-/// gone: its conversation stays the shell's to go on with (`Session::was`).
-pub(crate) fn left_shell(d: &Daemon, s: &Session, f: &FoundSession, since: Instant, prompts: u64) {
+/// gone, which `cut` a turn off: its conversation stays the shell's to go on with (`Session::was`).
+pub(crate) fn left_shell(d: &Daemon, s: &Session, f: &FoundSession, since: Instant, prompts: u64, cut: bool) {
     // dino is having it back already.
     if s.back.lock().unwrap().is_some() {
         return;
@@ -144,7 +183,7 @@ pub(crate) fn left_shell(d: &Daemon, s: &Session, f: &FoundSession, since: Insta
     drop(was);
     // A shell that marks no prompts never says how it ended.
     if prompts > 0 || typed::marks(d, s) {
-        *s.back.lock().unwrap() = gone.map(|agent| typed::Back { agent, prompts, at: Instant::now(), ran: Some(since.elapsed()), died: None, typed: false });
+        *s.back.lock().unwrap() = gone.map(|agent| typed::Back { agent, prompts, at: Instant::now(), ran: Some(since.elapsed()), died: None, cut, typed: false });
     }
 }
 
@@ -186,11 +225,11 @@ pub(crate) fn in_shell(d: &Daemon, s: &Session) {
         *s.back.lock().unwrap() = None;
         return;
     };
-    let x = note(d, &s.id, how);
+    let x = note(d, &s.id, how, b.cut);
     if x.given_up {
         return stays(x.how);
     }
-    typed::bring_back(d, s, b.agent, b.prompts, Some(x.how));
+    typed::bring_back(d, s, b.agent, b.prompts, Some((x.how, x.cut)));
 }
 
 /// The `agent` typed into shell `s` is gone, not that the user quit it, and isn't on its way back:
@@ -204,15 +243,16 @@ pub(crate) fn stays_gone(d: &Daemon, s: &Session, agent: &str, what: String) {
     bump(d);
 }
 
-/// An agent is there in shell `s`: the one dino typed a command for, or one the user had back.
-pub(crate) fn there(d: &Daemon, s: &Session) {
+/// Agent `f` is there in shell `s`: the one dino typed a command for, or one the user had back.
+pub(crate) fn there(d: &Daemon, s: &Session, f: &FoundSession) {
     if s.left.lock().unwrap().take().is_some() {
         *s.came_back.lock().unwrap() = None;
     }
     // Not the one it's back in place of, on its way out.
     let Some(b) = s.back.lock().unwrap().clone().filter(|b| b.typed) else { return };
     if let Some(how) = b.died {
-        *s.came_back.lock().unwrap() = Some((format!("{how}; resumed"), Instant::now()));
+        let told = if b.cut { tell(d, s, &f.agent, b.agent.conversation.as_deref(), &how) } else { "" };
+        *s.came_back.lock().unwrap() = Some((format!("{how}; resumed{told}"), Instant::now()));
         bump(d);
     }
     *s.back.lock().unwrap() = None;
@@ -222,6 +262,11 @@ pub(crate) fn there(d: &Daemon, s: &Session) {
 pub(crate) fn watch(d: &Daemon) {
     let sessions: Vec<Arc<Session>> = d.sessions.lock().unwrap().iter().filter(|s| !s.replaced.load(Ordering::Relaxed)).cloned().collect();
     for s in sessions {
+        // Its hooks don't say that you answered it until what it asked for is done: its own record
+        // does, at each look.
+        if matches!(d.proxy.stats.session(&s.id).activity, Some(Activity::NeedsPermission(_))) {
+            stats(d, &s);
+        }
         if s.agent_id == "shell" {
             in_shell(d, &s);
             continue;
@@ -232,7 +277,9 @@ pub(crate) fn watch(d: &Daemon) {
         }
         eprintln!("{} dinod: session {}: {} {}; starting it again on its conversation", stamp(), s.id, s.agent_id, x.how);
         keep_screen(d, &s);
-        if let Err(e) = restart_saying(d, &s.id, Some(format!("{}; resumed", x.how)), |_| {}) {
+        let conversation = s.agent_session.lock().unwrap().clone();
+        let told = if x.cut { tell(d, &s, &s.agent_id, conversation.as_deref(), &x.how) } else { "" };
+        if let Err(e) = restart_saying(d, &s.id, Some(format!("{}; resumed{told}", x.how)), |_| {}) {
             eprintln!("{} dinod: session {}: {e}", stamp(), s.id);
             // Kept as ended, with what it said.
             if let Some(x) = s.died.lock().unwrap().as_mut() {

@@ -63,6 +63,9 @@ pub(crate) struct Back {
     pub ran: Option<Duration>,
     /// How it died, when that's why it's on its way (see `SessionInfo::came_back`).
     pub died: Option<String>,
+    /// That cut a turn off, which it's told to go on with.
+    #[serde(default)]
+    pub cut: bool,
     /// Its command is typed: its process is all that's waited for.
     pub typed: bool,
 }
@@ -226,10 +229,10 @@ pub(crate) fn command_line(d: &Daemon, t: &Typed) -> Option<String> {
     Some(line(before.into_iter().chain(args).chain(set).chain(after).collect()))
 }
 
-/// Have `t` back in shell `s`, having `died` if that's why: its command is typed at the first prompt
-/// the shell draws after it had drawn `prompts` (see `watch`). One that's `lost` isn't: said in its
-/// terminal.
-pub(crate) fn bring_back(d: &Daemon, s: &Session, t: Typed, prompts: u64, died: Option<String>) {
+/// Have `t` back in shell `s`, having `died` if that's why (and whether that cut a turn off): its
+/// command is typed at the first prompt the shell draws after it had drawn `prompts` (see `watch`).
+/// One that's `lost` isn't: said in its terminal.
+pub(crate) fn bring_back(d: &Daemon, s: &Session, t: Typed, prompts: u64, died: Option<(String, bool)>) {
     if command_line(d, &t).is_none() {
         say(s, &format!("{} was running here; dino didn't start it again: it found no conversation of its to resume", t.agent));
         eprintln!("{} dinod: session {}: {} isn't started again in its shell: dino found no conversation of its to resume", super::stamp(), s.id, t.agent);
@@ -240,7 +243,8 @@ pub(crate) fn bring_back(d: &Daemon, s: &Session, t: Typed, prompts: u64, died: 
     }
     *s.agent_session.lock().unwrap() = t.conversation.clone();
     *s.was.lock().unwrap() = Some(t.clone());
-    *s.back.lock().unwrap() = Some(Back { agent: t, prompts, at: Instant::now(), ran: None, died, typed: false });
+    let (died, cut) = died.unzip();
+    *s.back.lock().unwrap() = Some(Back { agent: t, prompts, at: Instant::now(), ran: None, died, cut: cut == Some(true), typed: false });
     *s.left.lock().unwrap() = None;
     save(d);
 }
@@ -322,6 +326,11 @@ pub(crate) fn reads(s: &Session) -> bool {
     };
     let alive = |pid: u32| dino_core::procinfo::process(pid).is_some_and(|p| dino_core::procinfo::alive(pid, p.started_us));
     fg.is_some() && s.pane.foreground() == fg && pid.is_some_and(alive)
+}
+
+/// The agent typed into shell `s` has gone, and dinod hasn't taken note of that yet.
+pub(crate) fn just_gone(s: &Session) -> bool {
+    s.agent_id == "shell" && s.agent_pid().is_some() && !reads(s)
 }
 
 /// What to say of agent `t` of shell `s` when it's there still, though not in front (Ctrl-Z, or a

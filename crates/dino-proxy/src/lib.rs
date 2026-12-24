@@ -118,6 +118,9 @@ pub enum Activity {
     Done,
 }
 
+/// How dino begins what it tells an agent whose turn its death cut off.
+pub const GO_ON: &str = "From dino: this agent";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionStats {
@@ -131,6 +134,12 @@ pub struct SessionStats {
     pub questions: u64,
     /// What its last permission request asks, until it's seen answered (see `Stats::answered`).
     pub asking: Option<String>,
+    /// Its turn began with dino telling it to go on (`GO_ON`).
+    pub told: bool,
+    /// When a model call it dropped was taken for the user's Esc, and its turn for over: its agent
+    /// being killed looks the same.
+    #[serde(skip)]
+    pub hung_up: Option<Instant>,
     pub requests: u64,
     pub in_flight: u32,
     pub errors: u64,
@@ -242,7 +251,10 @@ impl SessionStats {
             self.agent_model = Some(m.into());
         }
         match event {
-            "UserPromptSubmit" => self.last_error = None,
+            "UserPromptSubmit" => {
+                self.last_error = None;
+                self.told = v["prompt"].as_str().is_some_and(|p| p.trim_start().starts_with(GO_ON));
+            }
             "Stop" => self.last_error = self.limit_error.clone(),
             // What the failed call said; the hook's own words when dino didn't see it.
             "StopFailure" => {
@@ -2223,6 +2235,7 @@ impl Drop for Tap {
             // turn (Esc). Claude Code fires no hook for that, so the turn would look busy forever.
             if aborted && s.in_flight <= 1 && s.activity == Some(Activity::Working) {
                 s.activity = Some(Activity::Done);
+                s.hung_up = Some(Instant::now());
             }
         });
     }
@@ -2800,7 +2813,10 @@ mod tests {
 
         // Hooks: a side call failing after a good turn shows nothing.
         let mut s = SessionStats::default();
+        s.turn_hook("UserPromptSubmit", &json!({"prompt": format!("{GO_ON} was killed by signal 9 at 16:34, …")}));
+        assert!(s.told, "a turn dino told it to go on with");
         s.turn_hook("UserPromptSubmit", &json!({"permission_mode": "plan"}));
+        assert!(!s.told, "the next is one like any other");
         assert_eq!(s.agent_mode.as_deref(), Some("plan"));
         s.turn_hook("Stop", &json!({}));
         s.call_failed("503 Grammar compilation is temporarily unavailable.".into());

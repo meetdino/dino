@@ -195,6 +195,8 @@ struct Session {
     takes: AtomicBool,
     /// When its program was started, or taken over from the dinod before.
     since: Instant,
+    /// What its hooks last said it asks was answered, as its own record says (see `stats`).
+    answered: AtomicBool,
     /// How its agent died, once it has with nobody asking (see `killed`).
     died: Mutex<Option<killed::Died>>,
     /// What became of the agent typed into it, which ended by itself and isn't on its way back (see
@@ -2337,6 +2339,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         fork_pending: AtomicBool::new(restore.as_ref().is_some_and(|r| r.fork_pending)),
         waits,
         since: Instant::now(),
+        answered: AtomicBool::new(false),
         died: Mutex::default(),
         came_back: Mutex::new(why.or_else(|| restore.as_ref()?.left.clone()).map(|w| (w, Instant::now()))),
         left: Mutex::new(restore.as_ref().and_then(|r| r.left.clone())),
@@ -3037,7 +3040,14 @@ fn says(s: &Session) -> Option<Says> {
 
 /// The session's usage and activity.
 fn stats(d: &Daemon, s: &Session) -> SessionStats {
+    // What its agent was doing as it went is noted before any of this ends its turn (see `killed`).
+    if s.pane.is_exited() {
+        killed::died(d, s);
+    }
     let mut st = d.proxy.stats.session(&s.id);
+    if typed::just_gone(s) {
+        return st;
+    }
     // Mid-turn, Claude's spinner redraws many times a second, focused or not, even
     // while a tool runs. Gone quiet with no model call out: the turn was interrupted.
     let quiet = s.last_write.lock().unwrap().is_none_or(|t| t.elapsed() > TURN_OVER_QUIET);
@@ -3051,6 +3061,7 @@ fn stats(d: &Daemon, s: &Session) -> SessionStats {
     if let Some(now) = says(s) {
         *s.asked.lock().unwrap() = None;
         let asks = matches!(st.activity, Some(Activity::NeedsPermission(_)));
+        s.answered.store(asks && now == Says::Works, Ordering::Relaxed);
         if st.asking.is_some() && !matches!(now, Says::Asks(_)) {
             d.proxy.stats.answered(&s.id);
         }
@@ -3398,12 +3409,13 @@ fn state(d: &Daemon) -> Response {
             let (fallback, usage_by_route) = (fallbacks::info(&st), fallbacks::usage(&st));
             // Read before the struct below: a lock taken in it is held to its end, and the pane's
             // reader takes some of them (`last_output`) holding the screen this reads.
-            let activity = activity(s, &st, &serving);
+            let activity = if killed::goes_on(s) { Some("working".into()) } else { activity(s, &st, &serving) };
             let output_ms_ago = s.last_output.lock().unwrap().map(|t| t.elapsed().as_millis() as u64);
             // Each of its locks read on its own, none held as the next is taken: a lock taken in
             // the struct below is held to its end, and `snapshot` (the save loop) takes some of
             // them in another order (`agent_session`, then `auto`): both waited on each other.
             let auto = s.auto.lock().unwrap().pr.clone();
+            let to_tell = queues.get(&s.id).and_then(|q| q.items.front()).is_some_and(|m| m.n == 0);
             let local_url = s.local_url.lock().unwrap().clone();
             let messaged_by = s.messaged_by.lock().unwrap().clone();
             // A shell whose agent ended has the conversation still: Resume goes on with it there.
@@ -3412,6 +3424,7 @@ fn state(d: &Daemon) -> Response {
             let conversation = s.agent_session.lock().unwrap().clone().or(was);
             let typed_at = *s.typed.lock().unwrap();
             let came_back = s.came_back.lock().unwrap().as_ref().filter(|(_, at)| typed_at.is_none_or(|t| t < *at)).map(|(why, _)| why.clone());
+            let came_back = came_back.map(|why| if to_tell { why + ", and will be told to go on" } else { why });
             let running_elsewhere = s.elsewhere.lock().unwrap().clone().map(|e| ipc::RunningElsewhere { then_here: s.waits || s.back.lock().unwrap().is_some(), ..e });
             let peer_name = peer_name_of(s);
             let network_address = network::conversation(s).and_then(|c| d.network.of(&s.id, &c));
@@ -4249,6 +4262,7 @@ fn watch_shells(d: &Daemon) {
         if fg.is_none() && SHELL_FOLDERS.lock().unwrap().as_ref().and_then(|f| f.get(&s.id)) != Some(&shell_folder(&s)) {
             sync_shell_agents(d, &s, &settings);
         }
+        let mut cut = false;
         let (due, gone, left) = {
             let mut i = s.inside.lock().unwrap();
             let mut gone = false;
@@ -4263,6 +4277,7 @@ fn watch_shells(d: &Daemon) {
                 // records are read while they're fresh. Only after an agent: a read looks at every
                 // agent's records on this Mac, and a loop forking `sleep` comes back here each time.
                 if i.fg.is_some() || i.found.is_some() {
+                    cut = killed::on_a_turn(d, &s);
                     let hooked = d.proxy.stats.agent_left(&s.id);
                     if hooked || i.found.is_some() {
                         stats::session_ended();
@@ -4280,7 +4295,7 @@ fn watch_shells(d: &Daemon) {
         if gone {
             // Back at its prompt, which says how the agent ended: it's typed again if it died.
             if let Some((f, (since, prompts))) = left {
-                killed::left_shell(d, &s, &f, since, prompts);
+                killed::left_shell(d, &s, &f, since, prompts, cut);
             }
             typed::left(d, &s);
         }
@@ -4305,13 +4320,13 @@ fn watch_shells(d: &Daemon) {
         *i = Inside { fg: Some(fg), fg_name, checked: Some(Instant::now()), found: found.clone(), since, before, ..Inside::default() };
         drop(i);
         if let Some((f, (since, prompts))) = left {
-            killed::left_shell(d, &s, &f, since, prompts);
+            killed::left_shell(d, &s, &f, since, prompts, killed::on_a_turn(d, &s));
         }
         if gone {
             typed::left(d, &s);
         }
         if let Some(f) = &found {
-            killed::there(d, &s);
+            killed::there(d, &s, f);
             typed::seen(d, &s, f);
         }
     }
@@ -6312,6 +6327,23 @@ while (sysread(STDIN, my $c, 1)) {
         assert_eq!(peers::load_queues(&d.home)[&r].owed[0].sent, [2, 0]);
         peers::answered(&d, &r, 1, None);
         assert!(asked().is_empty());
+        // Killed in the middle of its answer: told to go on, it answers whoever asked still, from
+        // there. Not when it was on something else.
+        {
+            let mut queues = d.queues.lock().unwrap();
+            let q = queues.get_mut(&r).unwrap();
+            assert_eq!(q.answering, Some(d.proxy.stats.session(&r).turns + 1));
+            q.owed = owed.clone();
+        }
+        let to = |d: &Daemon| d.queues.lock().unwrap().get_mut(&r).unwrap().items.pop_front().map(|m| (m.n, m.from));
+        peers::go_on(&d, &r, "was killed by signal 9 at 16:34");
+        assert_eq!(to(&d), Some((0, None)), "a turn of the user's own at the Mac");
+        d.proxy.stats.report(&r, Activity::Working);
+        peers::go_on(&d, &r, "was killed by signal 9 at 16:34");
+        peers::go_on(&d, &r, "was killed by signal 9 at 16:34");
+        assert_eq!(to(&d), Some((0, Some("+4711111111".into()))));
+        assert_eq!(to(&d), None, "once");
+        d.proxy.stats.report(&r, Activity::Done);
         d.queues.lock().unwrap().get_mut(&r).unwrap().owed = owed;
 
         // A new one: the old one closed, and an agent like any other.
@@ -6446,6 +6478,28 @@ while (sysread(STDIN, my $c, 1)) { open(my $f, ">>", "GOT"); print $f $c; close 
             std::fs::read_to_string(&got).is_ok_and(|g| g.contains("are you there"))
         });
         let _ = std::fs::remove_file(file);
+        kill(&d, &id);
+    }
+
+    /// One you type to before it's told to go on is yours: what dino would say comes too late.
+    #[test]
+    fn an_agent_you_type_to_first_isnt_told_to_go_on() {
+        let d = shell_daemon();
+        let id = own_shell(&d, "9626", test_home());
+        let s = session(&d, &id);
+        // As if an agent were there: it's only looked at whether it's still to be told.
+        s.inside.lock().unwrap().found = Some(found::running_as("claude", "", Some(1)));
+        let left = || d.queues.lock().unwrap()[&id].items.len();
+        *s.typed.lock().unwrap() = Some(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        peers::go_on(&d, &id, "was killed by signal 9 at 16:34");
+        peers::deliver(&d);
+        assert_eq!(left(), 1, "what you typed before it died");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        *s.typed.lock().unwrap() = Some(Instant::now());
+        peers::deliver(&d);
+        assert_eq!(left(), 0);
+        s.inside.lock().unwrap().found = None;
         kill(&d, &id);
     }
 
@@ -8399,7 +8453,7 @@ while (1) {
         // Its shell hasn't said how the last one ended: waited for, then left, saying so.
         let gone = |ago: u64| {
             let at = Instant::now() - std::time::Duration::from_secs(ago);
-            *s.back.lock().unwrap() = Some(typed::Back { agent: a_view(), prompts: drawn(), at, ran: Some(std::time::Duration::from_secs(60)), died: None, typed: false });
+            *s.back.lock().unwrap() = Some(typed::Back { agent: a_view(), prompts: drawn(), at, ran: Some(std::time::Duration::from_secs(60)), died: None, cut: false, typed: false });
             killed::in_shell(&d, &s);
             s.back.lock().unwrap().is_some()
         };
@@ -8446,6 +8500,49 @@ while (1) {
         });
         assert_eq!(std::fs::read_to_string(&answer).unwrap(), "n\n");
         kill(&d, &id);
+    }
+
+    /// An agent killed at work is told to go on, one that rested or asked something isn't; what it
+    /// asked and you answered is work again, which its hooks say only later. Its row says so.
+    #[test]
+    fn only_an_agent_killed_at_work_is_told_to_go_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-killed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        std::fs::write(&program, "#!/bin/bash\nexec -a claude /usr/bin/perl -e 'sleep 600'\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo { agent_id: "claude".into(), short: "claude".into(), label: "Claude Code".into(), program: program.display().to_string(), ..shell() };
+        let d = test_daemon(vec![claude]);
+        let asks = || Activity::NeedsPermission("Run: ls?".into());
+        for (what, doing, answered, told) in
+            [("at work", Activity::Working, false, true), ("at rest", Activity::Done, false, false), ("asking", asks(), false, false), ("answered", asks(), true, true)]
+        {
+            let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
+            let pid = session(&d, &id).pane.pid().unwrap();
+            d.proxy.stats.reports_turns(&id);
+            d.proxy.stats.report(&id, doing);
+            let file = dino_core::claude_config::home().join(format!("sessions/{pid}.json"));
+            if answered {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, format!(r#"{{"pid":{pid},"sessionId":"killed","status":"busy"}}"#)).unwrap();
+            }
+            killed::watch(&d);
+            let _ = std::fs::remove_file(&file);
+            // SAFETY: a plain kill of the stand-in this test started.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            wait_for("it back", || {
+                killed::watch(&d);
+                session(&d, &id).pane.pid().is_some_and(|p| p != pid)
+            });
+            let queued = d.queues.lock().unwrap().get(&id).and_then(|q| q.items.front().map(|m| (m.n, m.text.clone())));
+            assert_eq!(queued.as_ref().map(|m| m.0), told.then_some(0), "{what}: {queued:?}");
+            assert!(queued.is_none_or(|m| m.1.starts_with("From dino: this agent was killed by signal 9 at ")));
+            let Response::State { sessions, .. } = state(&d) else { panic!("no state") };
+            let row = sessions.into_iter().find(|s| s.id == id).unwrap().came_back.unwrap();
+            assert!(row.ends_with(if told { "; resumed, and will be told to go on" } else { "; resumed" }), "{what}: {row}");
+            kill(&d, &id);
+        }
     }
 
     /// Claude typed through the shell's `claude` (its hooks to this session among its flags) reports

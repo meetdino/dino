@@ -65,8 +65,9 @@ const SETTLE: Duration = Duration::from_secs(1);
 /// A receiver's turn over and saying nothing for this long, or its prompt not in its conversation,
 /// said nothing.
 const GIVE_UP: Duration = Duration::from_secs(30);
-/// Said to whoever wrote a message whose answer can't be found (its prompt never showed).
-const LOST: &str = "dino couldn't find the answer to your last message, so it isn't here. Ask again, or see the whatsapp session in dino.";
+/// Said to whoever wrote a message whose answer can't be found: its prompt never showed, or the
+/// receiver was stopped before it said anything to it.
+const LOST: &str = "dino couldn't find the answer to one of your messages, so it isn't here. Ask again, or see the whatsapp session in dino.";
 /// A question is the user's once it has stood this long: one a hook of theirs answers (a bypass
 /// session's permission prompts), or they do at the Mac, isn't.
 const STANDS: Duration = Duration::from_secs(10);
@@ -644,6 +645,7 @@ impl Bot {
             }
             if r.text.is_empty() {
                 log(&format!("the receiver said nothing to message {}: no answer sent", a.n));
+                out.push(Out::To(a.from.clone(), LOST.into()));
                 self.finish(&s.id, a.n, dino);
                 continue;
             }
@@ -863,9 +865,10 @@ impl Bot {
     }
 }
 
-/// Whether a session's turn is over: done or idle, and nothing out to its model.
+/// Whether a session's turn is over: done or idle, nothing out to its model, and dino not about to
+/// have it go on with that turn (its own message, numbered 0).
 fn over(s: &SessionInfo) -> bool {
-    matches!(Status::of(s), Status::Done | Status::Idle) && s.in_flight == 0
+    matches!(Status::of(s), Status::Done | Status::Idle) && s.in_flight == 0 && s.queued.first().is_none_or(|q| q.n > 0)
 }
 
 /// A part of the receiver's answer not sent is tried again after each of these, then given up on.
@@ -1784,13 +1787,13 @@ mod tests {
         fake.sessions[at].activity = Some("done".into());
         assert!(state(&mut bot, &mut fake, t0).is_empty());
         // A new message's answer saying the same: sent, it's a new answer. One saying nothing:
-        // nothing, once it's said nothing for a while.
+        // that, once it's said nothing for a while.
         let ask = |bot: &mut Bot, fake: &mut Fake, text: &str| assert!(from(bot, fake, ME, text, NOW_MS).is_empty());
         ask(&mut bot, &mut fake, "and now?");
         assert_eq!(fake.answers(&mut bot, "claude is done: the tests pass.", t0), [Out::To(ME.into(), "claude is done: the tests pass.".into())]);
         ask(&mut bot, &mut fake, "anything?");
         assert!(fake.answers(&mut bot, "", t0).is_empty());
-        assert!(tick(&mut bot, &mut fake, t0 + GIVE_UP).is_empty());
+        assert_eq!(tick(&mut bot, &mut fake, t0 + GIVE_UP), [Out::To(ME.into(), LOST.into())]);
         assert_eq!(bot.next_due(), None);
         // A turn over between two of dinod's states, never seen working.
         let at = fake.receiver_at();
@@ -2138,6 +2141,18 @@ mod tests {
         assert_eq!(bot.next_due(), None);
         assert!(state(&mut bot, &mut fake, at(800)).is_empty());
         assert!(state(&mut bot, &mut fake, at(801)).is_empty());
+    }
+
+    /// The receiver killed as it answered: what it had said by then isn't its answer, dino having
+    /// it go on once it's back.
+    #[test]
+    fn an_answer_cut_off_isnt_over_until_its_gone_on_with() {
+        let mut s = session("1", "claude", "claude", Some("done"));
+        assert!(over(&s));
+        s.queued = vec![Queued { n: 0, text: "From dino: this agent was killed".into(), from: Some(ME.into()), at: 0 }];
+        assert!(!over(&s));
+        s.queued[0].n = 1;
+        assert!(over(&s), "one of the user's waits for it to be");
     }
 
     /// A Claude typed into a shell that asked and was quit: the shell isn't waiting on anyone.
@@ -2563,6 +2578,31 @@ mod tests {
         fake.unreadable = false;
         assert!(tick(&mut bot, &mut fake, t0 + SETTLE * 6).is_empty());
         assert_eq!(tick(&mut bot, &mut fake, t0 + SETTLE * 7), [Out::To(ME.into(), "now".into())]);
+    }
+
+    /// The receiver killed or stopped before it answered: whoever wrote is told, once it's clear
+    /// that nothing more comes; not while dino has it go on, which answers them still.
+    #[test]
+    fn an_answer_that_never_comes_is_told_of() {
+        let mut fake = Fake::default();
+        let mut bot = Bot::default();
+        let t0 = Instant::now();
+        state(&mut bot, &mut fake, t0);
+        assert!(from(&mut bot, &mut fake, ME, "look into it", NOW_MS).is_empty());
+        fake.turn();
+        // Killed, and about to be told to go on.
+        fake.sessions[0].queued = vec![Queued { n: 0, text: "From dino: this agent was killed".into(), from: Some(ME.into()), at: 0 }];
+        assert!(state(&mut bot, &mut fake, t0).is_empty());
+        assert!(tick(&mut bot, &mut fake, t0 + GIVE_UP * 2).is_empty());
+        assert_eq!(fake.sessions[0].asked.len(), 1, "owed still");
+        // It isn't, after all (killed again in the same turn): nothing is said to it any more.
+        fake.sessions[0].queued.clear();
+        let t1 = t0 + GIVE_UP * 2;
+        assert!(state(&mut bot, &mut fake, t1).is_empty());
+        assert_eq!(tick(&mut bot, &mut fake, t1 + GIVE_UP + SETTLE), [Out::To(ME.into(), LOST.into())]);
+        assert!(fake.sessions[0].asked.is_empty(), "dinod told");
+        // Two waiting: which one isn't said, "your last" would be wrong.
+        assert!(LOST.contains("one of your messages"));
     }
 
     /// The prompt at or after a place, its blocks one prompt, and what was said to it.
