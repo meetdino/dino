@@ -360,7 +360,7 @@ final class DinoModel: ObservableObject {
     private var treePolled = false
     private var elsewherePolled = false
 
-    private func notePolled(sessions: Bool = false, schedule: Bool = false, tree: Bool = false, elsewhere: Bool = false) {
+    func notePolled(sessions: Bool = false, schedule: Bool = false, tree: Bool = false, elsewhere: Bool = false) {
         sessionsPolled = sessionsPolled || sessions
         schedulePolled = schedulePolled || schedule
         treePolled = treePolled || tree
@@ -647,6 +647,8 @@ final class DinoModel: ObservableObject {
             pendingSelect = nil
             select(want)
         }
+        // The ones dino shows by itself: not a run with no screen.
+        let shown = next.filter { $0.headless != true }
         // Opening dino opens a terminal: a shell when there's nothing to come back to, or always if
         // Settings says so.
         if !launched {
@@ -655,7 +657,7 @@ final class DinoModel: ObservableObject {
             if !Opening.pending.isEmpty {
                 open(Opening.pending)
                 Opening.pending = []
-            } else if revealed == nil, next.isEmpty || StartWith.current == .shell {
+            } else if revealed == nil, shown.isEmpty || StartWith.current == .shell {
                 startingShell = newShell()
             }
         }
@@ -667,10 +669,10 @@ final class DinoModel: ObservableObject {
             // running, one that goes is followed by the one beside it in the sidebar, as when it's
             // archived, else a tab, else nothing.
             // Through select(), so the terminal also takes keyboard focus on launch.
-            let last = UserDefaults.standard.string(forKey: Self.lastSelectedKey).flatMap { live.contains($0) ? $0 : nil }
-            let recent = raw.filter { !$0.exited }.min { ($0.output_ms_ago ?? .max) < ($1.output_ms_ago ?? .max) }
+            let last = UserDefaults.standard.string(forKey: Self.lastSelectedKey).flatMap { id in shown.contains { $0.id == id } ? id : nil }
+            let recent = raw.filter { !$0.exited && $0.headless != true }.min { ($0.output_ms_ago ?? .max) < ($1.output_ms_ago ?? .max) }
             let open = tabs.first { live.contains($0) }
-            select(shownOne ? Self.beside(selected, in: orderBefore, live: live) ?? open : last ?? recent?.id ?? next.first?.id)
+            select(shownOne ? Self.beside(selected, in: orderBefore, live: live) ?? open : last ?? recent?.id ?? shown.first?.id)
         }
         // An update waiting for quiet installs now, restarting dino and dinod both (Updates.swift).
         if Updates.shared.pending?.whenIdle == true {
@@ -817,7 +819,7 @@ final class DinoModel: ObservableObject {
         let start = order.firstIndex(of: selected ?? "") ?? -1
         let rotated = (1 ... max(order.count, 1)).map { order[(start + $0 + order.count) % max(order.count, 1)] }
         let pick = rotated.first { id in sessions.first { $0.id == id }.map { status(of: $0) == .needsYou } ?? false }
-            ?? rotated.first { unseenDone.contains($0) }
+            ?? rotated.first { id in unseenDone.contains(id) && sessions.first { $0.id == id }?.headless != true }
         if let pick { select(pick) }
     }
 

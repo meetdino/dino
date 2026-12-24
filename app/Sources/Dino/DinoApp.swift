@@ -1208,7 +1208,7 @@ struct Sidebar: View {
                     }
                     HStack(alignment: .firstTextBaseline) {
                         Text("Archived").font(.title3.weight(.semibold))
-                        Text("\(model.archived.count)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                        Text("\(model.listedArchive.count)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isHeader)

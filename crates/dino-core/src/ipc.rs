@@ -1344,6 +1344,10 @@ pub struct SessionInfo {
     /// It's the session WhatsApp talks to (`Request::Receiver`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub receiver: bool,
+    /// Started to answer one prompt and leave, with no screen to open (`Agent::is_one_shot`: Claude's
+    /// `-p`). The app leaves it out of the sidebar; everything else counts it as any session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
 }
 
 /// A message dinod typed into WhatsApp's receiver for someone, its answer owed to them: its prompt
@@ -1584,6 +1588,9 @@ pub struct ArchivedInfo {
     pub agent: String,
     pub agent_session: Option<String>,
     pub pinned: bool,
+    /// As `SessionInfo::headless`: the app leaves it out of the archive's list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
 }
 
 /// A worktree dino made, for the Storage list.

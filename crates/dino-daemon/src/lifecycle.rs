@@ -172,11 +172,9 @@ fn base_of(repo: &Path) -> String {
 }
 
 fn list(d: &Daemon) -> Vec<ipc::ArchivedInfo> {
-    d.archived
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|a| ipc::ArchivedInfo {
+    let info = |a: &Archived| {
+        let launched = d.launcher(&a.saved.launcher).map_or_else(|| a.saved.launcher.clone(), |l| l.agent_id);
+        ipc::ArchivedInfo {
             id: a.saved.id.clone(),
             name: a.saved.name.clone(),
             label: a.saved.label.clone(),
@@ -188,11 +186,13 @@ fn list(d: &Daemon) -> Vec<ipc::ArchivedInfo> {
             // A shell's agent typed there is what comes back in it, on its conversation.
             resumable: a.saved.agent_session.is_some() || a.saved.typed.as_ref().is_some_and(|t| t.conversation.is_some()),
             worktree_removed: a.worktree_removed,
-            agent: a.saved.typed.as_ref().map(|t| t.agent.clone()).unwrap_or_else(|| d.launcher(&a.saved.launcher).map_or_else(|| a.saved.launcher.clone(), |l| l.agent_id)),
             agent_session: a.saved.agent_session.clone().or_else(|| a.saved.typed.as_ref().and_then(|t| t.conversation.clone())),
             pinned: a.saved.pinned,
-        })
-        .collect()
+            headless: super::headless(&launched, &a.saved.args),
+            agent: a.saved.typed.as_ref().map(|t| t.agent.clone()).unwrap_or(launched),
+        }
+    };
+    d.archived.lock().unwrap().iter().map(info).collect()
 }
 
 /// Start it again: its worktree made again from the branch if it was put away, its agent's

@@ -386,8 +386,8 @@ struct ArchiveToggle: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(on ? "Back to every session" : "Archived (\(model.archived.count)): " + SessionFilter.archived.help)
-        .accessibilityLabel(on ? "Back to sessions" : "Archived, \(model.archived.count)")
+        .help(on ? "Back to every session" : "Archived (\(model.listedArchive.count)): " + SessionFilter.archived.help)
+        .accessibilityLabel(on ? "Back to sessions" : "Archived, \(model.listedArchive.count)")
     }
 }
 

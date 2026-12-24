@@ -441,6 +441,12 @@ pub trait Agent: Sync {
     fn headless(&self, _args: &[String]) -> bool {
         false
     }
+    /// Whether arguments `args` have it answer the one prompt in them and leave, drawing no screen
+    /// and taking no input (Claude's `-p`, `codex exec`). Narrower than `headless`, whose servers
+    /// and commands (`claude auth login`, `claude attach`) can have a screen to use.
+    fn is_one_shot(&self, _args: &[String]) -> bool {
+        false
+    }
     /// What's typed after its command to open again what arguments `args` opened, when that's
     /// conversations running somewhere else shown in this terminal (Claude Code's background
     /// sessions) and none of this process's own: the command as it was typed, with the flags that
@@ -785,6 +791,20 @@ mod tests {
             assert_eq!(claude.conversation_in(&a(not)), None, "{not:?}");
         }
         assert!(claude.names_its_conversation() && !agent("codex").unwrap().names_its_conversation());
+    }
+
+    #[test]
+    fn one_shot_runs_answer_a_prompt_and_leave() {
+        let a = |s: &[&str]| strings(s);
+        let (claude, codex) = (agent("claude").unwrap(), agent("codex").unwrap());
+        assert!(claude.is_one_shot(&a(&["-p", "hi", "-w", "x"])) && claude.is_one_shot(&a(&["--model", "opus", "--print", "hi"])));
+        assert!(codex.is_one_shot(&a(&["exec", "hi"])) && codex.is_one_shot(&a(&["e", "hi"])));
+        // With a screen: a prompt to start on, and commands that ask or show something.
+        for args in [&["fix the build"][..], &["--resume", "x"], &["auth", "login"], &["attach", "79c1e57a"], &[]] {
+            assert!(!claude.is_one_shot(&a(args)), "{args:?}");
+        }
+        assert!(!codex.is_one_shot(&a(&["--dangerously-bypass-approvals-and-sandbox", "fix the build"])) && !codex.is_one_shot(&a(&["login"])));
+        assert!(!agent("shell").is_some_and(|s| s.is_one_shot(&a(&["-p"]))));
     }
 
     #[test]
