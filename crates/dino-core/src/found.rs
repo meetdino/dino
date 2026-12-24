@@ -105,9 +105,10 @@ pub(crate) fn terminal_and_flags(agent: &dyn Agent, pid: u32) -> (Option<String>
     found
 }
 
-/// The GUI app (or multiplexer) a process lives in, found by walking up its parents.
+/// The GUI app (or multiplexer) a process lives in, found by walking up its parents: not itself,
+/// which may be in a bundle of its own (Claude Code's `claude.app`, 2.1.357).
 pub fn terminal_of(pid: u32) -> Option<String> {
-    let mut p = pid;
+    let mut p = crate::procinfo::parent_of(pid).filter(|&p| p > 1)?;
     for _ in 0..12 {
         // Another user's program (`login`'s) can't be read: passed on the way up.
         let path = crate::procinfo::exe_of(p).unwrap_or_default();
@@ -200,6 +201,12 @@ pub(crate) fn by_hand(agent: &str, pid: u32) -> FoundSession {
         tmux: None,
         unsure: None,
     }
+}
+
+/// Agent `agent` running conversation `conversation` in one of dino's sessions, before its records
+/// say so.
+pub fn running_as(agent: &str, conversation: &str, pid: Option<u32>) -> FoundSession {
+    FoundSession { session_id: conversation.into(), pid, status: Some("starting".into()), ..by_hand(agent, 0) }
 }
 
 /// An agent someone started by hand inside a dino shell: `fg` is the shell's foreground process
@@ -431,6 +438,44 @@ pub fn live() -> Vec<FoundSession> {
     crate::agent::all().into_iter().flat_map(|a| a.running(&procs)).collect()
 }
 
+/// A process running a conversation (see [`runners`]).
+pub struct Runner {
+    pub found: FoundSession,
+    /// It answers and exits (`claude -p`, `codex exec`): nobody types in it.
+    pub headless: bool,
+    /// Its parents, nearest first, up to launchd.
+    pub parents: Vec<u32>,
+}
+
+/// Agent process with arguments `args` has conversations open for others: Codex's shared server
+/// (`codex app-server`, 0.160.1), which runs every terminal's Codex on its home. Each is that
+/// Codex's, found by its own process.
+fn serves(a: &dyn Agent, args: &[String]) -> bool {
+    a.id() == "codex" && a.headless(args) && !a.is_one_shot(args)
+}
+
+/// What runs the conversations in `wanted` (each its agent's id and its own), by the agents' own
+/// records, headless runs and dinod's own agents included. Only of agents whose records say which
+/// process has a conversation open: a guess could have dino stop an agent for nothing.
+pub fn runners(wanted: &HashSet<(String, String)>) -> Vec<Runner> {
+    let asked = |a: &dyn Agent| wanted.iter().any(|(agent, _)| agent == a.id());
+    let agents: Vec<_> = ["claude", "codex"].into_iter().filter_map(crate::agent::agent).filter(|a| asked(*a)).collect();
+    if agents.is_empty() {
+        return vec![];
+    }
+    let procs = crate::procinfo::processes();
+    let kinds = Kinds { procs: &procs, agents: crate::agent::all(), memo: HashMap::new() };
+    let on = |a: &'static dyn Agent| a.running_on(&procs, &|c| wanted.contains(&(a.id().to_string(), c.to_string())));
+    let found = agents.into_iter().flat_map(|a| on(a).into_iter().map(move |f| (a, f)));
+    found
+        .filter_map(|(a, found)| {
+            let pid = found.pid?;
+            let args = args_of(pid);
+            (!serves(a, &args)).then(|| Runner { headless: a.headless(&args), parents: kinds.ancestors(pid), found })
+        })
+        .collect()
+}
+
 /// Why dino can't tell which conversation `agent`'s process `pid` is on, asked now; `None` when it
 /// can, or it isn't running.
 pub fn unsure(agent: &str, pid: u32) -> Option<Unsure> {
@@ -447,6 +492,18 @@ pub fn asking(agent: &str, screen: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dino leaves a conversation another process runs to it: Codex's shared server, which has all
+    /// of them open, taken for one would have dino stop every Codex of its own.
+    #[test]
+    fn codexs_shared_server_runs_no_conversation_of_its_own() {
+        let serves = |agent: &str, args: &[&str]| super::serves(crate::agent::agent(agent).unwrap(), &crate::agent::strings(args));
+        assert!(serves("codex", &["app-server", "--managed-daemon"]) && serves("codex", &["app-server"]));
+        for args in [&[][..], &["resume", "0199"], &["--no-daemon"], &["exec", "resume", "0199", "go on"]] {
+            assert!(!serves("codex", args), "{args:?}");
+        }
+        assert!(!serves("claude", &["-p", "--resume", "x"]) && !serves("claude", &["--input-format", "stream-json"]));
+    }
 
     #[test]
     fn dialogs_waiting_on_the_user() {

@@ -59,6 +59,7 @@ mod peers;
 mod preview;
 mod procs;
 mod providers;
+mod runner;
 mod schedule;
 mod servers;
 mod shell;
@@ -181,6 +182,13 @@ struct Session {
     forked_from: Mutex<Option<ipc::ForkedFrom>>,
     /// A fork dino started whose own conversation isn't saved yet: starting it again forks again.
     fork_pending: AtomicBool,
+    /// Its agent wasn't started, its conversation running elsewhere: it is once that ends.
+    waits: bool,
+    /// The agent that was typed into this shell, to type there again once its conversation, which
+    /// something else runs, is free.
+    typed_next: Mutex<Option<typed::Typed>>,
+    /// What else runs its conversation, as last looked at (see `runner`).
+    elsewhere: Mutex<Option<ipc::RunningElsewhere>>,
     /// Its agent has moved to another conversation, seen then, whose record isn't written yet:
     /// what kind of move it was waits a moment for it (see `fork::follow`).
     moving_to: Mutex<Option<(String, Instant)>>,
@@ -348,6 +356,8 @@ struct Daemon {
     /// Conversations an agent is being started on, until its session is in the list (see
     /// `Starting`): their records stay meanwhile (see `drop_unused`).
     starting: Mutex<HashSet<String>>,
+    /// Programs of dino's being stopped, each with when it started (see `runner::leaving`).
+    leaving: Mutex<Vec<(u32, u64)>>,
     /// Sessions ended for good whose program may still be stopping (see `end`), for `drop_unused`.
     ending: Mutex<Vec<Arc<Session>>>,
     /// Session id → the user's messages waiting for its turn to end (see `peers::deliver`).
@@ -554,6 +564,7 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 servers::watch(&d);
+                runner::watch(&d);
             }
         });
     }
@@ -914,6 +925,7 @@ fn new_daemon(home: PathBuf, proxy: Proxy, launchers: Vec<LauncherInfo>) -> Arc<
         fallback_seen: Mutex::default(),
         costs: cost::Costs::default(),
         moves: Mutex::default(),
+        leaving: Mutex::default(),
         leftovers: Mutex::default(),
         starting: Mutex::default(),
         ending: Mutex::default(),
@@ -2087,27 +2099,29 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     };
     // Ended before dinod stopped: it comes back as it was, not running, until resumed.
     let ended = restore.as_ref().filter(|r| r.ended);
-    // One conversation, one agent: never a second process on one another session runs.
-    if let (Some(c), None) = (&agent_session, ended)
-        && let Some(other) = holder(d, c, Some(&id)).filter(|o| !o.pane.is_exited())
-    {
-        anyhow::bail!("its conversation is running in {} already", other.name);
-    }
     // Its program still running, handed over by the dinod before this one (see `handover`): its
     // terminal is taken over as it is, and nothing is started.
     let handed = restore.as_ref().filter(|r| !r.ended).and_then(|r| handover::take(&r.id));
+    // One conversation, one agent: with another process on it, this one's isn't started. It comes
+    // up as one that ended does, and starts once that one has (see `runner`).
+    let elsewhere = match &agent_session {
+        Some(c) if ended.is_none() && handed.is_none() && host.is_none() => runner::elsewhere(d, &l.agent_id, c, &id).map(|e| ipc::RunningElsewhere { then_here: true, ..e }),
+        _ => None,
+    };
+    let waits = elsewhere.is_some();
+    let idle = ended.or(restore.as_ref().filter(|_| waits));
     // Something typed into it and not sent, as the dinod before saw.
     let draft = handed.as_ref().is_some_and(|(t, ..)| t.draft);
     // Not started here, but its conversation is still read: where its Claude keeps it.
-    if let Some(r) = restore.as_ref().filter(|r| host.is_none() && (r.ended || handed.is_some())) {
+    if let Some(r) = restore.as_ref().filter(|_| host.is_none() && (idle.is_some() || handed.is_some())) {
         session_claude_config(&repo_env(&settings, Path::new(&r.cwd)), &r.account);
     }
     // An agent that takes no first message on its command line (Kimi Code, Amp) gets it typed in,
     // once it's ready for one.
-    let typed_prompt = prompt.clone().filter(|p| ended.is_none() && prompt_args(&l.agent_id, p.clone()).is_empty());
+    let typed_prompt = prompt.clone().filter(|p| idle.is_none() && prompt_args(&l.agent_id, p.clone()).is_empty());
     let (spec, cwd, server, reach) = match (&handed, &host) {
         (Some((t, ..)), _) => (None, t.cwd.clone(), t.server.clone(), t.reach.clone()),
-        _ if ended.is_some() => (None, PathBuf::from(ended.map(|r| r.cwd.clone()).unwrap_or_default()), None, vec![]),
+        _ if idle.is_some() => (None, PathBuf::from(idle.map(|r| r.cwd.clone()).unwrap_or_default()), None, vec![]),
         (_, Some(host)) => {
             let folder = cwd.filter(|c| !c.is_empty()).or_else(|| settings.ssh.get(host).map(|h| h.folder.clone())).filter(|f| !f.is_empty());
             let folder = folder.unwrap_or_else(|| "~".into());
@@ -2174,6 +2188,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
             tests::away_from_your_home(&spec.env);
             Pane::spawn(spec, cols.max(20), rows.max(5), tap)?
         }
+        (None, None) if waits => Pane::ended(&last_screen(d, &id), cols.max(20), rows.max(5), None),
         (None, None) => Pane::ended(&load_screen(&d.home, &id), cols.max(20), rows.max(5), ended.and_then(|r| r.exit_code)),
     };
     // Resumed after dinod stopped or crashed: what its pane showed then, above the agent's resume.
@@ -2255,6 +2270,9 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         account: restore.as_ref().map(|r| r.account.clone()).unwrap_or_default(),
         forked_from: Mutex::new(restore.as_ref().and_then(|r| r.forked_from.clone())),
         fork_pending: AtomicBool::new(restore.as_ref().is_some_and(|r| r.fork_pending)),
+        waits,
+        typed_next: Mutex::default(),
+        elsewhere: Mutex::new(elsewhere),
         moving_to: Mutex::default(),
         looked_unused: AtomicBool::new(false),
         draft: Mutex::new(peers::Draft::carried(draft)),
@@ -2752,6 +2770,9 @@ fn ended_note(d: &Daemon, s: &Arc<Session>) -> Vec<u8> {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let label = d.launcher(&s.launcher).map_or_else(|| s.launcher.clone(), |l| l.label);
+    if let Some(e) = s.elsewhere.lock().unwrap().as_ref().filter(|_| s.waits) {
+        return format!("{label} runs this conversation {} · it goes on here when that ends", e.place()).into_bytes();
+    }
     let what = match s.pane.exit_code() {
         Some(c) if c != 0 => format!("{label} exited with code {c}"),
         _ => format!("{label} ended"),
@@ -3265,6 +3286,7 @@ fn state(d: &Daemon) -> Response {
             let local_url = s.local_url.lock().unwrap().clone();
             let messaged_by = s.messaged_by.lock().unwrap().clone();
             let conversation = s.agent_session.lock().unwrap().clone();
+            let running_elsewhere = s.elsewhere.lock().unwrap().clone();
             let peer_name = peer_name_of(s);
             let network_address = network::conversation(s).and_then(|c| d.network.of(&s.id, &c));
             let shell_cwd = s.pane.shared.cwd.lock().unwrap().clone();
@@ -3311,6 +3333,7 @@ fn state(d: &Daemon) -> Response {
                 tasks,
                 inside,
                 conversation,
+                running_elsewhere,
                 peer_name,
                 network_address,
                 running,
@@ -3559,6 +3582,19 @@ fn save_live_screens(d: &Daemon, all: bool) {
     }
 }
 
+/// `s`'s screen as it is, kept for the session about to take its place to show above its own.
+fn keep_screen(d: &Daemon, s: &Session) {
+    let dir = live_screens_dir(&d.home);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = write_private(&dir.join(&s.id), &s.pane.replay(LIVE_HISTORY));
+}
+
+/// What session `id` last showed: running, else once it had ended.
+fn last_screen(d: &Daemon, id: &str) -> Vec<u8> {
+    let live = std::fs::read(live_screens_dir(&d.home).join(id)).ok().filter(|b| !b.is_empty());
+    live.map_or_else(|| load_screen(&d.home, id), |b| without_restart_marks(&b))
+}
+
 /// Write `bytes` to `path`, readable by this user only (prompts, paths and names are in dinod's
 /// files): to `<path>.tmp` first, then renamed over it, so a reader never sees half of it.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -3661,7 +3697,8 @@ fn snapshot(d: &Daemon, s: &Session) -> SavedSession {
         label,
         pinned: s.pinned.load(Ordering::Relaxed),
         host: s.host.clone(),
-        ended: s.pane.is_exited(),
+        // Its conversation running elsewhere, it's as one running: the next dinod goes on with it.
+        ended: s.pane.is_exited() && !s.waits,
         exit_code: s.pane.exit_code(),
         route: s.route.clone(),
         instead_of: s.instead_of.clone(),
@@ -3715,6 +3752,7 @@ fn restart_with(d: &Daemon, id: &str, change: impl FnOnce(&mut SavedSession)) ->
     s.replaced.store(true, Ordering::Relaxed);
     // Dropping the subscribers ends each client's stream without the exit the dying agent would send.
     s.subscribers.lock().unwrap().clear();
+    runner::leaving(d, s.pane.pid().filter(|_| !s.pane.is_exited()));
     s.pane.kill();
     // The builds its agent left in the background: the one taking its place can't see them.
     if s.host.is_none() {
@@ -3770,7 +3808,11 @@ fn restore(d: &Daemon, saved: Vec<SavedSession>) {
     // (Not of those handed over by the dinod before: the proxy's count of them came along.)
     let resumed = saved.iter().filter(|s| !handover::has(&s.id));
     stats::read_ahead(&resumed.map(|s| (s.id.clone(), s.started_at, s.typed.as_ref().and_then(|t| t.conversation.clone()).or_else(|| s.agent_session.clone()))).collect::<Vec<_>>());
-    for mut s in saved {
+    // Shells whose agent was typed there first: one of dino's sessions on the same conversation
+    // leaves it to them. Then in the order they were in.
+    let order: HashMap<String, usize> = saved.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+    let (typed, rest): (Vec<_>, Vec<_>) = saved.into_iter().partition(|s| s.typed.is_some());
+    for mut s in typed.into_iter().chain(rest) {
         // A run that answers one prompt was given it as it started, and would only fail without:
         // cut short, it comes back ended, to open on its conversation.
         let one_shot = d.launcher(&s.launcher).and_then(|l| agent(&l.agent_id)).is_some_and(|a| a.is_one_shot(&s.args));
@@ -3779,6 +3821,7 @@ fn restore(d: &Daemon, saved: Vec<SavedSession>) {
             eprintln!("restore {} ({}): {e}", s.id, s.name);
         }
     }
+    d.sessions.lock().unwrap().sort_by_key(|s| order.get(&s.id).copied().unwrap_or(usize::MAX));
     stats::done();
 }
 
@@ -3840,15 +3883,17 @@ fn home() -> PathBuf {
 fn discover(d: &Daemon, cloud: bool, running_only: bool, limit: Option<usize>, query: &str, hidden: bool, said: &HashMap<String, Said>) -> (Vec<FoundSession>, bool, usize) {
     let sessions = d.sessions.lock().unwrap().clone();
     let inside: Vec<FoundSession> = sessions.iter().filter_map(|s| s.inside.lock().unwrap().found.clone()).collect();
-    // dino's own conversations, live or archived, are listed as dino sessions already.
+    // The conversations of dino's sessions are listed as those, wherever they run (see `runner`).
     let mut ours: Vec<String> = sessions.iter().filter_map(|s| s.agent_session.lock().unwrap().clone()).collect();
+    let shown_here = ours.clone();
+    // Of an archived one's nothing is in the list: it's found when something runs it.
     ours.extend(d.archived.lock().unwrap().iter().filter_map(|a| a.saved.agent_session.clone()));
     ours.extend(inside.iter().map(|f| f.session_id.clone()).filter(|id| !id.is_empty()));
     let in_shell = |f: &FoundSession| f.pid.is_some() && inside.iter().any(|i| i.pid == f.pid);
     // Its own sessions' processes (and anything this dinod runs) are its own, wherever they run.
     let mut roots: Vec<u32> = sessions.iter().filter_map(|s| s.pane.pid()).collect();
     roots.push(std::process::id());
-    let mut running = found::scan(&roots, &|f| (!f.session_id.is_empty() && ours.contains(&f.session_id)) || in_shell(f));
+    let mut running = found::scan(&roots, &|f| (!f.session_id.is_empty() && shown_here.contains(&f.session_id)) || in_shell(f));
     // Agents in tmux panes: which pane, and whether they're asking.
     tmux::place(&mut running);
     let hid = hidden::load(&d.home);
@@ -4360,6 +4405,7 @@ fn end(d: &Daemon, s: &Arc<Session>) {
     if let Some(v) = view {
         tmux::detach(&v);
     }
+    runner::leaving(d, s.pane.pid().filter(|_| !s.pane.is_exited()));
     s.pane.kill();
     // What it started outside its terminal, too.
     if s.host.is_none() {
@@ -5774,8 +5820,6 @@ mod tests {
         assert!(dino_core::account_store::load().kept.is_empty());
     }
 
-    /// dino never runs two processes on one conversation: a second start of it is refused, an
-    /// ended one won't resume while another runs it, and sessions saved on one become one.
     /// The app's state, asked for four times a second, and the save loop's snapshot take a
     /// session's locks at once: in two orders, they waited on each other for good (dinod hung).
     #[test]
@@ -5803,12 +5847,20 @@ mod tests {
         threads.into_iter().for_each(|t| t.join().unwrap());
     }
 
+    /// dino never runs two processes on one conversation: a second start of it waits for the first
+    /// to end, an ended one won't resume while another runs it, and sessions saved on one become one.
     #[test]
     fn a_conversation_runs_in_one_session() {
         let d = shell_daemon();
         let first = spawn(&d, Launch { restore: Some(saved_on("9001", "conv-a", 1)), ..Launch::new("shell", vec![], None) }).unwrap();
-        let e = spawn(&d, Launch { restore: Some(saved_on("9002", "conv-a", 2)), ..Launch::new("shell", vec![], None) }).err().unwrap();
-        assert!(e.to_string().contains("running in s9001 already"), "{e}");
+        // It comes up waiting for the other, and is saved to go on once that has ended.
+        let second = spawn(&d, Launch { restore: Some(saved_on("9002", "conv-a", 2)), ..Launch::new("shell", vec![], None) }).unwrap();
+        let waiting = session(&d, &second);
+        assert!(waiting.waits && waiting.pane.is_exited());
+        let there = waiting.elsewhere.lock().unwrap().clone().unwrap();
+        assert_eq!((there.session.as_deref(), there.then_here), (Some("9001"), true));
+        assert!(!snapshot(&d, &waiting).ended);
+        kill(&d, &second);
         assert_eq!(holder(&d, "conv-a", None).map(|h| h.id.clone()).as_deref(), Some("9001"));
         assert!(holder(&d, "conv-a", Some("9001")).is_none());
         // One saved as ended comes back ended, and can't resume while the other runs.

@@ -64,6 +64,8 @@ struct SessionInfo: Codable, Identifiable, Equatable {
     var inside: FoundSession?
     /// The agent's own conversation id: one conversation is one row.
     var conversation: String?
+    /// Another process runs its conversation; nil while none does, and from an older dinod.
+    var running_elsewhere: RunningElsewhere?
     /// The name its agent answers to when another session of that agent messages it (Claude
     /// Code's `SendMessage`), while it runs on this Mac; nil for agents that have none.
     var peer_name: String?
@@ -599,6 +601,42 @@ struct FoundSession: Codable, Identifiable, Equatable {
     var agentName: String { AgentNames.of(agent) }
     /// The agent, whether or not it ran on the free tier ("kimi-free" is Kimi).
     var baseAgent: String { agent.hasSuffix("-free") ? String(agent.dropLast(5)) : agent }
+}
+
+/// What runs a session's conversation when the session itself doesn't, or besides it: the user's
+/// agent in another terminal or a dino shell, or a headless one.
+struct RunningElsewhere: Codable, Equatable {
+    /// The process, as `adopt` takes it (its fields are this object's own).
+    var by: FoundSession
+    var headless: Bool
+    /// The dino session it runs in, when it's one.
+    var session: String?
+    /// dino starts the conversation here again once that process ends.
+    var then_here: Bool
+
+    private enum Keys: String, CodingKey { case headless, session, then_here }
+
+    init(from decoder: Decoder) throws {
+        by = try FoundSession(from: decoder)
+        let c = try decoder.container(keyedBy: Keys.self)
+        headless = try c.decodeIfPresent(Bool.self, forKey: .headless) ?? false
+        session = try c.decodeIfPresent(String.self, forKey: .session)
+        then_here = try c.decodeIfPresent(Bool.self, forKey: .then_here) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try by.encode(to: encoder)
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encode(headless, forKey: .headless)
+        try c.encodeIfPresent(session, forKey: .session)
+        try c.encode(then_here, forKey: .then_here)
+    }
+
+    /// "Runs in iTerm2 (process 123), then here".
+    var line: String {
+        let place = session.map { "in dino session \($0)" } ?? (headless ? "without a terminal" : by.terminal.map { "in \($0)" } ?? "outside dino")
+        return "Runs \(place)" + (by.pid.map { " (process \($0))" } ?? "") + (then_here ? ", then here" : "")
+    }
 }
 
 /// What each agent dino can continue is called, short ("Copilot"), by its id; free-tier ones

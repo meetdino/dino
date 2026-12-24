@@ -85,6 +85,8 @@ struct RowFacts: Equatable {
         /// "sonnet-5-5", or "tier → model".
         var model: String?
         var needs: String?
+        /// Where its conversation runs instead of here.
+        var elsewhere: String?
         var waitingOn: String?
         var serving: String?
         /// A shell's folder when it isn't where the row is filed.
@@ -126,6 +128,7 @@ struct RowFacts: Equatable {
         var lines: [String] = []
         lines.append([i.agent, i.model, Self.state(i)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
         if let needs = i.needs { lines.append("Asks: \(needs)") }
+        if let e = i.elsewhere { lines.append(e) }
         var place: [String] = []
         if let p = i.project { place.append("In \(p)") }
         if let b = i.branch { place.append("Branch \(b)") }
@@ -377,6 +380,7 @@ extension DinoModel {
         input.pinned = s.pinned == true
         input.using = UsingDisplay.shown ? s.usingSentence : nil
         input.project = place?.name
+        input.elsewhere = s.running_elsewhere?.line
         return RowFacts(input)
     }
 

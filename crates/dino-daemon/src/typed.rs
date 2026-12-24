@@ -23,7 +23,7 @@ use dino_core::controls::{self, Controls};
 use dino_core::found::{FoundSession, Source};
 use dino_core::settings::Settings;
 
-use super::{Daemon, Session, conversation_of, keeps_terminal, mode, save, send_input, stop};
+use super::{Daemon, Session, conversation_of, keeps_terminal, mode, runner, save, send_input, stop};
 
 /// An agent typed into a shell, as kept: what it takes to start it there again.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -120,6 +120,9 @@ impl Session {
 /// and the controls it runs with now. Reads its screen (see `mode::current`): never call it
 /// holding a lock of `s`'s.
 pub(crate) fn saved(d: &Daemon, s: &Session) -> Option<Typed> {
+    if let Some(t) = s.typed_next.lock().unwrap().clone() {
+        return Some(t);
+    }
     let f = s.typed()?;
     if s.pane.is_exited() || s.host.is_some() {
         return None;
@@ -220,6 +223,18 @@ pub(crate) fn resume(d: &Daemon, s: &Arc<Session>, t: Typed) {
         return;
     }
     let Some(line) = command_line(d, &t) else { return };
+    if let Some(e) = t.conversation.as_deref().and_then(|c| runner::elsewhere(d, &t.agent, c, &s.id)) {
+        // One of dino's sessions has it: it's that one's. Else it's typed here once it's free.
+        let ours = e.session.is_some();
+        let then = if ours { "" } else { "; dino starts it again here when that ends" };
+        s.pane.feed(format!("\x1b[2m-- the conversation {} had here runs {}{then} --\x1b[0m\r\n", t.agent, e.place()).as_bytes());
+        eprintln!("{} dinod: session {}: {} isn't started again in its shell: its conversation runs {}", super::stamp(), s.id, t.agent, e.place());
+        if !ours {
+            *s.agent_session.lock().unwrap() = t.conversation.clone();
+            *s.typed_next.lock().unwrap() = Some(t);
+        }
+        return;
+    }
     *s.agent_session.lock().unwrap() = t.conversation.clone();
     if followed(&Settings::load(), &s.id) {
         hold(d, s, &t, None);
@@ -306,6 +321,10 @@ pub(crate) fn left(d: &Daemon, s: &Session) {
 /// quota probe, rate limited) isn't taken for a failed turn.
 pub(crate) fn seen(d: &Daemon, s: &Session, f: &FoundSession) {
     let Some(pid) = f.pid else { return };
+    // Another agent was typed there meanwhile: the shell's is that one now.
+    if s.typed_next.lock().unwrap().take().is_some() {
+        *s.agent_session.lock().unwrap() = None;
+    }
     if !d.proxy.stats.session(&s.id).hooked && hooked_here(s, pid) {
         d.proxy.stats.reports_turns(&s.id);
     }

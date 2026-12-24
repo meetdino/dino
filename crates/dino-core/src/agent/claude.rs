@@ -486,6 +486,11 @@ impl Agent for Claude {
     /// Claude Code writes `~/.claude/sessions/<pid>.json` for every live process, in the config
     /// folder it runs with: those dino knows of.
     fn running(&self, procs: &crate::procinfo::Procs) -> Vec<FoundSession> {
+        self.running_on(procs, &|_| true)
+    }
+
+    // Only the session files are read for the rest: a title is looked for in its transcript.
+    fn running_on(&self, procs: &crate::procinfo::Procs, wanted: &dyn Fn(&str) -> bool) -> Vec<FoundSession> {
         let mut out = vec![];
         let files = claude_config::homes().into_iter().flat_map(|c| std::fs::read_dir(c.join("sessions")).into_iter().flatten().flatten());
         for e in files {
@@ -496,7 +501,7 @@ impl Agent for Claude {
             let Some(v) = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
             let (Some(pid), Some(sid)) = (v["pid"].as_u64(), v["sessionId"].as_str()) else { continue };
             let pid = pid as u32;
-            if v["kind"].as_str().is_some_and(|k| k != "interactive") || !found::started_before(procs.get(&pid), &v["startedAt"]) {
+            if !wanted(sid) || v["kind"].as_str().is_some_and(|k| k != "interactive") || !found::started_before(procs.get(&pid), &v["startedAt"]) {
                 continue;
             }
             let title = history::claude_title(sid).or_else(|| v["name"].as_str().map(String::from)).unwrap_or_else(|| "Claude Code session".into());

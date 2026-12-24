@@ -734,6 +734,7 @@ final class DinoModel: ObservableObject {
     }
 
     func status(of s: SessionInfo) -> SessionStatus {
+        if s.exited, let e = s.running_elsewhere { return e.by.status == "busy" ? .working : .idle }
         if s.exited { return (s.exit_code ?? 0) == 0 ? .ended : .exited }
         if attention.contains(s.id) || s.needs != nil { return .needsYou }
         // An agent run by hand in a shell says whether it's busy, unless its hooks report to dino

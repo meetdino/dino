@@ -236,6 +236,23 @@ final class AgentCronTests: XCTestCase {
     }
 }
 
+/// A session whose conversation another process runs: where, read as dinod sends it (the
+/// process's fields are the object's own), and written back the same.
+final class RunningElsewhereTests: XCTestCase {
+    func testWhereItRunsIsReadAndSaid() throws {
+        let there: [String: Any] = [
+            "source": "running", "agent": "claude", "session_id": "0b5c-uuid", "title": "Faster CI", "updated_at": 1, "pid": 123,
+            "status": "busy", "terminal": "iTerm2", "args": [], "then_here": true, "headless": false,
+        ]
+        let s = session("7", "Faster CI", ["exited": true, "running_elsewhere": there])
+        XCTAssertEqual(s.running_elsewhere?.by.pid, 123)
+        XCTAssertEqual(s.running_elsewhere?.line, "Runs in iTerm2 (process 123), then here")
+        XCTAssertEqual(try JSONDecoder().decode(SessionInfo.self, from: JSONEncoder().encode(s)), s)
+        let headless = session("7", "Faster CI", ["running_elsewhere": there.merging(["headless": true, "then_here": false]) { $1 }])
+        XCTAssertEqual(headless.running_elsewhere?.line, "Runs without a terminal (process 123)")
+    }
+}
+
 /// A session row's Copy items: dino's id always, the agent's conversation and messaging name only
 /// when dinod knows them, each copied as plain text.
 final class SessionCopyTests: XCTestCase {

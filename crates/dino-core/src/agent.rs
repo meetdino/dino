@@ -433,6 +433,10 @@ pub trait Agent: Sync {
     /// Its sessions running anywhere on this Mac, among `procs` (every process, listed once for
     /// all agents: see `found::scan`, which picks those a person could take over).
     fn running(&self, procs: &crate::procinfo::Procs) -> Vec<FoundSession>;
+    /// Those of them on a conversation `wanted` says.
+    fn running_on(&self, procs: &crate::procinfo::Procs, wanted: &dyn Fn(&str) -> bool) -> Vec<FoundSession> {
+        self.running(procs).into_iter().filter(|f| wanted(&f.session_id)).collect()
+    }
     /// It, if process `pid` (`comm`, arguments from `args`) is it, run by hand in a dino shell.
     fn inside(&self, pid: u32, comm: &str, args: &dyn Fn() -> Vec<String>) -> Option<FoundSession>;
     /// Whether `comm` may be it, so its arguments are worth reading.

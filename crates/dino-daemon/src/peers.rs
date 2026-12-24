@@ -88,7 +88,7 @@ pub(crate) fn read(d: &Daemon, id: &str, lines: Option<u32>) -> anyhow::Result<S
 /// One word or phrase for where a session is at, as agents are told.
 pub(crate) fn status(d: &Daemon, s: &Session) -> String {
     if s.pane.is_exited() {
-        return "exited".into();
+        return s.elsewhere.lock().unwrap().as_ref().map_or("exited".into(), |e| format!("not here: its conversation runs {}", e.place()));
     }
     match stats(d, s).activity {
         Some(Activity::NeedsPermission(what)) => format!("waiting on the user ({what})"),

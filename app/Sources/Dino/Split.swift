@@ -476,7 +476,10 @@ struct SessionMenu: View {
             Button("Stop Server \(server.where_)") { model.stopServer(session.id, server) }
                 .help(server.command)
         }
-        if session.exited {
+        if let e = session.running_elsewhere, !e.headless, session.exited {
+            Button("Continue Here Now") { model.adopt(e.by) }
+                .help("Stops it there once its turn is over, and goes on here")
+        } else if session.exited, session.running_elsewhere?.then_here != true {
             Button(session.agent_id == "shell" ? "Restart" : "Resume") { model.resume(session.id) }
         }
         // The sessions it's linked to (the row's tooltip says how): the one it was forked from,

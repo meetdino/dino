@@ -201,7 +201,8 @@ fn list(d: &Daemon) -> Vec<ipc::ArchivedInfo> {
 fn unarchive(d: &Daemon, id: &str) -> anyhow::Result<String> {
     let a = d.archived.lock().unwrap().iter().find(|a| a.saved.id == id).cloned().ok_or_else(|| anyhow::anyhow!("nothing archived as {id}"))?;
     // Its conversation is a session's again (continued since): that one, not a second.
-    if let Some(h) = a.saved.agent_session.as_deref().and_then(|c| super::holder(d, c, None)) {
+    let conversation = a.saved.agent_session.as_deref().or_else(|| a.saved.typed.as_ref()?.conversation.as_deref());
+    if let Some(h) = conversation.and_then(|c| super::holder(d, c, None)) {
         if h.pane.is_exited() {
             super::resume(d, &h.id)?;
         }

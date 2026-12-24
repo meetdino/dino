@@ -1272,6 +1272,10 @@ pub struct SessionInfo {
     /// The agent's own conversation id, when dino knows it: one conversation is one session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
+    /// Another process runs its conversation: the user's, in another terminal or another of
+    /// dino's shells, or a headless one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_elsewhere: Option<RunningElsewhere>,
     /// The name its agent answers to when another session of that agent messages it (Claude
     /// Code's `SendMessage`), while it runs on this Mac; `None` for agents that have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1389,6 +1393,36 @@ pub struct ForkedFrom {
     pub name: String,
     /// Its conversation, the one forked.
     pub conversation: String,
+}
+
+/// What runs a session's conversation when the session itself doesn't, or besides it.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct RunningElsewhere {
+    /// The process: what `Adopt` takes, to stop it and continue here now.
+    #[serde(flatten)]
+    pub by: crate::found::FoundSession,
+    /// It answers and exits (`claude -p`): there's no terminal to type to it in.
+    #[serde(default)]
+    pub headless: bool,
+    /// The dino session it runs in, when it's one (typed into a shell).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// dino starts the conversation here again once that process ends.
+    #[serde(default)]
+    pub then_here: bool,
+}
+
+impl RunningElsewhere {
+    /// Where, for people: "in iTerm2 (process 123)".
+    pub fn place(&self) -> String {
+        let pid = self.by.pid.map(|p| format!(" (process {p})")).unwrap_or_default();
+        match (&self.session, &self.by.terminal) {
+            (Some(id), _) => format!("in dino session {id}{pid}"),
+            _ if self.headless => format!("without a terminal{pid}"),
+            (None, Some(t)) => format!("in {t}{pid}"),
+            (None, None) => format!("outside dino{pid}"),
+        }
+    }
 }
 
 /// A session on a fallback route, and why.
