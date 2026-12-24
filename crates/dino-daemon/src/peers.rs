@@ -13,7 +13,7 @@ use dino_core::ipc::{self, LauncherInfo};
 use dino_proxy::Activity;
 
 use crate::schedule::check_trust;
-use crate::{Daemon, Launch, Session, idle, save, send_input, spawn, spawn_in_worktree, stats, work_dir};
+use crate::{Daemon, Launch, Session, idle, killed, save, send_input, spawn, spawn_in_worktree, stats, work_dir};
 
 /// Screen lines `read_session` gives by default, and at most.
 const SCREEN_LINES: u32 = 60;
@@ -123,7 +123,7 @@ fn called(s: &Session) -> String {
 /// Whether session `s` takes a message from the user (`user`) or another session's agent at all.
 fn check(d: &Daemon, s: &Session, text: &str, user: bool) -> anyhow::Result<()> {
     anyhow::ensure!(!text.trim().is_empty(), "the message is empty");
-    anyhow::ensure!(!s.pane.is_exited() || s.waits, "{} has exited", called(s));
+    anyhow::ensure!(!s.pane.is_exited() || s.waits || killed::comes_back(d, s), "{} has exited", called(s));
     // Its mode as dino started it, and as the agent says it is now (Claude's Shift+Tab).
     let now = super::mode::now(s, d.proxy.stats.session(&s.id).agent_mode.as_deref());
     check_messageable(&called(s), &s.agent_id, &[s.controls.mode.as_deref(), now.as_deref()], user)
@@ -136,6 +136,13 @@ fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     let busy = |why: String| Some(NotReady::Busy(why));
     if let Some(e) = s.elsewhere.lock().unwrap().as_ref().filter(|_| s.waits) {
         return busy(format!("{}'s conversation runs {}", called(s), e.place));
+    }
+    if s.pane.is_exited() {
+        return busy(format!("{} is starting again", called(s)));
+    }
+    // Quiet as it starts, too: what's typed before it reads keys is lost.
+    if !s.pane.reads_keys() {
+        return busy(format!("{} is starting", called(s)));
     }
     // A question on its screen too (Claude's folder trust, its bypass warning, Codex's
     // approvals): Enter would answer it with its default.
@@ -305,7 +312,7 @@ pub(crate) fn deliver(d: &Daemon) {
     let sessions = d.sessions.lock().unwrap().clone();
     let mut changed = false;
     for (id, q) in queues.iter_mut().filter(|(_, q)| !q.items.is_empty()) {
-        let Some(s) = sessions.iter().find(|s| &s.id == id).filter(|s| !s.pane.is_exited() || s.waits || s.replaced.load(Ordering::Relaxed)) else {
+        let Some(s) = sessions.iter().find(|s| &s.id == id).filter(|s| !s.pane.is_exited() || s.waits || s.replaced.load(Ordering::Relaxed) || killed::comes_back(d, s)) else {
             q.items.clear();
             changed = true;
             continue;
@@ -720,6 +727,43 @@ pub(crate) fn queued_result(r: anyhow::Result<Option<(ipc::Queued, String)>>) ->
     }
 }
 
+/// Whether the user pressed something in `keys`, what an attached terminal sent: not only what it
+/// says by itself (answers to the program's queries, focus, the mouse).
+pub(crate) fn by_hand(keys: &[u8]) -> bool {
+    let mut i = 0;
+    while i < keys.len() {
+        if keys[i] != 0x1b {
+            return true;
+        }
+        match keys.get(i + 1) {
+            Some(b'[') => {
+                let from = i + 2;
+                let Some(end) = keys[from..].iter().position(|c| (0x40..=0x7e).contains(c)).map(|p| from + p) else { return false };
+                // Moves, function keys and Shift+Tab; a key as the kitty protocol says it, whose
+                // answers have a `?`.
+                let key = match keys[end] {
+                    b'A' | b'B' | b'C' | b'D' | b'F' | b'H' | b'P' | b'Q' | b'S' | b'Z' | b'~' => true,
+                    b'u' => keys.get(from) != Some(&b'?'),
+                    _ => false,
+                };
+                if key {
+                    return true;
+                }
+                // An X10 mouse report: three bytes of its own follow.
+                i = end + if keys[end] == b'M' && end == from { 4 } else { 1 };
+            }
+            // A string it answers with, to BEL or ESC \.
+            Some(b']' | b'P' | b'_' | b'^') => {
+                let rest = &keys[i + 2..];
+                let Some(end) = (0..rest.len()).find(|&j| rest[j] == 0x07 || (rest[j] == 0x1b && rest.get(j + 1) == Some(&b'\\'))) else { return false };
+                i += 2 + end + if rest[end] == 0x07 { 1 } else { 2 };
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Keys a client typed into `s`. Those answering a question on its screen aren't left in its
 /// input: they're no draft.
 pub(crate) fn keys(d: &Daemon, s: &Session, keys: &[u8]) {
@@ -764,6 +808,19 @@ pub(crate) fn ipc_result(r: anyhow::Result<()>) -> ipc::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_terminal_says_by_itself_isnt_the_user_typing() {
+        // What a program asks as it starts: device attributes, the cursor's place, a mode, the
+        // kitty keyboard flags, the background color, the terminal's name; focus and the mouse.
+        for said in ["\x1b[?62;22c", "\x1b[24;80R", "\x1b[?2026;2$y", "\x1b[?1u", "\x1b]11;rgb:1616/1616/1a1a\x07", "\x1bP>|ghostty 1.2\x1b\\", "\x1b[I", "\x1b[O", "\x1b[<35;10;5M", "\x1b[M #!"] {
+            assert!(!by_hand(said.as_bytes()), "{said:?}");
+        }
+        assert!(!by_hand(b"\x1b[?62;22c\x1b]11;rgb:0/0/0\x1b\\\x1b[I"), "several at once");
+        for key in ["a", "\r", "\x03", "\x1b", "\x1b[A", "\x1bOA", "\x1b[97u", "\x1b[3~", "\x1bb", "\x1b[200~pasted\x1b[201~", "\x1b[Ihello"] {
+            assert!(by_hand(key.as_bytes()), "{key:?}");
+        }
+    }
 
     #[test]
     fn only_agents_that_still_ask_can_be_messaged() {

@@ -64,6 +64,9 @@ struct SessionInfo: Codable, Identifiable, Equatable {
     var inside: FoundSession?
     /// The agent's own conversation id: one conversation is one row.
     var conversation: String?
+    /// Its agent died with nobody asking it to, and dino started it again: how and when it died,
+    /// until you type in it. Nil from an older dinod.
+    var came_back: String?
     /// Another process runs its conversation; nil while none does, and from an older dinod.
     var running_elsewhere: RunningElsewhere?
     /// The name its agent answers to when another session of that agent messages it (Claude

@@ -91,6 +91,24 @@ fn stop_session(session: u32) {
     }
 }
 
+/// Wait for this process's child `pid` to end: its exit code, or 128 and the signal that ended it,
+/// as a shell says it.
+fn exit_code_of(pid: u32) -> u32 {
+    let mut status = 0;
+    loop {
+        // SAFETY: `status` is ours; `pid` is this process's child.
+        let got = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        if got == pid as libc::pid_t {
+            return if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) as u32 } else { 128 + libc::WTERMSIG(status) as u32 };
+        }
+        // Not this process's to wait for: it ended as it was handed over, and the dinod before took
+        // how. Not known isn't a clean exit (0, the user quit it).
+        if got < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return 1;
+        }
+    }
+}
+
 const DEFAULT_FG: Rgb = Rgb { r: 0xd8, g: 0xd8, b: 0xd8 };
 const DEFAULT_BG: Rgb = Rgb { r: 0x16, g: 0x16, b: 0x1a };
 
@@ -164,8 +182,9 @@ pub struct Shared {
     /// Total bells rung, for observers that poll.
     pub bells: AtomicU64,
     pub exited: AtomicBool,
-    /// The program's exit code, once it has exited (a signal counts as 1).
+    /// The program's exit code, once it has exited (128 and the signal that ended it, as a shell says it).
     pub exit_code: Mutex<Option<u32>>,
+    stopped: AtomicBool,
     pub title: Mutex<Option<String>>,
     /// Answer the app's terminal queries (cursor position, colors). Turn off while a real
     /// terminal downstream receives the same bytes, or the app gets two answers.
@@ -506,6 +525,7 @@ impl Pane {
             bells: AtomicU64::new(0),
             exited: AtomicBool::new(false),
             exit_code: Mutex::new(None),
+            stopped: AtomicBool::new(false),
             title: Mutex::new(None),
             answer_queries: AtomicBool::new(answer_queries),
             transport: OnceLock::new(),
@@ -560,7 +580,11 @@ impl Pane {
         let fd = pair.master.as_raw_fd();
         let transport = PtyTransport { writer: Mutex::new(pair.master.take_writer()?), master: Mutex::new(pair.master), fd };
         let _ = pane.shared.transport.set(transport);
-        pane.run(reader, fd, move || child.wait().map_or(1, |s| s.exit_code()), tap)?;
+        let wait = move || match child.process_id() {
+            Some(pid) => exit_code_of(pid),
+            None => child.wait().map_or(1, |s| s.exit_code()),
+        };
+        pane.run(reader, fd, wait, tap)?;
         Ok(pane)
     }
 
@@ -589,22 +613,8 @@ impl Pane {
         let _ = pane.shared.transport.set(transport);
         // A password prompt it is showing is one still (the terminal says, not the screen).
         pane.look_for_password();
-        let wait = move || {
-            let mut status = 0;
-            // SAFETY: `status` is ours; `pid` is this process's child (it kept its pid).
-            loop {
-                let got = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-                if got == pid as libc::pid_t {
-                    return if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) as u32 } else { 1 };
-                }
-                // Not this process's to wait for: it ended as it was handed over, and the dinod
-                // before took how. Not known isn't a clean exit (0, the user quit it).
-                if got < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                    return 1;
-                }
-            }
-        };
-        pane.run(reader, fd, wait, tap)
+        // It kept its pid, and is this process's child still.
+        pane.run(reader, fd, move || exit_code_of(pid), tap)
     }
 
     /// The master of its PTY, for handing the terminal to the dino that replaces this process.
@@ -879,12 +889,18 @@ impl Pane {
     /// `HANGUP_GRACE` for what's still there, SIGKILL after `TERM_GRACE`. A program that ignores
     /// the first two (Pi does) still ends. Join the handle to wait for it (dinod exiting).
     pub fn kill(&self) -> Option<std::thread::JoinHandle<()>> {
+        self.shared.stopped.store(true, Ordering::Relaxed);
         let mut killer = self.killer.lock().unwrap().take()?;
         let Some(session) = self.pid() else {
             let _ = killer.kill();
             return None;
         };
         std::thread::Builder::new().name("pty-stop".into()).spawn(move || stop_session(session)).ok()
+    }
+
+    /// It was asked to stop (see `kill`): its end is no accident.
+    pub fn stopping(&self) -> bool {
+        self.shared.stopped.load(Ordering::Relaxed)
     }
 
     /// The program it was started with (a shell, an agent), on this Mac.

@@ -11,11 +11,12 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use dino_core::found::{self, FoundSession, Runner};
 use dino_core::ipc::RunningElsewhere;
 
-use super::{Daemon, Session, bump, headless, keep_screen, moved_note, restart_with, shown_name, stamp, stop, tty_of, typed};
+use super::{Daemon, Session, bump, headless, keep_screen, moved_note, restart_saying, shown_name, stamp, stop, tty_of, typed};
 
 /// `by` runs a session's conversation outside the session: `headless`, or in dino session `session`.
 fn running(by: &FoundSession, headless: bool, session: Option<String>) -> RunningElsewhere {
@@ -49,7 +50,7 @@ fn other(d: &Daemon, runners: &[Runner], agent: &str, conversation: &str, id: &s
     let leaving = d.leaving.lock().unwrap().clone();
     let Some(r) = runners
         .iter()
-        .find(|r| r.found.agent == agent && r.found.session_id == conversation && !own.iter().any(|p| under(r, *p)) && !leaving.iter().any(|(p, _)| under(r, Some(*p))))
+        .find(|r| r.found.agent == agent && r.found.session_id == conversation && !own.iter().any(|p| under(r, *p)) && !leaving.iter().any(|(p, ..)| under(r, Some(*p))))
     else {
         // One of dino's started a moment ago: its agent's records don't say so yet.
         let s = sessions.iter().find(|s| {
@@ -75,8 +76,13 @@ pub(crate) fn elsewhere(d: &Daemon, agent: &str, conversation: &str, id: &str) -
 pub(crate) fn leaving(d: &Daemon, pid: Option<u32>) {
     let Some(p) = pid.and_then(dino_core::procinfo::process) else { return };
     let mut leaving = d.leaving.lock().unwrap();
-    leaving.retain(|(pid, started)| dino_core::procinfo::alive(*pid, *started));
-    leaving.push((p.pid, p.started_us));
+    leaving.retain(|(pid, started, at)| at.elapsed() < Duration::from_secs(60) || dino_core::procinfo::alive(*pid, *started));
+    leaving.push((p.pid, p.started_us, Instant::now()));
+}
+
+/// dino ended process `pid`: nobody killed it.
+pub(crate) fn ended_by_dino(d: &Daemon, pid: Option<u32>) -> bool {
+    pid.is_some() && d.leaving.lock().unwrap().iter().any(|(p, ..)| Some(*p) == pid)
 }
 
 /// One look at where every session's conversation runs: shown (`SessionInfo::running_elsewhere`),
@@ -102,12 +108,12 @@ pub(crate) fn watch(d: &Daemon) {
             // Its shell at its prompt: the agent that was typed there is typed again.
             let next = (s.pane.foreground() == s.pane.pid()).then(|| s.typed_next.lock().unwrap().take()).flatten();
             if let Some(t) = next {
-                typed::resume(d, &s, t);
+                typed::resume(d, &s, t, true);
             }
         } else if s.waits {
             eprintln!("{} dinod: session {}: its conversation ended elsewhere; it goes on here", stamp(), s.id);
             keep_screen(d, &s);
-            if let Err(e) = restart_with(d, &s.id, |_| {}) {
+            if let Err(e) = restart_saying(d, &s.id, Some("this conversation ran elsewhere; it goes on here".into()), None, |_| {}) {
                 eprintln!("{} dinod: session {}: {e}", stamp(), s.id);
             }
         }

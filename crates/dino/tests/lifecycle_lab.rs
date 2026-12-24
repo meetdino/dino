@@ -1010,3 +1010,240 @@ fn a_prompt_for_a_waiting_session_is_kept_for_it() {
     let _ = run.wait();
     wait(60, "the prompt given to it", || lab.pong(&id).filter(|(_, w)| w.starts_with("check the build")));
 }
+
+// ---- agents that die with nobody asking them to ----
+
+/// Signal `pid`, one of this lab's own.
+fn signal(pid: u32, sig: i32) {
+    // SAFETY: plain kill of one pid this test's own dinod or shell started.
+    assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0, "{pid}");
+}
+
+/// 2026-12-23, 16:34: a stray pkill sent SIGTERM to nearly every agent on the Mac at once. Each
+/// comes back by itself, once, on its own conversation, saying what happened: those dino started
+/// and those typed in its shells.
+#[test]
+fn agents_killed_all_at_once_come_back_each_on_its_conversation() {
+    let Some(lab) = Lab::if_installed("killed") else { return };
+    let mut ids: Vec<String> = (0..3).map(|_| lab.new_session("claude", &[])).collect();
+    ids.extend((0..2).map(|_| lab.shell_with("claude --permission-mode bypassPermissions")));
+    for (n, id) in ids.iter().enumerate() {
+        assert_eq!(lab.turn(id, &format!("I am {n}")), 1);
+    }
+    let before: Vec<(String, u32)> = ids.iter().map(|id| lab.idle_on(id)).collect();
+    for (_, pid) in &before {
+        signal(*pid, libc::SIGTERM);
+    }
+    // Never two on one conversation while they come back.
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        for (c, _) in &before {
+            assert!(lab.on(c).len() <= 1, "{:?}", lab.claudes());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    for (n, (id, (conversation, pid))) in ids.iter().zip(&before).enumerate() {
+        let (now, new) = lab.idle_on(id);
+        assert_eq!(&now, conversation);
+        assert_ne!(new, *pid);
+        let said = lab.session(id)["came_back"].as_str().unwrap_or_default().to_string();
+        assert!(said.starts_with("was killed by a signal (SIGTERM) at ") && said.ends_with("; resumed"), "session {id}: {said:?}");
+        assert_eq!(lab.turn(id, &format!("still {n}")), 2, "on what it had said");
+    }
+    assert_eq!(lab.claudes().len(), ids.len());
+}
+
+/// What the user or dino ends stays ended: /exit, ⌃C twice, a session closed or archived.
+#[test]
+fn an_agent_ended_on_purpose_stays_ended() {
+    let Some(lab) = Lab::if_installed("on-purpose") else { return };
+    let ids: Vec<String> = (0..4).map(|_| lab.new_session("claude", &[])).collect();
+    let sh = lab.shell_with("claude");
+    // Killed, a run that answers one prompt has none to go on with: it stays, as failed.
+    let run = lab.new_session("claude", &["-p", "SLEEP 60"]);
+    signal(wait(20, "the run", || lab.claudes().iter().find(|c| c.2 == "busy").map(|c| c.0)), libc::SIGTERM);
+    for id in ids.iter().chain([&sh]) {
+        lab.turn(id, "one");
+    }
+    lab.send(&ids[0], "/exit");
+    lab.send(&sh, "/exit");
+    lab.keys(&ids[1], &["\u{3}", "\u{3}"]);
+    lab.ask(json!({"type": "archive", "id": ids[2]}));
+    lab.ask(json!({"type": "kill", "id": ids[3]}));
+    wait(20, "all ended", || lab.claudes().is_empty().then_some(()));
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(lab.claudes().is_empty(), "{:?}", lab.claudes());
+    assert_eq!((lab.session(&ids[0])["exited"].clone(), lab.session(&ids[1])["exited"].clone()), (json!(true), json!(true)));
+    assert!(lab.session(&sh)["inside"].is_null());
+    assert_eq!((lab.session(&run)["exited"].clone(), lab.session(&run)["exit_code"].clone()), (json!(true), json!(143)));
+}
+
+/// One that keeps being killed is left ended the fourth time within ten minutes, saying so, and
+/// Resume still starts it.
+#[test]
+fn an_agent_that_keeps_dying_is_left_ended() {
+    let Some(lab) = Lab::if_installed("cap") else { return };
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let mut last = 0;
+    for n in 1..=4 {
+        let (_, pid) = wait(40, "it back", || Some(lab.idle_on(&id)).filter(|(_, pid)| *pid != last));
+        last = pid;
+        signal(pid, libc::SIGKILL);
+        wait(10, &format!("its end, time {n}"), || lab.claudes().iter().all(|c| c.0 != pid).then_some(()));
+    }
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(lab.claudes().is_empty(), "{:?}", lab.claudes());
+    assert_eq!(lab.session(&id)["exited"], true);
+    assert_eq!(lab.ask(json!({"type": "resume", "id": id}))["type"], "ok");
+    lab.idle_on(&id);
+    assert_eq!(lab.turn(&id, "back"), 2);
+}
+
+/// A terminal attached to an agent that's killed carries on with it: no "Enter resumes" to press.
+#[test]
+fn an_attached_terminal_carries_on_with_an_agent_that_was_killed() {
+    let Some(lab) = Lab::if_installed("attached") else { return };
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let (dino, home) = (env!("CARGO_BIN_EXE_dino"), lab.dir.join("dino"));
+    lab.tmux(&["new-session", "-d", "-s", "lab", "-x", "120", "-y", "40", "-n", "at", &format!("env DINO_HOME={} {dino} attach {id}; echo LEFT; sleep 60", home.display())]);
+    wait(20, "it attached", || lab.outside_screen("at").contains("pong 1: one").then_some(()));
+    let (_, pid) = lab.idle_on(&id);
+    signal(pid, libc::SIGTERM);
+    wait(40, "it back", || Some(lab.idle_on(&id)).filter(|(_, new)| *new != pid));
+    assert!(lab.session(&id)["came_back"].is_string());
+    std::thread::sleep(Duration::from_secs(2));
+    lab.outside_say("at", "typed there");
+    let screen = wait(30, "its answer there", || Some(lab.outside_screen("at")).filter(|s| s.contains("pong 2: typed there")));
+    assert!(lab.session(&id)["came_back"].is_null(), "said until the user types there");
+    assert!(!screen.contains("Enter resumes") && !screen.contains("LEFT"), "{screen}");
+}
+
+/// A Mac shutting down (or logging out) ends the agents and dinod within moments: nothing is
+/// started into that, and the next dinod brings every session back, none of them as ended.
+#[test]
+fn agents_ended_by_a_shutdown_wait_for_the_next_dinod() {
+    let Some(mut lab) = Lab::if_installed("shutdown") else { return };
+    let ids = [lab.new_session("claude", &[]), lab.shell_with("claude")];
+    for id in &ids {
+        lab.turn(id, "one");
+    }
+    let before: Vec<(String, u32)> = ids.iter().map(|id| lab.idle_on(id)).collect();
+    // Saved as they are.
+    std::thread::sleep(Duration::from_secs(6));
+    for (_, pid) in &before {
+        signal(*pid, libc::SIGTERM);
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(lab.claudes().is_empty(), "none started again yet: {:?}", lab.claudes());
+    let mut dinod = lab.dinod.take().unwrap();
+    signal(dinod.id(), libc::SIGTERM);
+    let _ = dinod.wait();
+    assert!(lab.claudes().is_empty(), "{:?}", lab.claudes());
+    lab.start();
+    for (id, (conversation, _)) in ids.iter().zip(&before) {
+        assert_eq!(&lab.idle_on(id).0, conversation);
+        assert_eq!(lab.turn(id, "after"), 2);
+        assert_eq!(lab.on(conversation).len(), 1);
+    }
+}
+
+/// The same day, after it: a tool reopened a killed agent's conversation headless before anyone
+/// did. dino, about to bring the agent back, finds it running there, waits, and goes on after.
+#[test]
+fn a_killed_agent_whose_conversation_a_tool_reopened_comes_back_after_it() {
+    let Some(lab) = Lab::if_installed("reopened") else { return };
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let (conversation, pid) = lab.idle_on(&id);
+    signal(pid, libc::SIGTERM);
+    wait(10, "its end", || lab.on(&conversation).is_empty().then_some(()));
+    let mut c = Command::new(lab.dir.join("bin/claude"));
+    lab.env(&mut c);
+    c.env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{}", lab.port)).current_dir(lab.proj());
+    let mut tool = c.args(["-p", "--resume", &conversation, "SLEEP 15"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    // Both start at about the same moment: whichever was first, one is left within seconds.
+    let since = Instant::now();
+    while tool.try_wait().unwrap().is_none() {
+        let on = lab.on(&conversation);
+        assert!(on.len() <= 1 || since.elapsed() < Duration::from_secs(10), "{on:?} after {:?}", since.elapsed());
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    wait(30, "it back", || lab.claudes().iter().any(|c| c.1 == conversation && c.2 == "idle").then_some(()));
+    assert_eq!(lab.turn(&id, "after it"), 3);
+    assert_eq!(lab.on(&conversation).len(), 1);
+}
+
+/// Resume pressed (or a message arriving) just as dino is about to bring a killed agent back
+/// starts one, not two.
+#[test]
+fn resuming_a_killed_agent_as_it_comes_back_starts_one() {
+    let Some(lab) = Lab::if_installed("resume-killed") else { return };
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let (conversation, pid) = lab.idle_on(&id);
+    signal(pid, libc::SIGTERM);
+    wait(10, "its end", || lab.on(&conversation).is_empty().then_some(()));
+    let socket = lab.socket();
+    // Asked throughout the wait and past it, from two clients.
+    let asking: Vec<_> = (0..2)
+        .map(|_| {
+            let (socket, id) = (socket.clone(), id.clone());
+            std::thread::spawn(move || {
+                for _ in 0..40 {
+                    let mut s = UnixStream::connect(&socket).unwrap();
+                    ipc::write_json(&mut s, &json!({"type": "resume", "id": id})).unwrap();
+                    let _ = ipc::read_frame(&mut s).unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+        })
+        .collect();
+    asking.into_iter().for_each(|t| t.join().unwrap());
+    lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(lab.on(&conversation).len(), 1, "{:?}", lab.claudes());
+    assert_eq!(lab.turn(&id, "back"), 2);
+}
+
+/// Messages waiting for an agent that's killed mid-turn are given to it once it's back, in order,
+/// and one sent while it's on its way back waits with them.
+#[test]
+fn messages_for_a_killed_agent_wait_for_it() {
+    let Some(lab) = Lab::if_installed("queue") else { return };
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let (_, pid) = lab.idle_on(&id);
+    lab.send(&id, "SLEEP 40");
+    wait(30, "it working", || (lab.session(&id)["activity"] == "working").then_some(()));
+    let say = |text: &str| {
+        let r = lab.ask(json!({"type": "user_message", "id": id, "text": text, "from": "lab"}));
+        assert_eq!(r["type"], "queued", "{r}");
+    };
+    say("first");
+    signal(pid, libc::SIGTERM);
+    wait(10, "it gone", || (!lab.claudes().iter().any(|c| c.0 == pid)).then_some(()));
+    say("second");
+    wait(60, "both given to it", || lab.pong(&id).filter(|(_, w)| w.starts_with("second")));
+    let said = lab.screen(&id);
+    assert!(said.find("first").is_some_and(|a| said.rfind("second").is_some_and(|b| a < b)), "{said}");
+}
+
+/// Ending a Claude typed in dino's shell for Continue Here Now is dino's doing: the shell doesn't
+/// take it for killed and start it again.
+#[test]
+fn a_claude_ended_to_go_on_here_doesnt_come_back_in_its_shell() {
+    let Some(lab) = Lab::if_installed("ended-here") else { return };
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let (conversation, sh) = lab.waits_for(&id, |c| lab.shell_with(&format!("claude --resume {c}")));
+    // Up long enough that ending with an error would count as dying, too.
+    std::thread::sleep(Duration::from_secs(12));
+    lab.continue_here(&id);
+    wait(30, "it here", || (lab.session(&id)["exited"] == false).then_some(()));
+    let (_, pid) = lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(12));
+    assert_eq!(lab.on(&conversation), [pid]);
+    assert!(lab.session(&sh)["inside"].is_null() && lab.session(&sh)["came_back"].is_null(), "{}", lab.session(&sh));
+}

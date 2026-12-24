@@ -516,17 +516,14 @@ fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
     phone.send_at("send other: late", Duration::from_secs(11 * 60));
     assert!(phone.next(Duration::from_secs(20), |_| true).contains("wasn't carried out"));
 
-    // The receiver's agent ended: started again in place with the next message, its
-    // conversation kept.
+    // The receiver's agent killed: started again in place, by dino or the next message, whichever
+    // is first, its conversation kept.
     let conversation = dir.session(&r).conversation;
     let args = std::fs::read_to_string(dir.root.join("home/claude-args.log")).unwrap();
     let pid = args.lines().rfind(|l| l.contains(&format!("\"DINO_SESSION\":\"{r}\""))).and_then(|l| l.split_once(' ')).unwrap().0.to_string();
     assert!(Command::new("kill").arg(&pid).status().unwrap().success());
-    let until = Instant::now() + Duration::from_secs(20);
-    while !dir.session(&r).exited {
-        assert!(Instant::now() < until, "the receiver never ended");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let there = |pid: &str| Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success();
+    self::until("the receiver's agent to end", 20, || !there(&pid));
     let back = phone.say("still there?");
     assert!(back == "You said: still there?" || back.starts_with("Queued: "), "{back}");
     if back.starts_with("Queued: ") {

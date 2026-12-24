@@ -23,7 +23,7 @@ use dino_core::controls::{self, Controls};
 use dino_core::found::{FoundSession, Source};
 use dino_core::settings::Settings;
 
-use super::{Daemon, Session, conversation_of, keeps_terminal, mode, runner, save, send_input, stop};
+use super::{Daemon, Session, conversation_of, keeps_terminal, killed, mode, runner, save, send_input, stop};
 
 /// An agent typed into a shell, as kept: what it takes to start it there again.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -123,13 +123,18 @@ pub(crate) fn saved(d: &Daemon, s: &Session) -> Option<Typed> {
     if let Some(t) = s.typed_next.lock().unwrap().clone() {
         return Some(t);
     }
+    if let Some(t) = killed::typed_back(s) {
+        return Some(t);
+    }
     let f = s.typed()?;
     if s.pane.is_exited() || s.host.is_some() {
         return None;
     }
     let known = s.agent_session.lock().unwrap().clone();
     let conversation = known.or_else(|| Some(f.session_id.clone()).filter(|c| !c.is_empty())).or_else(|| conversation_of(s));
-    Some(Typed { conversation, controls: mode::current(d, s), cwd: f.cwd.clone(), title: f.title.clone(), args: f.args, agent: f.agent })
+    let t = Typed { conversation, controls: mode::current(d, s), cwd: f.cwd.clone(), title: f.title.clone(), args: f.args, agent: f.agent };
+    *s.typed_last.lock().unwrap() = Some(t.clone());
+    Some(t)
 }
 
 /// `t` was on a conversation dino couldn't tell: its agent names its own from its start, and none
@@ -213,9 +218,10 @@ pub(crate) fn restart(d: &Daemon, s: &Arc<Session>, controls: Controls) -> anyho
     Ok(())
 }
 
-/// Start `t` again in shell `s`, just started on dinod's restart or an unarchive: its line typed at
-/// the shell's first prompt (the screen from before shows ones of the shell before it).
-pub(crate) fn resume(d: &Daemon, s: &Arc<Session>, t: Typed) {
+/// Start `t` again in shell `s`: `at_prompt`, or just started on dinod's restart or an unarchive,
+/// its line then typed at the shell's first prompt (the screen from before shows ones of the shell
+/// before it).
+pub(crate) fn resume(d: &Daemon, s: &Arc<Session>, t: Typed, at_prompt: bool) {
     if lost(&t) {
         // Said in its terminal, under what it showed; its shell stays a shell.
         s.pane.feed(format!("\x1b[2m-- {} was running here; dino didn't start it again: it found no conversation of its to resume --\x1b[0m\r\n", t.agent).as_bytes());
@@ -240,7 +246,8 @@ pub(crate) fn resume(d: &Daemon, s: &Arc<Session>, t: Typed) {
         hold(d, s, &t, None);
     }
     eprintln!("{} dinod: session {}: {} resumes in its shell: {line}", super::stamp(), s.id, t.agent);
-    let prompts = s.pane.shared.prompts.load(Ordering::Relaxed);
+    let drawn = s.pane.shared.prompts.load(Ordering::Relaxed);
+    let prompts = if at_prompt { drawn.saturating_sub(1) } else { drawn };
     let s = s.clone();
     std::thread::spawn(move || type_back(&s, &line, prompts));
 }

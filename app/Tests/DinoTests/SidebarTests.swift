@@ -236,6 +236,18 @@ final class AgentCronTests: XCTestCase {
     }
 }
 
+/// An agent that was killed and is back says so in its row's words.
+final class CameBackTests: XCTestCase {
+    func testWhatHappenedIsSaid() {
+        let s = session("7", "Faster CI", ["came_back": "was killed by a signal (SIGTERM) at 16:34; resumed"])
+        XCTAssertEqual(s.cameBackLine, "Was killed by a signal (SIGTERM) at 16:34; resumed")
+        var i = RowFacts.Input(name: "x", status: .idle, agent: "Claude Code")
+        i.cameBack = s.cameBackLine
+        XCTAssertTrue(RowFacts(i).tooltip.contains("Was killed by a signal (SIGTERM) at 16:34; resumed"))
+        XCTAssertNil(session("7", "Faster CI").cameBackLine)
+    }
+}
+
 /// A session whose conversation another process runs: where, read as dinod sends it (the
 /// process's fields are the object's own), and written back the same.
 final class RunningElsewhereTests: XCTestCase {
