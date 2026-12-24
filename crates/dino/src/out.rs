@@ -2,7 +2,7 @@
 //! app's status colours. Piped: no header, no colour, nothing cut short, one tab-separated line per
 //! row, for `cut` and `awk`. No colour either with `NO_COLOR` set (no-color.org) or a dumb terminal.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::sync::OnceLock;
 
 use dino_core::status::Status;
@@ -78,15 +78,17 @@ pub fn status(s: Status) -> String {
 
 /// `error: <what>`, the way cargo and git say it, red on a terminal; on lines of its own after it,
 /// what to do about it.
+/// Not `eprintln!`, which panics when it can't write: a terminal that has gone (its window or the
+/// app closed) has nobody to tell, and a panic in a release build is an abort and a crash report.
 pub fn error(e: &anyhow::Error) {
     let message = format!("{e:#}");
     // A command used wrong says how to use it, and that's all.
     if message.starts_with("usage: ") {
-        eprintln!("{message}");
+        let _ = writeln!(std::io::stderr(), "{message}");
         return;
     }
     let on = colour_on(std::io::stderr().is_terminal());
-    eprintln!("{} {message}", painted("error:", Paint::Red, on));
+    let _ = writeln!(std::io::stderr(), "{} {message}", painted("error:", Paint::Red, on));
 }
 
 /// The terminal's width, for fitting tables; 80 when it can't be told.
