@@ -123,7 +123,7 @@ fn called(s: &Session) -> String {
 /// Whether session `s` takes a message from the user (`user`) or another session's agent at all.
 fn check(d: &Daemon, s: &Session, text: &str, user: bool) -> anyhow::Result<()> {
     anyhow::ensure!(!text.trim().is_empty(), "the message is empty");
-    anyhow::ensure!(!s.pane.is_exited(), "{} has exited", called(s));
+    anyhow::ensure!(!s.pane.is_exited() || s.waits, "{} has exited", called(s));
     // Its mode as dino started it, and as the agent says it is now (Claude's Shift+Tab).
     let now = super::mode::now(s, d.proxy.stats.session(&s.id).agent_mode.as_deref());
     check_messageable(&called(s), &s.agent_id, &[s.controls.mode.as_deref(), now.as_deref()], user)
@@ -134,6 +134,10 @@ fn check(d: &Daemon, s: &Session, text: &str, user: bool) -> anyhow::Result<()> 
 /// they typed and haven't sent, it would join their words and be sent with them.
 fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     let busy = |why: String| Some(NotReady::Busy(why));
+    // Here, it would go on from before what that one adds (see `runner`).
+    if let Some(e) = s.elsewhere.lock().unwrap().as_ref() {
+        return busy(format!("{}'s conversation runs {}", called(s), e.place()));
+    }
     // A question on its screen too (Claude's folder trust, its bypass warning, Codex's
     // approvals): Enter would answer it with its default.
     if let Some(what) = super::asking(d, s) {
@@ -292,7 +296,8 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
 }
 
 /// Each session's next queued message typed in, once it's ready for one and has taken the one
-/// before. Dropped when the session ends or is gone.
+/// before. Dropped when the session ends or is gone; kept while its conversation runs elsewhere, or
+/// its agent is started again.
 pub(crate) fn deliver(d: &Daemon) {
     let mut queues = d.queues.lock().unwrap();
     if queues.values().all(|q| q.items.is_empty()) {
@@ -301,11 +306,14 @@ pub(crate) fn deliver(d: &Daemon) {
     let sessions = d.sessions.lock().unwrap().clone();
     let mut changed = false;
     for (id, q) in queues.iter_mut().filter(|(_, q)| !q.items.is_empty()) {
-        let Some(s) = sessions.iter().find(|s| &s.id == id).filter(|s| !s.pane.is_exited()) else {
+        let Some(s) = sessions.iter().find(|s| &s.id == id).filter(|s| !s.pane.is_exited() || s.waits || s.replaced.load(Ordering::Relaxed)) else {
             q.items.clear();
             changed = true;
             continue;
         };
+        if s.pane.is_exited() {
+            continue;
+        }
         if let Some(h) = &q.handed {
             if !taken(d, s, h) {
                 continue;

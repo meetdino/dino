@@ -4,8 +4,14 @@
 //! or a dino shell; a tool, headless), as the agents' own records say (`found::runners`). The
 //! session shows where it runs, and starts it again once that ends.
 //!
-//! What you start yourself dino can't refuse: its own agent then leaves the conversation to
-//! yours as soon as it's between turns, and both show meanwhile.
+//! What you start yourself dino can't refuse, nor what a tool does: its own agent then leaves the
+//! conversation to that one as soon as it's between turns and nothing in it is lost by that
+//! (`at_rest`), and both show meanwhile. Staying would lose more: of what two processes add to one
+//! conversation, Claude Code goes on from the last to write, and what you typed into dino's while
+//! a run was on it is gone from the next resume, or what the run said is (2.1.358, measured).
+//! For the same reason one that had to stay starts again on the conversation once it can.
+//!
+//! Continue Here Now ends the other one instead: a headless run at once, else after its turn.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -14,7 +20,7 @@ use std::sync::atomic::Ordering;
 use dino_core::found::{self, Runner};
 use dino_core::ipc::RunningElsewhere;
 
-use super::{Daemon, Session, bump, headless, holder, keep_screen, restart_with, restartable, stamp, typed};
+use super::{Daemon, Session, bump, headless, keep_screen, moved_note, restart_with, restartable, stamp, stop, tty_of, typed};
 
 /// The conversation `s` is on, with its agent's id as `found::runners` takes it.
 fn on(s: &Session) -> Option<(String, String)> {
@@ -39,7 +45,10 @@ fn other(d: &Daemon, runners: &[Runner], agent: &str, conversation: &str, id: &s
         .find(|r| r.found.agent == agent && r.found.session_id == conversation && !own.iter().any(|p| under(r, *p)) && !leaving.iter().any(|(p, _)| under(r, Some(*p))))
     else {
         // One of dino's started a moment ago: its agent's records don't say so yet.
-        let s = holder(d, conversation, Some(id)).filter(|s| !s.pane.is_exited() && s.typed_next.lock().unwrap().is_none())?;
+        let s = sessions.iter().find(|s| {
+            let runs = s.id != id && !s.pane.is_exited() && !s.replaced.load(Ordering::Relaxed) && s.typed_next.lock().unwrap().is_none();
+            runs && s.agent_session.lock().unwrap().as_deref() == Some(conversation)
+        })?;
         let by = s.typed().unwrap_or_else(|| found::running_as(agent, conversation, s.pane.pid()));
         return Some(RunningElsewhere { by, headless: headless(&s.agent_id, &s.args, false, None), session: Some(s.id.clone()), then_here: false });
     };
@@ -92,25 +101,65 @@ pub(crate) fn watch(d: &Daemon) {
             }
             continue;
         }
+        let now = match now {
+            Some(e) if !s.takes.load(Ordering::Relaxed) || !end_there(d, &s, &agent, &e) => Some(e),
+            // It's here: one opened later is the user's to have.
+            _ => {
+                s.takes.store(false, Ordering::Relaxed);
+                None
+            }
+        };
+        // It goes on from before what the other one adds.
+        if now.as_ref().is_some_and(|e| !s.waits && s.agent_id != "shell" && gives_way(d, &s, e)) {
+            s.behind.store(true, Ordering::Relaxed);
+        }
         let result = match now {
             None if s.waits => {
                 eprintln!("{} dinod: session {}: its conversation ended elsewhere; it goes on here", stamp(), s.id);
                 keep_screen(d, &s);
                 restart_with(d, &s.id, |_| {})
             }
-            // Ended here, or typed into this shell, where it's yours to end: only shown.
-            Some(e) if changed || s.pane.is_exited() || s.agent_id == "shell" || !gives_way(d, &s, &e) || !restartable(d, &s) => continue,
-            Some(e) => {
-                eprintln!("{} dinod: session {}: its conversation was opened {}; it's left to that one", stamp(), s.id, e.place());
+            // Shown first; typed into this shell, or ended here, it's only shown.
+            _ if changed || s.pane.is_exited() || !s.behind.load(Ordering::Relaxed) || !at_rest(d, &s) => continue,
+            now => {
+                let why = now.map_or("it goes on from what was added elsewhere".into(), |e| format!("it's left to the one {}", e.place()));
+                eprintln!("{} dinod: session {}: its conversation was opened elsewhere; {why}", stamp(), s.id);
                 keep_screen(d, &s);
                 restart_with(d, &s.id, |_| {})
             }
-            None => continue,
         };
         if let Err(e) = result {
             eprintln!("{} dinod: session {}: {e}", stamp(), s.id);
         }
     }
+}
+
+/// Nothing is lost by ending `s`'s agent now: it's between turns, runs nothing in the background,
+/// and has no words of the user's typed and not sent, nor a timer of its own set. (Messages queued
+/// for it are kept for it: see `peers::deliver`.)
+fn at_rest(d: &Daemon, s: &Session) -> bool {
+    let st = d.proxy.stats.session(&s.id);
+    restartable(d, s) && !s.draft.lock().unwrap().unsent(st.turns) && st.crons.is_empty()
+}
+
+/// The user wants session `s`'s conversation here (`Session::takes`), and `e` runs it: ended there,
+/// a run nobody types to at once, else once its turn is over. False when it runs on.
+fn end_there(d: &Daemon, s: &Session, agent: &str, e: &RunningElsewhere) -> bool {
+    let Some(pid) = e.by.pid else { return false };
+    if !e.headless && dino_core::agent::agent(agent).and_then(|a| a.busy(pid)) == Some(true) {
+        return false;
+    }
+    let tty = tty_of(pid).filter(|_| !e.headless);
+    leaving(d, Some(pid));
+    if let Err(e) = stop(pid) {
+        eprintln!("{} dinod: session {}: {e}", stamp(), s.id);
+        return false;
+    }
+    eprintln!("{} dinod: session {}: its conversation was asked for here; ended {}", stamp(), s.id, e.place());
+    if let Some(tty) = tty {
+        moved_note(&tty, &e.by.title, &s.id);
+    }
+    true
 }
 
 /// Whether session `s`, dino's agent in it, leaves the conversation to `e`: to anything the user or

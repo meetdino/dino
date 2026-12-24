@@ -129,6 +129,7 @@ fn archive_as(d: &Daemon, id: &str, put_away: bool) -> anyhow::Result<()> {
         forked_from: s.forked_from.lock().unwrap().clone(),
         fork_pending: s.fork_pending.load(Ordering::Relaxed),
         typed,
+        takes: false,
     };
     let w = if s.host.is_some() { None } else { session_worktree(d, &s.cwd) };
     kill(d, id);
@@ -202,9 +203,9 @@ fn unarchive(d: &Daemon, id: &str) -> anyhow::Result<String> {
     let a = d.archived.lock().unwrap().iter().find(|a| a.saved.id == id).cloned().ok_or_else(|| anyhow::anyhow!("nothing archived as {id}"))?;
     // Its conversation is a session's again (continued since): that one, not a second.
     let conversation = a.saved.agent_session.as_deref().or_else(|| a.saved.typed.as_ref()?.conversation.as_deref());
-    if let Some(h) = conversation.and_then(|c| super::holder(d, c, None)) {
+    if let Some(h) = conversation.and_then(|c| super::holder(d, c)) {
         if h.pane.is_exited() {
-            super::resume(d, &h.id)?;
+            super::start_again(d, &h)?;
         }
         let mut archived = d.archived.lock().unwrap();
         archived.retain(|o| o.saved.id != id);

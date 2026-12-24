@@ -1823,13 +1823,11 @@ fn cmd_continue(prefix: &str) -> anyhow::Result<()> {
     }
     let index = continue_target(&sessions, prefix).map_err(anyhow::Error::msg)?;
     let session = sessions.remove(index);
-    let title = printable(&session.title);
-    if session.pid.is_some() {
-        eprintln!("Moving “{title}” into dino once its current turn finishes…");
-    }
+    let (title, running) = (printable(&session.title), session.pid.is_some());
     let id = created(client::request(&Request::Adopt { session, cwd: None })?)?;
     if out::tty() {
-        println!("Continuing “{title}” as session {id}. `dino attach {id}` opens it here.");
+        let then = if running { ", once its turn there is over" } else { "" };
+        println!("Continuing “{title}” as session {id}{then}. `dino attach {id}` opens it here.");
     } else {
         println!("{id}");
     }

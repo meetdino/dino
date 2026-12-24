@@ -121,9 +121,6 @@ final class DinoModel: ObservableObject {
     /// What the user hid (see `hide`), loaded when the browser shows them, and how many there are.
     @Published var hiddenFound: [FoundSession] = []
     @Published var hiddenCount = 0
-    /// A handoff in progress: the session being moved, and whether we're waiting on its turn.
-    /// Found sessions waiting to continue in dino, by `FoundSession.id`; see `adopt`.
-    @Published var adopting: Set<String> = []
     @Published var showContinue = false
     /// A handoff waiting for the user's confirmation.
     @Published var confirmMove: FoundSession?
@@ -1202,44 +1199,25 @@ final class DinoModel: ObservableObject {
         if f.unsure != nil { unsureMove = f } else { confirmMove = f }
     }
 
-    /// Move a found session into dino. A running one finishes its turn first, then continues
-    /// here; its row says so meanwhile, with Cancel, and the rest of the app goes on.
+    /// Move a found session into dino: its row is there at once. One running elsewhere ends there
+    /// first, after its turn (a run without a terminal: now).
     func adopt(_ f: FoundSession) {
         guard f.unsure == nil else { unsureMove = f; return }
-        guard !adopting.contains(f.id) else { return }
-        adopting.insert(f.id)
         let cwd = folder.path
         Task.detached {
             do {
-                // Own connection: a handoff may wait minutes for the turn to end.
-                let conn = try DinoConnection(path: DinoEnvironment.socketPath)
-                let id = try conn.adopt(f, cwd: cwd)
+                let id = try DinoConnection(path: DinoEnvironment.socketPath).adopt(f, cwd: cwd)
                 await MainActor.run {
-                    self.adopting.remove(f.id)
                     self.showContinue = false
                     self.found.removeAll { $0 == f }
                     // The next poll brings the new session; select it once it's there.
                     self.pendingSelect = id
                 }
             } catch {
-                await MainActor.run {
-                    self.adopting.remove(f.id)
-                    if !Self.cancelled(error) { self.error = error.localizedDescription }
-                }
+                await MainActor.run { self.error = error.localizedDescription }
             }
         }
     }
-
-    /// Stop waiting to continue `f` in dino: it runs on where it is.
-    func cancelAdopt(_ f: FoundSession) {
-        // What dinod waits on it by (see adopt in dinod).
-        let key = f.session_id.isEmpty ? f.pid.map(String.init) : f.session_id
-        guard let key else { return }
-        Task.detached { try? DinoConnection(path: DinoEnvironment.socketPath).cancelTakeOver(id: key) }
-    }
-
-    /// dinod's answer to a wait that was cancelled: nothing to tell the user.
-    nonisolated static func cancelled(_ error: Error) -> Bool { error.localizedDescription == "cancelled" }
 
     var pendingSelect: String?
     /// One of Settings → tmux's options is on (then dino stops suggesting them).

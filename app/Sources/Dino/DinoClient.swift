@@ -1146,12 +1146,6 @@ final class DinoConnection: @unchecked Sendable {
         return try request(body).id
     }
 
-    /// Stop waiting to continue a found session in dino (adopt): `id` is its conversation's id, or
-    /// its process's.
-    func cancelTakeOver(id: String) throws {
-        _ = try send(["type": "cancel_take_over", "id": id])
-    }
-
     /// One request/response exchange; throws dinod's error message as-is.
     func send(_ body: [String: Any]) throws -> Data {
         lock.lock()

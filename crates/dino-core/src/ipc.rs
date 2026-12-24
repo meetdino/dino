@@ -280,18 +280,12 @@ pub enum Request {
     },
     /// Forget all usage statistics.
     StatsClear,
-    /// Continue a found session in dino: running ones are handed off (waited on until idle,
-    /// stopped, resumed here). `cwd` is where cloud sessions land.
+    /// Continue a found session in dino, answered at once with its session here. One running
+    /// elsewhere is ended there first, a headless run now, else once its turn is over; its session
+    /// says so meanwhile (`SessionInfo::running_elsewhere`), and removing that calls it off. `cwd` is where cloud sessions land.
     Adopt {
         session: crate::found::FoundSession,
         cwd: Option<String>,
-    },
-    /// Stop waiting to continue a conversation in dino (`Adopt`, which waits for its turn to end):
-    /// `id` is the conversation's id, or the process's for one that hasn't named it. The waiting
-    /// request then fails with "cancelled", and the agent runs on where it is. An error when
-    /// nothing waits for it (it may have just moved).
-    CancelTakeOver {
-        id: String,
     },
     /// Repos (with their worktrees) and folders where sessions run, plus `folders` the app shows.
     /// `known`: the version of the tree the asker has; the same one is answered with `same`.

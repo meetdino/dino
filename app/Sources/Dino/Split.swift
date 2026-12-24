@@ -476,9 +476,9 @@ struct SessionMenu: View {
             Button("Stop Server \(server.where_)") { model.stopServer(session.id, server) }
                 .help(server.command)
         }
-        if let e = session.running_elsewhere, !e.headless, session.exited {
+        if let e = session.running_elsewhere, session.exited {
             Button("Continue Here Now") { model.adopt(e.by) }
-                .help("Stops it there once its turn is over, and goes on here")
+                .help(e.headless ? "Stops that run now, and goes on here" : "Stops it there once its turn is over, and goes on here")
         } else if session.exited, session.running_elsewhere?.then_here != true {
             Button(session.agent_id == "shell" ? "Restart" : "Resume") { model.resume(session.id) }
         }

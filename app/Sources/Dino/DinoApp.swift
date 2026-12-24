@@ -1804,15 +1804,7 @@ struct ElsewhereRow: View {
             }
             .help("\(session.agentName) · \(whereText(session))")
             Spacer()
-            if model.adopting.contains(session.id) {
-                // Waiting for its turn to end: only this row waits.
-                Image(systemName: "hourglass").foregroundStyle(.secondary)
-                    .help("Continues in dino once its turn ends")
-                    .accessibilityLabel("Continues in dino once its turn ends")
-                Button("Cancel") { model.cancelAdopt(session) }
-                    .buttonStyle(.link).font(.caption)
-                    .help("Stop waiting. The session keeps running in \(session.terminal ?? "the other terminal").")
-            } else if session.asking {
+            if session.asking {
                 Image(systemName: "exclamationmark.circle.fill").foregroundStyle(SessionStatus.needsYou.color)
                     .help("Needs you in tmux. Click to go there.")
             } else if session.tmux != nil {

@@ -184,6 +184,10 @@ struct Session {
     fork_pending: AtomicBool,
     /// Its agent wasn't started, its conversation running elsewhere: it is once that ends.
     waits: bool,
+    /// The user wants it here now: what runs it elsewhere is ended (see `runner`).
+    takes: AtomicBool,
+    /// Something else added to its conversation since its agent started: that one doesn't know.
+    behind: AtomicBool,
     /// The agent that was typed into this shell, to type there again once its conversation, which
     /// something else runs, is free.
     typed_next: Mutex<Option<typed::Typed>>,
@@ -347,9 +351,6 @@ struct Daemon {
     fallback_seen: Mutex<fallbacks::Seen>,
     /// Sessions whose cost a client is looking at (the sidebar's hover card).
     costs: cost::Costs,
-    /// Conversations waiting for their turn to end to continue in dino (see `Waiting`), by the
-    /// conversation's id (`Adopt`): set to cancel.
-    moves: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Builds found running for no session as dinod started (see `procs::settle`), each with
     /// when its top process started, until they end or are stopped.
     leftovers: Mutex<Vec<(ipc::Leftover, u64)>>,
@@ -924,7 +925,6 @@ fn new_daemon(home: PathBuf, proxy: Proxy, launchers: Vec<LauncherInfo>) -> Arc<
         next_sub: AtomicU64::new(1),
         fallback_seen: Mutex::default(),
         costs: cost::Costs::default(),
-        moves: Mutex::default(),
         leaving: Mutex::default(),
         leftovers: Mutex::default(),
         starting: Mutex::default(),
@@ -1689,10 +1689,6 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 Some(text) => Response::Text { text },
                 None => Response::Error { message: "that tmux pane is gone".into() },
             },
-            Request::CancelTakeOver { id } => match cancel_move(d, &id) {
-                Ok(()) => Response::Ok,
-                Err(e) => Response::Error { message: e.to_string() },
-            },
             Request::Stats { range } => match stats::report(d, range) {
                 Ok(report) => Response::Stats { report: Box::new(report) },
                 Err(e) => Response::Error { message: e.to_string() },
@@ -2029,12 +2025,12 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         && let Some((rest, c)) = names_a_conversation(&l.agent_id, &args)
     {
         if !headless(&l.agent_id, &args, false, None) {
-            if let Some(h) = holder(d, &c, None) {
-                if h.pane.is_exited() && !h.waits {
-                    resume(d, &h.id)?;
-                }
-                if let Some(p) = prompt {
-                    schedule::type_when_ready(d, &h.id, &p);
+            if let Some(h) = holder(d, &c) {
+                let there = if h.pane.is_exited() { start_again(d, &h)? } else { None };
+                match prompt {
+                    Some(p) if there.is_some() => drop(peers::user_message(d, &h.id, &p, None)?),
+                    Some(p) => schedule::type_when_ready(d, &h.id, &p),
+                    None => {}
                 }
                 return Ok(h.id.clone());
             }
@@ -2298,6 +2294,8 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         waits,
         typed_next: Mutex::default(),
         elsewhere: Mutex::new(elsewhere),
+        takes: AtomicBool::new(waits && restore.as_ref().is_some_and(|r| r.takes)),
+        behind: AtomicBool::new(false),
         moving_to: Mutex::default(),
         looked_unused: AtomicBool::new(false),
         draft: Mutex::new(peers::Draft::carried(draft)),
@@ -2808,7 +2806,7 @@ fn ended_note(d: &Daemon, s: &Arc<Session>) -> Vec<u8> {
     }
     let label = d.launcher(&s.launcher).map_or_else(|| s.launcher.clone(), |l| l.label);
     if let Some(e) = s.elsewhere.lock().unwrap().as_ref().filter(|_| s.waits) {
-        return format!("{label} runs this conversation {} · it goes on here when that ends", e.place()).into_bytes();
+        return format!("{label} runs this conversation {} · it goes on here when that ends, or with Continue Here Now", e.place()).into_bytes();
     }
     let what = match s.pane.exit_code() {
         Some(c) if c != 0 => format!("{label} exited with code {c}"),
@@ -3560,6 +3558,9 @@ struct SavedSession {
     /// A shell's: the agent typed into it, running as it was saved, to start there again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     typed: Option<typed::Typed>,
+    /// See `Session::takes`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    takes: bool,
 }
 
 fn saved_path(home: &Path) -> PathBuf {
@@ -3743,6 +3744,7 @@ fn snapshot(d: &Daemon, s: &Session) -> SavedSession {
         forked_from: s.forked_from.lock().unwrap().clone(),
         fork_pending: s.fork_pending.load(Ordering::Relaxed),
         typed,
+        takes: s.takes.load(Ordering::Relaxed),
     }
 }
 
@@ -3832,18 +3834,25 @@ fn resume(d: &Daemon, id: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     anyhow::ensure!(s.pane.is_exited(), "{} is still running", s.name);
-    if let Some(other) = s.agent_session.lock().unwrap().clone().and_then(|c| holder(d, &c, Some(id))).filter(|o| !o.pane.is_exited()) {
-        anyhow::bail!("its conversation is running in {} already", other.name);
+    if let Some(e) = start_again(d, &s)? {
+        anyhow::bail!("its conversation runs {}. It goes on here when that ends; Continue Here Now, in its menu, ends that one first", e.place());
     }
-    // In the mode it was last in, which it may have switched to since it started.
-    let controls = mode::current(d, &s);
-    restart(d, id, controls)
+    Ok(())
+}
+
+/// Start `s`'s ended agent again; what runs its conversation elsewhere, which it then waits for.
+fn start_again(d: &Daemon, s: &Session) -> anyhow::Result<Option<ipc::RunningElsewhere>> {
+    if !s.waits {
+        // In the mode it was last in, which it may have switched to since it started.
+        restart(d, &s.id, mode::current(d, s))?;
+    }
+    let now = d.sessions.lock().unwrap().iter().find(|o| o.id == s.id && !o.replaced.load(Ordering::Relaxed)).cloned();
+    Ok(now.filter(|n| n.waits).and_then(|n| n.elsewhere.lock().unwrap().clone()))
 }
 
 fn restore(d: &Daemon, saved: Vec<SavedSession>) {
     let max_id = saved.iter().filter_map(|s| s.id.parse::<u64>().ok()).max().unwrap_or(0);
     d.next_id.fetch_max(max_id + 1, Ordering::Relaxed);
-    let saved = one_per_conversation(saved);
     // Their usage so far, for their meters (see `spawn`), read for all of them at once: the
     // conversation a shell's typed agent is on, else its own.
     // (Not of those handed over by the dinod before: the proxy's count of them came along.)
@@ -3864,24 +3873,6 @@ fn restore(d: &Daemon, saved: Vec<SavedSession>) {
     }
     d.sessions.lock().unwrap().sort_by_key(|s| order.get(&s.id).copied().unwrap_or(usize::MAX));
     stats::done();
-}
-
-/// Sessions saved on the same conversation (left by an older dino) become one: the one running
-/// it, else the newest, with a name or pin another had.
-fn one_per_conversation(saved: Vec<SavedSession>) -> Vec<SavedSession> {
-    let key = |s: &SavedSession| s.agent_session.clone().map(|c| (s.host.clone(), c));
-    let best = |a: &SavedSession, b: &SavedSession| (!a.ended, a.started_at) >= (!b.ended, b.started_at);
-    let mut out: Vec<SavedSession> = vec![];
-    for s in saved {
-        let Some(at) = key(&s).and_then(|k| out.iter().position(|o| key(o).as_ref() == Some(&k))) else {
-            out.push(s);
-            continue;
-        };
-        let (keep, drop) = if best(&out[at], &s) { (out[at].clone(), s) } else { (s, out[at].clone()) };
-        eprintln!("{} dinod: sessions {} and {} were on one conversation: {} stays", stamp(), keep.id, drop.id, keep.id);
-        out[at] = SavedSession { label: keep.label.clone().or(drop.label), pinned: keep.pinned || drop.pinned, ..keep };
-    }
-    out
 }
 
 fn now_secs() -> u64 {
@@ -3923,18 +3914,15 @@ fn home() -> PathBuf {
 /// left out, and how many are hidden.
 fn discover(d: &Daemon, cloud: bool, running_only: bool, limit: Option<usize>, query: &str, hidden: bool, said: &HashMap<String, Said>) -> (Vec<FoundSession>, bool, usize) {
     let sessions = d.sessions.lock().unwrap().clone();
-    let inside: Vec<FoundSession> = sessions.iter().filter_map(|s| s.inside.lock().unwrap().found.clone()).collect();
     // The conversations of dino's sessions are listed as those, wherever they run (see `runner`).
     let mut ours: Vec<String> = sessions.iter().filter_map(|s| s.agent_session.lock().unwrap().clone()).collect();
     let shown_here = ours.clone();
     // Of an archived one's nothing is in the list: it's found when something runs it.
     ours.extend(d.archived.lock().unwrap().iter().filter_map(|a| a.saved.agent_session.clone()));
-    ours.extend(inside.iter().map(|f| f.session_id.clone()).filter(|id| !id.is_empty()));
-    let in_shell = |f: &FoundSession| f.pid.is_some() && inside.iter().any(|i| i.pid == f.pid);
     // Its own sessions' processes (and anything this dinod runs) are its own, wherever they run.
     let mut roots: Vec<u32> = sessions.iter().filter_map(|s| s.pane.pid()).collect();
     roots.push(std::process::id());
-    let mut running = found::scan(&roots, &|f| (!f.session_id.is_empty() && shown_here.contains(&f.session_id)) || in_shell(f));
+    let mut running = found::scan(&roots, &|f| shown_here.contains(&f.session_id));
     // Agents in tmux panes: which pane, and whether they're asking.
     tmux::place(&mut running);
     let hid = hidden::load(&d.home);
@@ -4020,11 +4008,11 @@ fn adopt(d: &Daemon, f: FoundSession, cwd: Option<String>) -> anyhow::Result<Str
     if let Some(u) = f.unsure.clone().or_else(|| running.filter(|_| f.session_id.is_empty()).and_then(|pid| found::unsure(&f.agent, pid))) {
         anyhow::bail!("{} It keeps running in {}.", u.why, f.terminal.as_deref().unwrap_or("its terminal"));
     }
-    let held = (!f.session_id.is_empty()).then(|| holder(d, &f.session_id, None)).flatten();
+    let held = holder(d, &f.session_id);
     if let (Some(h), None) = (&held, running) {
         // Nothing to stop: it's that session's already. One that ended starts again.
         if h.pane.is_exited() {
-            resume(d, &h.id)?;
+            start_again(d, h)?;
         }
         return Ok(h.id.clone());
     }
@@ -4035,28 +4023,22 @@ fn adopt(d: &Daemon, f: FoundSession, cwd: Option<String>) -> anyhow::Result<Str
     if let Some(dir) = &f.cwd {
         anyhow::ensure!(Path::new(dir).is_dir(), "{dir} is gone, so it's left running where it is");
     }
-
+    let account = running.map(|pid| account_of(&f.agent, pid)).unwrap_or_default();
     let mut tty = None;
-    let mut account = vec![];
-    if let Some(pid) = running {
-        let key = if f.session_id.is_empty() { pid.to_string() } else { f.session_id.clone() };
-        let waiting = Waiting::start(d, &key)?;
-        waiting.until_idle(a, pid)?;
-        if let Some(h) = &held {
-            waiting.until_restartable(h)?;
-        }
-        account = account_of(&f.agent, pid);
+    // Claude's and Codex's own records say who runs a conversation: its session here waits for
+    // that one, and ends it (see `runner::watch`). Another agent's don't, and it's ended here.
+    if let Some(pid) = running.filter(|_| runner::elsewhere(d, &f.agent, &f.session_id, "").is_none()) {
+        anyhow::ensure!(a.busy(pid) != Some(true), "it's still working; try again when its turn finishes");
         tty = tty_of(pid);
-        waiting.done()?;
+        runner::leaving(d, Some(pid));
         stop(pid)?;
     }
-
     let id = match held {
         Some(h) => {
-            restart_with(d, &h.id, |saved| {
-                saved.args = f.args.clone();
-                saved.account = account;
-            })?;
+            if h.pane.is_exited() && !h.waits {
+                restart_with(d, &h.id, |saved| saved.takes = true)?;
+            }
+            h.takes.store(true, Ordering::Relaxed);
             h.id.clone()
         }
         None => {
@@ -4065,27 +4047,14 @@ fn adopt(d: &Daemon, f: FoundSession, cwd: Option<String>) -> anyhow::Result<Str
                 id: id.clone(),
                 name: session_name(&f.title),
                 launcher: launcher.clone(),
+                // It keeps whatever the conversation ran with.
                 args: f.args.clone(),
                 cwd: f.cwd.clone().unwrap_or_else(|| home().display().to_string()),
                 started_at: now_secs(),
                 agent_session: Some(f.session_id.clone()),
-                auto: AutoState::default(),
-                // It keeps whatever the conversation ran with.
-                controls: Controls::default(),
-                scheduled: None,
-                started_by: None,
-                messaged_by: None,
-                label: None,
-                pinned: false,
-                host: None,
-                ended: false,
-                exit_code: None,
-                route: None,
-                instead_of: None,
                 account,
-                forked_from: None,
-                fork_pending: false,
-                typed: None,
+                takes: true,
+                ..Default::default()
             };
             spawn(d, Launch { restore: Some(restore.clone()), ..Launch::new(&launcher, restore.args.clone(), Some(restore.cwd.clone())) })?
         }
@@ -4107,90 +4076,13 @@ fn account_of(agent_id: &str, pid: u32) -> Vec<(String, String)> {
     dino_core::procinfo::args_and_env(pid).map(|(_, env)| dino_core::agent::account_env(agent_id, &env)).unwrap_or_default()
 }
 
-/// The session of dino's that has conversation `conversation`, but `except`: one running it
-/// first, else one that ended on it. dino runs each conversation in one session at most.
-fn holder(d: &Daemon, conversation: &str, except: Option<&str>) -> Option<Arc<Session>> {
+/// The session of dino's whose conversation `conversation` is: one running it first, else one that
+/// ended on it. Not a run that answers one prompt and leaves, nor a shell it was typed into.
+fn holder(d: &Daemon, conversation: &str) -> Option<Arc<Session>> {
     let sessions = d.sessions.lock().unwrap();
-    let held: Vec<&Arc<Session>> = sessions
-        .iter()
-        .filter(|s| Some(s.id.as_str()) != except && !s.replaced.load(Ordering::Relaxed) && s.agent_session.lock().unwrap().as_deref() == Some(conversation))
-        .collect();
-    held.iter().find(|s| !s.pane.is_exited()).or(held.first()).map(|s| Arc::clone(s))
-}
-
-/// How long continuing a conversation in dino waits for its turn to end; it can be cancelled
-/// (`CancelTakeOver`) meanwhile, and the rest of dino goes on.
-const MOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
-/// A conversation waiting to continue in dino, listed in `Daemon::moves` under its key until
-/// it's done or dropped. `CancelTakeOver` sets its flag; past `done`, it can't be cancelled.
-struct Waiting<'a> {
-    d: &'a Daemon,
-    key: String,
-    cancelled: Arc<AtomicBool>,
-    deadline: Instant,
-}
-
-impl<'a> Waiting<'a> {
-    fn start(d: &'a Daemon, key: &str) -> anyhow::Result<Self> {
-        let mut moves = d.moves.lock().unwrap();
-        anyhow::ensure!(!moves.contains_key(key), "it's already waiting to continue in dino");
-        let cancelled = Arc::new(AtomicBool::new(false));
-        moves.insert(key.to_string(), cancelled.clone());
-        drop(moves);
-        bump(d);
-        Ok(Self { d, key: key.to_string(), cancelled, deadline: Instant::now() + MOVE_WAIT })
-    }
-
-    fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.cancelled.load(Ordering::SeqCst), "cancelled");
-        anyhow::ensure!(Instant::now() < self.deadline, "the session is still working; try again when its turn finishes");
-        Ok(())
-    }
-
-    /// Don't cut a turn in half, for agents that say when they're on one.
-    fn until_idle(&self, a: &dyn dino_core::agent::Agent, pid: u32) -> anyhow::Result<()> {
-        while a.busy(pid) == Some(true) {
-            self.check()?;
-            std::thread::sleep(std::time::Duration::from_millis(300));
-        }
-        self.check()
-    }
-
-    /// Nor the turn of dino's own session `s` on the same conversation.
-    fn until_restartable(&self, s: &Session) -> anyhow::Result<()> {
-        while !restartable(self.d, s) {
-            self.check()?;
-            std::thread::sleep(std::time::Duration::from_millis(300));
-        }
-        self.check()
-    }
-
-    /// No more waiting: off the list, unless it was cancelled first.
-    fn done(self) -> anyhow::Result<()> {
-        let flag = self.d.moves.lock().unwrap().remove(&self.key);
-        anyhow::ensure!(!flag.is_some_and(|f| f.load(Ordering::SeqCst)), "cancelled");
-        Ok(())
-    }
-}
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        let mut moves = self.d.moves.lock().unwrap();
-        if moves.get(&self.key).is_some_and(|f| Arc::ptr_eq(f, &self.cancelled)) {
-            moves.remove(&self.key);
-        }
-        drop(moves);
-        bump(self.d);
-    }
-}
-
-/// Stop waiting to continue conversation or shell `key` in dino (see `Waiting`).
-fn cancel_move(d: &Daemon, key: &str) -> anyhow::Result<()> {
-    let moves = d.moves.lock().unwrap();
-    let flag = moves.get(key).ok_or_else(|| anyhow::anyhow!("nothing there is waiting to move into dino"))?;
-    flag.store(true, Ordering::SeqCst);
-    Ok(())
+    let is = |s: &&Arc<Session>| !s.replaced.load(Ordering::Relaxed) && s.agent_session.lock().unwrap().as_deref() == Some(conversation);
+    let held = sessions.iter().filter(is).filter(|s| s.agent_id != "shell" && !headless(&s.agent_id, &s.args, false, None));
+    held.min_by_key(|s| s.pane.is_exited()).cloned()
 }
 
 /// Clients waiting on `StateChange` look again now.
@@ -5664,6 +5556,7 @@ mod tests {
             forked_from: None,
             fork_pending: false,
             typed: None,
+            takes: false,
         }
     }
 
@@ -5889,7 +5782,7 @@ mod tests {
     }
 
     /// dino never runs two processes on one conversation: a second start of it waits for the first
-    /// to end, an ended one won't resume while another runs it, and sessions saved on one become one.
+    /// to end, and so does an ended one resumed while another runs it.
     #[test]
     fn a_conversation_runs_in_one_session() {
         let d = shell_daemon();
@@ -5902,25 +5795,11 @@ mod tests {
         assert_eq!((there.session.as_deref(), there.then_here), (Some("9001"), true));
         assert!(!snapshot(&d, &waiting).ended);
         kill(&d, &second);
-        assert_eq!(holder(&d, "conv-a", None).map(|h| h.id.clone()).as_deref(), Some("9001"));
-        assert!(holder(&d, "conv-a", Some("9001")).is_none());
-        // One saved as ended comes back ended, and can't resume while the other runs.
+        // One saved as ended comes back ended. (Resumed, it waits too: `tests/lifecycle_lab.rs`.)
         let ended = spawn(&d, Launch { restore: Some(SavedSession { ended: true, ..saved_on("9003", "conv-a", 3) }), ..Launch::new("shell", vec![], None) }).unwrap();
         assert!(session(&d, &ended).pane.is_exited());
-        assert!(resume(&d, &ended).unwrap_err().to_string().contains("already"));
-        // The running one is who has it, ended rows or not.
-        assert_eq!(holder(&d, "conv-a", None).map(|h| h.id.clone()).as_deref(), Some("9001"));
         kill(&d, &first);
         kill(&d, &ended);
-
-        // Left by an older dino: one running stays over a newer that ended, and keeps a pin.
-        let older = SavedSession { label: Some("mine".into()), ..saved_on("1", "conv-b", 10) };
-        let newer = SavedSession { pinned: true, ..saved_on("2", "conv-b", 20) };
-        let ended = SavedSession { ended: true, ..saved_on("3", "conv-b", 30) };
-        let other = saved_on("4", "conv-c", 5);
-        let kept = one_per_conversation(vec![older, other, newer, ended]);
-        assert_eq!(kept.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["2", "4"]);
-        assert_eq!((kept[0].label.as_deref(), kept[0].pinned), (Some("mine"), true));
     }
 
     /// The account of an agent started by hand goes with it to every start, in its environment
@@ -5971,27 +5850,6 @@ mod tests {
         let start = std::panic::AssertUnwindSafe(|| spawn(&d, Launch { restore: Some(saved), ..Launch::new("shell", vec![], None) }));
         assert!(std::panic::catch_unwind(start).is_err(), "started in your home folder");
         assert!(d.sessions.lock().unwrap().is_empty());
-    }
-
-    /// Waiting to continue a conversation can be cancelled until it's done waiting, not after.
-    #[test]
-    fn waiting_to_take_over_can_be_cancelled() {
-        let d = shell_daemon();
-        let w = Waiting::start(&d, "77").unwrap();
-        assert!(Waiting::start(&d, "77").is_err(), "one wait per shell");
-        let Response::State { .. } = state(&d) else { panic!() };
-        cancel_move(&d, "77").unwrap();
-        assert_eq!(w.check().unwrap_err().to_string(), "cancelled");
-        assert_eq!(w.done().unwrap_err().to_string(), "cancelled");
-        assert!(d.moves.lock().unwrap().is_empty());
-        assert!(cancel_move(&d, "77").is_err(), "nothing waits");
-
-        let w = Waiting::start(&d, "78").unwrap();
-        w.done().unwrap();
-        assert!(cancel_move(&d, "78").is_err(), "too late: it's moving");
-        // Given up on (an error, a client gone): off the list.
-        drop(Waiting::start(&d, "79").unwrap());
-        assert!(d.moves.lock().unwrap().is_empty());
     }
 
     /// A stand-in for Claude Code's prompt: its footer says its mode, and Shift+Tab steps it
