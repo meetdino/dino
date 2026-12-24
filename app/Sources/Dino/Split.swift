@@ -108,7 +108,7 @@ extension DinoModel {
         if SplitChrome.shared.inheritDirectory {
             request["cwd"] = s.here ?? folder.path
         } else if s.host == nil {
-            request["cwd"] = FileManager.default.homeDirectoryForCurrentUser.path
+            request["cwd"] = Folders.home
         }
         // A shell beside a session on an SSH host runs on that host too.
         if let host = s.host { request["host"] = host }
@@ -190,37 +190,32 @@ extension DinoModel {
         dropPane(id)
     }
 
-    /// ⌘W in a split: the pane closes with what's in it, as in Ghostty: a shell ends, an agent is
-    /// archived. Asks first (`confirmClosing`).
+    /// ⌘W in a split: the pane closes. A shell in it ends, as in Ghostty (asking first when
+    /// something runs in it); an agent only leaves the split, and stays in the sidebar.
     func closePaneAndSession(_ id: String) {
         guard split(of: id) != nil, let s = sessions.first(where: { $0.id == id }) else { return }
-        guard confirmClosing([s], in: "pane") else { return }
+        guard s.agent_id == "shell" else { return dropPane(id) }
+        guard confirmEnding([s], in: "pane") else { return }
         dropPane(id, ending: true)
     }
 
-    /// The tree without pane `id`, without asking; ⌘Z puts the pane back. `ending` (⌘W): its
-    /// session goes too, as a helper shell's always does: a shell ends (⌘Z brings it back for a
-    /// while) and an agent is archived (resumed from Archived; ⌘Z can't). Focus goes where Ghostty
-    /// sends it: the pane before, or after the first one.
+    /// The tree without pane `id`, without asking; ⌘Z puts the pane back. `ending` (⌘W on a
+    /// shell's pane): the shell ends too, as a helper shell's always does (⌘Z brings it back for a
+    /// while). Focus goes where Ghostty sends it: the pane before, or after the first one.
     private func dropPane(_ id: String, ending: Bool = false) {
         guard let i = splits.firstIndex(where: { $0.contains(id) }) else { return }
         let t = splits[i]
         let next = t.afterClosing(id)
-        let shell = sessions.first { $0.id == id }?.agent_id == "shell"
-        let endsShell = t.isHelper(id) || ending && shell
-        let archives = ending && !shell && sessions.contains { $0.id == id }
+        let endsShell = t.isHelper(id) || ending
         let before = layoutBefore()
         if let rest = t.removing(id) { splits[i] = rest } else { splits.remove(at: i) }
         if ending { leaveTabs(id, splitWith: t) }
-        if !archives {
-            closed(since: before, members: [id], shells: endsShell ? [id] : [], name: "Close Pane") { [weak self] in
-                guard let self, self.split(of: id) != nil else { return }
-                self.dropPane(id, ending: ending)
-            }
+        closed(since: before, members: [id], shells: endsShell ? [id] : [], name: "Close Pane") { [weak self] in
+            guard let self, self.split(of: id) != nil else { return }
+            self.dropPane(id, ending: ending)
         }
         if endsShell { endShell(id) }
         if selected == id, let next { select(next) }
-        if archives { archiveNow(id) }
     }
 
     /// Session `id` leaves the tabs with its pane. Its split's tab stays where it was: when it
@@ -616,8 +611,9 @@ struct SplitWindowItems: View {
 }
 
 /// ⌘W closes what you're in, innermost first, like a tab in a terminal: the split pane you're
-/// typing in, else the side pane, else the tab, and the window only when no tab is open. What's in
-/// a pane or tab closes with it: a shell ends, an agent is archived.
+/// typing in, else the side pane, else the tab, and the window only when nothing is shown. A shell
+/// closes with its pane or tab; ⌘W never ends or archives an agent: its pane only leaves the split,
+/// and one shown on its own is left be (the sidebar archives it).
 struct CloseCommand: View {
     @EnvironmentObject var model: DinoModel
 
@@ -629,16 +625,17 @@ struct CloseCommand: View {
     }
 }
 
-/// What ⌘W closes right now: the pane, then a side pane, then the tab; the window only when there's
-/// no tab.
+/// What ⌘W closes right now: the pane, then a side pane, then the tab; nothing for an agent shown
+/// on its own; the window only when nothing is shown.
 enum CloseTarget {
-    case pane(String), sidePane(SidePane), tab(SessionInfo), window
+    case pane(String), sidePane(SidePane), tab(SessionInfo), nothing, window
 
     var title: String {
         switch self {
         case .pane: "Close Pane"
         case .sidePane(let p): p == .preview ? "Close Preview" : p == .tasks ? "Close Tasks" : "Close File"
         case .tab(let s): s.tmux != nil ? "Detach" : "Close Tab"
+        case .nothing: "Close Tab"
         case .window: "Close Window"
         }
     }
@@ -652,8 +649,15 @@ extension DinoModel {
         let split = shownSplit
         if split != nil, sidePane == nil || split?.contains(focusedTerminal) == true, let id = selected { return .pane(id) }
         if let p = sidePane { return .sidePane(p) }
-        if let s = selectedSession { return .tab(s) }
+        if let s = selectedSession { return tab(of: s.id) == nil ? .nothing : .tab(s) }
         return .window
+    }
+
+    /// ⇧⌘] and ⇧⌘[ have somewhere to go: a tab besides the one shown, or any tab from an agent
+    /// shown on its own.
+    var canCycleTabs: Bool {
+        let at = tab(of: selected)
+        return shownTabs.contains { $0 != at }
     }
 
     func closeCurrent() {
@@ -661,17 +665,18 @@ extension DinoModel {
         case .pane(let id): closePaneAndSession(id)
         case .sidePane: closeSidePane()
         case .tab(let s): closeTab(s)
+        case .nothing: break
         case .window: NSApp.keyWindow?.performClose(nil)
         }
     }
 
-    /// ⌘W on a tab, its ✕ and Ghostty's `close_tab`: the tab closes with every pane in it, as in
-    /// Ghostty: a shell ends, an agent is archived. Asks first (`confirmClosing`).
+    /// ⌘W on a tab, its ✕ and Ghostty's `close_tab`: the tab closes, and its shells end, as in
+    /// Ghostty. An agent in its split stays, in the sidebar. Asks first when a shell runs something.
     func closeTab(_ s: SessionInfo) {
         let members = split(of: s.id)?.panes ?? [s.id]
-        let inTab = members.compactMap { m in sessions.first { $0.id == m } }
-        guard confirmClosing(inTab, in: "tab") else { return }
-        dropTab(s.id, archiving: true)
+        let shells = members.compactMap { m in sessions.first { $0.id == m && $0.agent_id == "shell" } }
+        guard confirmEnding(shells, in: "tab") else { return }
+        dropTab(s.id)
     }
 
     /// What a tab is called: a shell by its folder, as in Ghostty; one running an agent typed

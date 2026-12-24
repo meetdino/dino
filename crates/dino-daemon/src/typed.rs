@@ -291,7 +291,6 @@ pub(crate) fn left(d: &Daemon, s: &Session) {
     *s.mode_seen.lock().unwrap() = mode::Seen::default();
     *s.rollout.lock().unwrap() = Default::default();
     *s.log.lock().unwrap() = Default::default();
-    *s.pending.lock().unwrap() = None;
     *s.asked.lock().unwrap() = None;
     *s.moving_to.lock().unwrap() = None;
     *s.forked_from.lock().unwrap() = None;

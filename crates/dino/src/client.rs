@@ -1,6 +1,6 @@
 //! Talking to dinod: start it on demand, make requests, attach terminal streams.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -62,7 +62,13 @@ pub enum Restarted {
     /// dinod was asked to stop meanwhile (`dino stop`), and stops: whoever asked wants it stopped,
     /// and the next one started is this dino anyway.
     Stopped,
+    /// dinod couldn't become this dino and is left stopped (`or_stop`), and why; or wasn't running.
+    Left(Option<String>),
 }
+
+/// How long dinod has to answer that it can't become another dino, or to let the connection go
+/// as it does: it saves its sessions and their screens first, which takes moments.
+const BECOMES_WITHIN: Duration = Duration::from_secs(20);
 
 /// Have the running dinod become this dino (the one at this path now: an update put it in the
 /// place of the one dinod runs), its sessions going on in their terminals (`Request::Handover`).
@@ -70,16 +76,28 @@ pub enum Restarted {
 /// it answers that it can't (an older dinod doesn't know the request), and is stopped; or the
 /// dino taking over ends (it couldn't read what it was handed, or didn't get to serving). A dinod
 /// asked to stop meanwhile stops, and stays stopped.
-pub fn restart() -> io::Result<Restarted> {
+///
+/// `or_stop`: where it doesn't come through, dinod is left stopped for whoever asked to start: the
+/// app, which registers its launch agent again first when an update changed it.
+pub fn restart(or_stop: bool) -> io::Result<Restarted> {
     let path = ipc::socket_path();
     let Ok(mut asked) = UnixStream::connect(&path) else {
+        if or_stop {
+            return Ok(Restarted::Left(None));
+        }
         connect()?;
         return Ok(Restarted::Started);
     };
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     ipc::write_json(&mut asked, &Request::Handover { exe: Some(exe) })?;
-    // It only answers when it can't; becoming this dino closes its end.
-    if let Ok((_, answer)) = ipc::read_frame(&mut asked) {
+    // It only answers when it can't; becoming this dino closes its end. One that does neither is
+    // stuck, and isn't waited for: what runs this goes on (the app opens again).
+    asked.set_read_timeout(Some(BECOMES_WITHIN))?;
+    let answer = ipc::read_frame(&mut asked);
+    if answer.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)) {
+        return Err(io::Error::other(format!("dino's background service didn't answer in {} s when asked to become this dino; it was left as it is", BECOMES_WITHIN.as_secs())));
+    }
+    if let Ok((_, answer)) = answer {
         let why = match serde_json::from_slice(&answer) {
             Ok(Response::Stopping) => return Ok(Restarted::Stopped),
             Ok(Response::Error { message }) => message,
@@ -90,6 +108,9 @@ pub fn restart() -> io::Result<Restarted> {
         while UnixStream::connect(&path).is_ok() && Instant::now() < gone {
             std::thread::sleep(Duration::from_millis(50));
         }
+        if or_stop {
+            return Ok(Restarted::Left(Some(why)));
+        }
         connect()?;
         return Ok(Restarted::Resumed(why));
     }
@@ -97,8 +118,12 @@ pub fn restart() -> io::Result<Restarted> {
     let until = Instant::now() + Duration::from_secs(45);
     while Instant::now() < until {
         let Ok(mut s) = UnixStream::connect(&path) else {
+            let why = "this dino couldn't take the running sessions over".to_string();
+            if or_stop {
+                return Ok(Restarted::Left(Some(why)));
+            }
             connect()?;
-            return Ok(Restarted::Resumed("this dino couldn't take the running sessions over".into()));
+            return Ok(Restarted::Resumed(why));
         };
         s.set_read_timeout(Some(Duration::from_secs(1)))?;
         if ipc::write_json(&mut s, &Request::Version).is_ok() && ipc::read_frame(&mut s).is_ok() {
@@ -241,8 +266,49 @@ fn visible(bytes: &[u8]) -> bool {
 
 /// `dino attach <id>`: relay between this terminal and the session. When its program ends the
 /// last screen stays up, and Enter resumes it in place; exits once the session is removed.
-/// Meant to run inside a real terminal surface (Ghostty), which does all the rendering.
+/// Meant to run inside a real terminal surface (Ghostty), which does all the rendering. Ends, and
+/// quietly, once the terminal has gone (the window or the app it was in closed): the session runs
+/// on in dinod.
 pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
+    match relay(id, fresh) {
+        Err(e) if e.downcast_ref::<io::Error>().and_then(io::Error::get_ref).is_some_and(|e| e.is::<Closed>()) => Ok(()),
+        other => other,
+    }
+}
+
+/// This terminal's output; an error writing it that says it has gone is `Closed`.
+struct Screen(io::Stdout);
+
+impl Write for Screen {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes).map_err(closed)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush().map_err(closed)
+    }
+}
+
+/// The terminal `dino attach` runs in has gone.
+#[derive(Debug)]
+struct Closed;
+
+impl std::fmt::Display for Closed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the terminal closed")
+    }
+}
+
+impl std::error::Error for Closed {}
+
+fn closed(e: io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(libc::EIO | libc::EPIPE | libc::ENXIO) => io::Error::other(Closed),
+        _ => e,
+    }
+}
+
+fn relay(id: &str, fresh: bool) -> anyhow::Result<()> {
     // Size changes come as SIGWINCH, taken by a thread of its own below: blocked here, before any
     // other thread starts, so none of those gets it. A handler of its own keeps it from being
     // dropped as ignored.
@@ -263,17 +329,16 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
     // In a dino pane (`--fresh`), what ran before attach (login(1)'s "Last login: …") isn't the
     // session's: start from a clean screen and scrollback, then its own replay. In someone's own
     // terminal, their scrollback stays.
+    let mut stdout = Screen(io::stdout());
     if fresh {
-        let mut out = io::stdout();
-        let _ = out.write_all(dino_daemon::START_OVER);
-        let _ = out.flush();
+        let _ = stdout.write_all(dino_daemon::START_OVER);
+        let _ = stdout.flush();
     }
     // This terminal reports its focus (mode 1004) to dinod, not to the program: the session's size
     // follows the client the user is looking at, and dinod tells the program if it asked. Kept on
     // whatever the program turns off. The terminal answers at once with the focus it has.
-    let mut out = io::stdout();
-    out.write_all(FOCUS_ON)?;
-    out.flush()?;
+    stdout.write_all(FOCUS_ON)?;
+    stdout.flush()?;
     // As this terminal last reported it: 0 not yet, 1 lost, 2 gained. Told again after a reattach.
     let focus = Arc::new(AtomicU8::new(0));
     // The session's program has ended: keys don't go to it, Enter resumes it.
@@ -288,10 +353,21 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
                 Ok(n) => n,
                 // A signal isn't the end of input; stopping here would leave a pane that ignores keys.
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                // The terminal has gone: nothing comes from it again, nor goes to it.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EIO | libc::ENXIO)) => std::process::exit(0),
+                Err(e) => {
+                    let _ = restore_terminal(&mut Screen(io::stdout()));
+                    crate::out::error(&anyhow::anyhow!("couldn't read this terminal: {e}"));
+                    std::process::exit(1);
+                }
             };
             if n == 0 {
-                break;
+                // Input from elsewhere (a pipe, /dev/null) ended: the terminal is still there, and
+                // left as it was found.
+                if !stdin.is_terminal() {
+                    let _ = restore_terminal(&mut Screen(io::stdout()));
+                }
+                std::process::exit(0);
             }
             let (keys, focused) = take_focus(&buf[..n]);
             if let Some(on) = focused {
@@ -350,7 +426,6 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
         }
     });
 
-    let mut stdout = io::stdout();
     // After a reattach: what's arrived so far, held back (with the old screen left up) until the
     // agent has drawn something, so a restart doesn't blank the pane while it starts.
     let mut held: Option<(Vec<u8>, Instant)> = None;
@@ -418,10 +493,15 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
         ended.store(false, Ordering::Relaxed);
         held = Some((Vec::new(), Instant::now()));
     }
+    Ok(restore_terminal(&mut stdout)?)
+}
+
+/// Leave the terminal usable: out of raw mode, and modes the session's program may have left on
+/// undone.
+fn restore_terminal(stdout: &mut Screen) -> io::Result<()> {
     crossterm::terminal::disable_raw_mode()?;
-    // Leave the terminal usable: undo modes the app may have left on.
     stdout.write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[?1004l\x1b[?25h\x1b[<u\x1b[0m\r\n")?;
-    Ok(())
+    stdout.flush()
 }
 
 const FOCUS_ON: &[u8] = b"\x1b[?1004h";

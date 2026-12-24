@@ -572,6 +572,7 @@ fn agent(o: &Opts) -> anyhow::Result<()> {
         reveal: false,
         tmux: None,
         stay: false,
+        chosen: false,
     };
     match crate::client::request(&req)? {
         Response::Created { id } if by.is_some() => {

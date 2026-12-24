@@ -458,10 +458,6 @@ impl Agent for CodeWhale {
         }
     }
 
-    fn resume_keeps(&self) -> &'static [&'static str] {
-        &["model", "bypass"]
-    }
-
     // Its own model, and no Full Access: `--yolo` is dropped on resume. Asking, said, so a
     // posture in its settings doesn't stand in for it.
     fn resumed(&self, session: &str, c: Controls) -> Controls {
@@ -727,7 +723,6 @@ mod tests {
         let auto = CodeWhale.resumed("not-on-this-mac", Controls { mode: Some("auto".into()), ..Controls::default() });
         assert_eq!(auto.mode.as_deref(), Some("auto"), "--approval-policy does");
         assert_eq!(CodeWhale.resumed("x", Controls::default()), Controls::default());
-        assert_eq!(CodeWhale.resume_keeps(), ["model", "bypass"]);
     }
 
     #[test]

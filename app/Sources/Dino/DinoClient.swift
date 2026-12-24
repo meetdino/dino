@@ -38,10 +38,6 @@ struct SessionInfo: Codable, Identifiable, Equatable {
     var local_url: String?
     /// The mode, model and effort it runs with; nil from an older dinod.
     var controls: Controls?
-    /// Asked for mid-turn; applied (by a restart) once the turn is over.
-    var pending: Controls?
-    /// The permission mode the agent says it's in; differs from `controls` after Claude's Shift+Tab.
-    var agent_mode: String?
     /// The model the agent says it's on, once it has said; differs from what it was started with
     /// after `/model` in it. Nil from an older dinod.
     var agent_model: String?
@@ -106,6 +102,9 @@ struct SessionInfo: Codable, Identifiable, Equatable {
     /// The session its conversation was forked from: by dino (Fork Session), or in the agent
     /// (Claude's /branch, Codex's /fork).
     var forked_from: ForkedFrom?
+    /// Started to answer one prompt and leave, with no screen to open (Claude's `-p`): not in the
+    /// sidebar. Nil from an older dinod.
+    var headless: Bool?
 
     /// All its turn left running is a server: the ports it listens on ("3000, 8080").
     var serving: String? {
@@ -483,23 +482,12 @@ struct Knobs: Codable, Equatable {
     var default_model: String?
     /// Every effort its models take, lowest first.
     var efforts: [String]
-    /// Changing a control restarts the agent, resuming its conversation.
-    var restart: Bool
     /// What the agent itself calls each mode ("Manual" for Claude's ask); nil from an older dinod.
     var mode_labels: [String: String]?
-    /// What a conversation it resumes keeps as it was ("model", a mode id): fixed for a running
-    /// session, open for a new one. Nil from an older dinod.
-    var resume_keeps: [String]? = nil
-    /// Its mode switches in place (Claude's Shift+Tab) where it can, rather than by restarting it.
-    /// Nil from an older dinod.
-    var live_modes: Bool? = nil
-
-    /// A running session can't change `what` (see `resume_keeps`).
-    func keeps(_ what: String) -> Bool { resume_keeps?.contains(what) ?? false }
 
     var any: Bool { !modes.isEmpty || model || !efforts.isEmpty }
 
-    static let none = Knobs(modes: [], model: false, models: [], default_model: nil, efforts: [], restart: false)
+    static let none = Knobs(modes: [], model: false, models: [], default_model: nil, efforts: [])
 
     /// A mode in the agent's own words, else dino's.
     func modeLabel(_ id: String?) -> String {
@@ -550,10 +538,7 @@ extension Knobs {
         models = (try? c.decodeIfPresent([ModelInfo].self, forKey: .models)) ?? []
         default_model = try c.decodeIfPresent(String.self, forKey: .default_model)
         efforts = try c.decodeIfPresent([String].self, forKey: .efforts) ?? []
-        restart = try c.decodeIfPresent(Bool.self, forKey: .restart) ?? false
         mode_labels = try? c.decodeIfPresent([String: String].self, forKey: .mode_labels)
-        resume_keeps = try? c.decodeIfPresent([String].self, forKey: .resume_keeps)
-        live_modes = try? c.decodeIfPresent(Bool.self, forKey: .live_modes)
     }
 }
 
@@ -772,33 +757,11 @@ private struct StatsResponse: Decodable {
     var report: StatsReport
 }
 
+/// Decoded as declared: a field added here is read, with no list of them to keep up as well.
 struct Response: Decodable {
     var type: String
+    /// A state reply's; `found` and `archived` replies have their own types.
     var sessions: [SessionInfo]?
-
-    enum CodingKeys: String, CodingKey { case type, sessions, quotas, power, limits, leftovers, claude_accounts, codex_accounts, launchers, id, message, version, dino, installed, launchd, build, exe }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        type = try c.decode(String.self, forKey: .type)
-        // `sessions` means SessionInfo only in a state reply.
-        sessions = type == "state" ? try c.decodeIfPresent([SessionInfo].self, forKey: .sessions) : nil
-        quotas = try c.decodeIfPresent([QuotaInfo].self, forKey: .quotas)
-        power = try c.decodeIfPresent(PowerInfo.self, forKey: .power)
-        limits = try c.decodeIfPresent([AgentLimit].self, forKey: .limits)
-        leftovers = try c.decodeIfPresent([Leftover].self, forKey: .leftovers)
-        claude_accounts = try c.decodeIfPresent([ClaudeAccountInfo].self, forKey: .claude_accounts)
-        codex_accounts = try c.decodeIfPresent([ClaudeAccountInfo].self, forKey: .codex_accounts).map(AccountsKind.codex.mark)
-        launchers = try c.decodeIfPresent([LauncherInfo].self, forKey: .launchers)
-        id = try c.decodeIfPresent(String.self, forKey: .id)
-        message = try c.decodeIfPresent(String.self, forKey: .message)
-        version = try c.decodeIfPresent(UInt64.self, forKey: .version)
-        dino = try c.decodeIfPresent(String.self, forKey: .dino)
-        installed = try c.decodeIfPresent(String.self, forKey: .installed)
-        launchd = try c.decodeIfPresent(String.self, forKey: .launchd)
-        build = try c.decodeIfPresent(String.self, forKey: .build)
-        exe = try c.decodeIfPresent(String.self, forKey: .exe)
-    }
     var quotas: [QuotaInfo]?
     var power: PowerInfo?
     /// Agents at their limit; nil when none is (and from an older dinod).
@@ -823,6 +786,10 @@ struct Response: Decodable {
     /// Which build of dino it is (the commit), and the binary it runs from; nil from an older dinod.
     var build: String?
     var exe: String?
+    /// It can become the dino of a new build of this app in place, its sessions running on, and
+    /// whether it did (launchd hasn't started the build it is now); nil from an older dinod.
+    var handover: Int?
+    var took_over: Bool?
 }
 
 /// Keeping agents running with the lid closed, as dinod sees it.
@@ -928,6 +895,10 @@ final class DinoConnection: @unchecked Sendable {
     init(path: String) throws {
         fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw DinoError.socket("socket() failed") }
+        // A write after the other end has gone is an error, not SIGPIPE ending the app: ssh's
+        // forward takes a connection, then lets it go when the other Mac's dinod can't take it.
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8CString)
@@ -938,10 +909,9 @@ final class DinoConnection: @unchecked Sendable {
         let ok = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-        guard ok == 0 else {
-            close(fd)
-            throw DinoError.socket("Can't connect to dino's background service at \(path).")
-        }
+        // Not closed here: `deinit` runs for an init that throws once `fd` is set, and a second
+        // close could take another thread's file (a pipe just opened with the same number).
+        guard ok == 0 else { throw DinoError.socket("Can't connect to dino's background service at \(path).") }
     }
 
     deinit { close(fd) }
@@ -1105,11 +1075,6 @@ final class DinoConnection: @unchecked Sendable {
         try JSONDecoder().decode(PreviewLogResponse.self, from: send(["type": "preview_log", "id": session, "name": name])).text
     }
 
-    /// Change mode, model or effort. The agent restarts, resuming its conversation; mid-turn, once the turn is over.
-    func setControls(session: String, controls: Controls) throws {
-        _ = try send(["type": "set_controls", "id": session, "controls": controls.json])
-    }
-
     /// Stop a server the session's agent left running in the background.
     func stopServer(session: String, task: String) throws {
         _ = try send(["type": "stop_server", "id": session, "task": task])
@@ -1166,6 +1131,9 @@ final class DinoConnection: @unchecked Sendable {
             let message = err.message ?? "error"
             // A request this dinod predates: it's still running an older build than the app.
             if message.hasPrefix("bad request: unknown variant") {
+                if let remote = DinoEnvironment.remote {
+                    throw DinoError.daemon("The dino on \(remote.host) is older than this app and can't do this yet. Update dino on that Mac.")
+                }
                 throw DinoError.daemon("dino's background service is older than this app and can't do this yet. To restart it, run `dino stop` in a terminal, then click Start Background Service in dino. Your sessions come back.")
             }
             throw DinoError.daemon(message)
@@ -1207,9 +1175,15 @@ enum DinoEnvironment {
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
-        let path = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        // Waited for without `waitUntilExit`, which runs the run loop: asked first from a view's
+        // update (a pane's terminal, where nothing started dinod before), SwiftUI re-entered its
+        // update and the app aborted.
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
+        let ran = (try? p.run()) != nil
+        let said = ran ? out.fileHandleForReading.readDataToEndOfFile() : Data()
+        if ran { exited.wait() }
+        let path = String(data: said, encoding: .utf8) ?? ""
         return path.isEmpty ? (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin") : path
     }()
 
@@ -1232,10 +1206,20 @@ enum DinoEnvironment {
         return NSString(string: "~/.local/bin/dino").expandingTildeInPath
     }()
 
+    /// The Mac whose dino this app shows when it isn't this one (File → Connect to Mac…): its
+    /// dinod, reached over SSH (Remote.swift), is never started, stopped or updated from here.
+    static let remote: RemoteMac? = RemoteMac.chosen()
+    static var isRemote: Bool { remote != nil }
+
     /// `$DINO_HOME` points the app at a second, isolated dinod (as it does the CLI). A build made
     /// for one (scripts/release.sh's `DINO_AGENT_HOME`) says which in Info.plist, so it uses that
     /// one however it's opened (Finder, a relaunch after an update), as do the programs it starts.
+    /// Connected to another Mac, it's that Mac's folder here, whose `dinod.sock` SSH forwards.
     static let home: String = {
+        if let remote {
+            setenv("DINO_HOME", remote.folder, 1)
+            return remote.folder
+        }
         if let home = ProcessInfo.processInfo.environment["DINO_HOME"] { return home }
         if let home = Bundle.main.object(forInfoDictionaryKey: "DinoHome") as? String, !home.isEmpty {
             setenv("DINO_HOME", home, 1)
@@ -1245,11 +1229,17 @@ enum DinoEnvironment {
     }()
     static let socketPath = "\(home)/dinod.sock"
 
-    /// `dino ping` starts dinod (with the login PATH) if it isn't running.
-    static func ensureDaemon() throws {
+    /// `dino ping` starts dinod (with the login PATH) if it isn't running. `restart`: `dino restart
+    /// --or-stop`, which has a running one become this app's dino in place, its sessions running
+    /// on, and leaves it stopped where that doesn't come through (`DinoModel.restartDaemon`
+    /// starts it then, through the launch agent).
+    /// Never for another Mac's dinod (`remote`): that one is its own Mac's to start and update.
+    static func ensureDaemon(restart: Bool = false, remote: Bool = isRemote) throws {
+        guard !remote else { throw DinoError.daemon(RemoteMac.notOurs) }
+        let command = restart ? "restart" : "ping"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: dinoBinary)
-        p.arguments = ["ping"]
+        p.arguments = restart ? [command, "--or-stop"] : [command]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = loginPath
         p.environment = env
@@ -1266,7 +1256,7 @@ enum DinoEnvironment {
         guard p.terminationStatus == 0 else {
             // What it said, not a guess: on a new Mac, say, the folder it couldn't make.
             let why = String(decoding: said, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw DinoError.daemon("dino's background service didn't start: \(why.isEmpty ? "`dino ping` exited with \(p.terminationStatus)" : why)")
+            throw DinoError.daemon("dino's background service didn't start: \(why.isEmpty ? "`dino \(command)` exited with \(p.terminationStatus)" : why)")
         }
     }
 }

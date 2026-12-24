@@ -123,6 +123,10 @@ enum DinodLog {
     static var url: URL { URL(fileURLWithPath: DinoEnvironment.home).appendingPathComponent("dinod.log") }
 
     @MainActor static func reveal(_ model: DinoModel) {
+        if let remote = DinoEnvironment.remote {
+            model.error = "dinod's log is on \(remote.host), at \(remote.dinoFolder)/dinod.log."
+            return
+        }
         let log = url
         if FileManager.default.fileExists(atPath: log.path) {
             NSWorkspace.shared.activateFileViewerSelecting([log])

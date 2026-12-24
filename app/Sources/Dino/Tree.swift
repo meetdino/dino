@@ -386,8 +386,8 @@ struct ArchiveToggle: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(on ? "Back to every session" : "Archived (\(model.archived.count)): " + SessionFilter.archived.help)
-        .accessibilityLabel(on ? "Back to sessions" : "Archived, \(model.archived.count)")
+        .help(on ? "Back to every session" : "Archived (\(model.listedArchive.count)): " + SessionFilter.archived.help)
+        .accessibilityLabel(on ? "Back to sessions" : "Archived, \(model.listedArchive.count)")
     }
 }
 
@@ -741,7 +741,7 @@ struct RepoRows: View {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(place.path, forType: .string)
         }
-        Button("Show in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: place.path) }
+        ShowInFinder(path: place.path, inside: true)
     }
 
     /// The branch itself for the chip, as `git` would print it, not a commit subject.
@@ -837,25 +837,15 @@ extension SessionInfo {
     /// Why features that need the session's folder on this Mac are off, for a session on an SSH host.
     var remoteReason: String? { host.map { "Not available for sessions on \($0): the folder is on that machine, not on your Mac" } }
 
+    /// Why the preview can't show its dev server: it serves on another machine, where this Mac's
+    /// `localhost` doesn't reach.
+    var previewReason: String? {
+        remoteReason ?? DinoEnvironment.remote.map { "Not available while connected to \($0.host): its pages are served on that Mac, not this one" }
+    }
+
     /// Where it is now: a shell follows its `cd`s (and so does an agent typed into it); everything
     /// else stays in the folder it started in.
     var here: String? { agent_id == "shell" && host == nil ? shell_cwd ?? cwd : cwd }
-}
-
-/// The SSH host a session runs on, beside its name in the toolbar.
-struct HostChip: View {
-    let host: String
-
-    var body: some View {
-        Label(host, systemImage: "server.rack")
-            .labelStyle(.titleAndIcon)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(.quaternary, in: Capsule())
-            .help("Running on \(host) over SSH")
-    }
 }
 
 /// The sessions on one SSH host, under the host's name.

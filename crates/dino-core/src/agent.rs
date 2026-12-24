@@ -149,14 +149,8 @@ pub trait Agent: Sync {
     fn at_prompt(&self, _screen: &str) -> bool {
         false
     }
-    /// The key that steps it to its next permission mode in place, without a restart (Claude's
-    /// Shift+Tab), and the modes it steps through in order as far as dino knows, for a session
-    /// started with `args` (its mode flags included). `None` when it has no such key.
-    fn mode_cycle(&self, _args: &[String]) -> Option<(&'static str, Vec<&'static str>)> {
-        None
-    }
-    /// Arguments that put `mode` in its mode key's cycle (see `mode_cycle`) without starting in
-    /// it (Claude's `--allow-dangerously-skip-permissions` for bypass), for a session in `cwd`
+    /// Arguments that put `mode` in its own mode key's cycle (Claude's Shift+Tab) without starting
+    /// in it (Claude's `--allow-dangerously-skip-permissions` for bypass), for a session in `cwd`
     /// whose config folder is `config` (its `CLAUDE_CONFIG_DIR`, if it has one). None when it has
     /// no such flag, or when the flag would bring up a question as it starts.
     fn reach_args(&self, _mode: &str, _cwd: &Path, _config: Option<&Path>) -> Vec<String> {
@@ -267,11 +261,6 @@ pub trait Agent: Sync {
     fn resume_args(&self, session: &str) -> (Vec<String>, Vec<String>) {
         self.session_args(&mut Some(session.to_string()), true)
     }
-    /// What a conversation it resumes keeps as it was saved, whatever its flags say: "model", or a
-    /// mode id. Those can't be changed for a session that has one.
-    fn resume_keeps(&self) -> &'static [&'static str] {
-        &[]
-    }
     /// `c`, as it will run when it resumes conversation `session`: what that keeps, and the mode
     /// it falls back to.
     fn resumed(&self, _session: &str, c: Controls) -> Controls {
@@ -315,6 +304,10 @@ pub trait Agent: Sync {
     fn status_source(&self) -> StatusSource;
     /// Whether process `pid` of it is on a turn, when it says; `None` when it doesn't.
     fn busy(&self, _pid: u32) -> Option<bool> {
+        None
+    }
+    /// What process `pid` of it says itself that it waits on from the user, in a few words.
+    fn waits_on_user(&self, _pid: u32) -> Option<String> {
         None
     }
     /// The conversation process `pid` of it is on, for agents that name it themselves.
@@ -451,6 +444,17 @@ pub trait Agent: Sync {
     /// person could take over, so never found running "on this Mac".
     fn headless(&self, _args: &[String]) -> bool {
         false
+    }
+    /// Whether arguments `args` have it answer the one prompt in them and leave, drawing no screen
+    /// and taking no input (Claude's `-p`, `codex exec`). Narrower than `headless`, whose servers
+    /// and commands (`claude auth login`, `claude attach`) can have a screen to use.
+    fn is_one_shot(&self, args: &[String]) -> bool {
+        self.reopened(args).is_some()
+    }
+    /// For such a run, the arguments to open its conversation with, to talk to: `args` without its
+    /// prompt and what only a run that leaves takes. `None` for any other.
+    fn reopened(&self, _args: &[String]) -> Option<Vec<String>> {
+        None
     }
     /// What's typed after its command to open again what arguments `args` opened, when that's
     /// conversations running somewhere else shown in this terminal (Claude Code's background
@@ -634,6 +638,33 @@ fn positionals(args: &[String], cli: &Cli) -> Option<Vec<usize>> {
     Some(positional)
 }
 
+/// The options in `args` that `cli` knows, with their values: no other words, no other options.
+pub(crate) fn known_options(args: &[String], cli: &Cli) -> Vec<String> {
+    let is_option = |a: &str| a.len() > 1 && a.starts_with('-');
+    let mut out = vec![];
+    let mut i = 0;
+    while i < args.len() && args[i] != "--" {
+        let name = args[i].split('=').next().unwrap_or_default();
+        let words = args[i + 1..].iter().take_while(|a| !is_option(a)).count();
+        let takes = if args[i].contains('=') || cli.flags.contains(&name) {
+            Some(0)
+        } else if cli.value.contains(&name) {
+            Some(usize::from(i + 1 < args.len()))
+        } else if cli.optional.contains(&name) {
+            Some(words.min(1))
+        } else {
+            cli.variadic.contains(&name).then_some(words)
+        };
+        let known = [cli.flags, cli.value, cli.optional, cli.variadic].iter().any(|l| l.contains(&name));
+        if let Some(n) = takes.filter(|_| known) {
+            out.extend_from_slice(&args[i..=i + n]);
+            i += n;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// The subcommand `args` run, with what follows it, and the options before it; `None` when their
 /// first word isn't one of `cli`'s commands.
 pub(crate) fn command<'a>(args: &'a [String], cli: &Cli) -> Option<(&'a [String], &'a [String])> {
@@ -796,6 +827,39 @@ mod tests {
             assert_eq!(claude.conversation_in(&a(not)), None, "{not:?}");
         }
         assert!(claude.names_its_conversation() && !agent("codex").unwrap().names_its_conversation());
+    }
+
+    #[test]
+    fn one_shot_runs_answer_a_prompt_and_leave() {
+        let a = |s: &[&str]| strings(s);
+        let (claude, codex) = (agent("claude").unwrap(), agent("codex").unwrap());
+        assert!(claude.is_one_shot(&a(&["-p", "hi", "-w", "x"])) && claude.is_one_shot(&a(&["--model", "opus", "--print", "hi"])));
+        assert!(codex.is_one_shot(&a(&["exec", "hi"])) && codex.is_one_shot(&a(&["e", "hi"])));
+        // With a screen: a prompt to start on, and commands that ask or show something.
+        for args in [&["fix the build"][..], &["--resume", "x"], &["auth", "login"], &["attach", "79c1e57a"], &[]] {
+            assert!(!claude.is_one_shot(&a(args)), "{args:?}");
+        }
+        assert!(!codex.is_one_shot(&a(&["--dangerously-bypass-approvals-and-sandbox", "fix the build"])) && !codex.is_one_shot(&a(&["login"])));
+        assert!(!agent("shell").is_some_and(|s| s.is_one_shot(&a(&["-p"]))));
+    }
+
+    /// Opened to talk to, a run keeps what it ran with (the tools denied it, its sandbox) and
+    /// loses its prompt and what made it leave.
+    #[test]
+    fn a_one_shot_run_opens_to_talk_to_with_what_it_ran_with() {
+        let open = |agent_id: &str, args: &[&str]| agent(agent_id).unwrap().reopened(&strings(args)).map(|a| a.join(" "));
+        let run = ["-p", "--dangerously-skip-permissions", "--output-format", "text", "--disallowed-tools", "Bash(rm:*)", "WebFetch", "--model=opus"];
+        assert_eq!(open("claude", &run).unwrap(), "--dangerously-skip-permissions --disallowed-tools Bash(rm:*) WebFetch --model=opus");
+        assert_eq!(open("claude", &["--output-format=json", "--print"]).unwrap(), "");
+        // Claude leaves at once given these without `-p`.
+        for only in ["--no-session-persistence", "--include-partial-messages", "--replay-user-messages", "--forward-subagent-text", "--include-hook-events"] {
+            assert_eq!(open("claude", &["-p", only, "--model", "opus"]).unwrap(), "--model opus", "{only}");
+        }
+        assert_eq!(open("claude", &["-p", "--json-schema", "{}", "--max-budget-usd", "5", "--verbose"]).unwrap(), "--verbose");
+        assert_eq!(open("claude", &["--model", "opus"]), None);
+        assert_eq!(open("codex", &["exec", "--json", "-s", "read-only", "-c", "a=1", "--skip-git-repo-check", "fix it"]).unwrap(), "-s read-only -c a=1");
+        assert_eq!(open("codex", &["e", "-m", "o3", "--", "fix it"]).unwrap(), "-m o3");
+        assert_eq!(open("codex", &["fix it"]), None);
     }
 
     #[test]
@@ -1017,16 +1081,5 @@ mod tests {
         assert_eq!(said("kimi", r#"{"type":"config.update","agentId":"main","modelAlias":"__kimi_env_model__"}"#), None, "its environment's, which `-m` can't name");
         assert_eq!(said("kimi", r#"{"type":"llm.request","agentId":"main","model":"kimi-k2","time":1790739703600}"#), None);
         assert_eq!(said("cursor", r#"{"role":"user","message":{"content":[]}}"#), None, "its record names no model");
-    }
-
-    #[test]
-    fn claude_steps_through_bypass_only_when_started_with_it_allowed() {
-        let claude = agent("claude").unwrap();
-        let cycle = |args: &[&str]| claude.mode_cycle(&strings(args)).map(|(key, order)| (key, order.join(" ")));
-        assert_eq!(cycle(&["--model", "haiku"]), Some(("\x1b[Z", "ask edits plan auto".into())));
-        assert_eq!(cycle(&["--permission-mode", "bypassPermissions"]).unwrap().1, "ask edits plan bypass auto");
-        assert_eq!(cycle(&["--allow-dangerously-skip-permissions"]).unwrap().1, "ask edits plan bypass auto");
-        assert_eq!(cycle(&["--permission-mode", "plan"]).unwrap().1, "ask edits plan auto");
-        assert_eq!(agent("codex").unwrap().mode_cycle(&[]), None);
     }
 }

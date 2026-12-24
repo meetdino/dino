@@ -45,6 +45,12 @@ struct DinoApp: App {
                         if id == QuickTerminal.shared.sessionID { QuickTerminal.shared.show() } else { model.select(id) }
                     }
                     Notifier.setUp()
+                    // Not kept for macOS to reopen: its frame is kept by its autosave name, its
+                    // panes come back from dinod, and the state macOS saves is thrown away at each
+                    // quit (Close windows when quitting) though dino waited for it to be saved.
+                    for window in NSApp.windows where window.identifier?.rawValue.hasPrefix("main") == true {
+                        window.isRestorable = false
+                    }
                     model.start()
                     // Back in a reopened window: the session you had keeps the keyboard.
                     if let id = model.selected { model.select(id) }
@@ -90,9 +96,10 @@ struct DinoApp: App {
                 // Anywhere: where (here, recent, GitHub, a URL, a new project), then which agent.
                 Button("New Session Elsewhere…") { model.startSession() }
                     .disabled(model.launchers.isEmpty)
+                // It makes the folder (and a repo) on this Mac.
                 Button("New Project…") { model.showNewProject = true }
                     .keyboardShortcut("n", modifiers: [.command, .option, .shift])
-                    .disabled(model.launchers.isEmpty)
+                    .disabled(model.launchers.isEmpty || !Folders.here)
                 Button("New Automation…") { model.newTask() }
                 Divider()
                 Button("New Tab") { model.newShell() }
@@ -102,10 +109,15 @@ struct DinoApp: App {
                 Divider()
                 Button("Open Folder…") { model.openFolderToStart() }
                     .keyboardShortcut("o")
+                    .disabled(!Folders.here)
                 Button("Open File…") { model.chooseFile() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .disabled(!Folders.here)
                 Button(SessionSearch.title) { model.showSessionSearch = true }
                     .keyboardShortcut("k")
+                Divider()
+                RemoteMenuItems(connecting: $model.showConnectToMac)
+                Divider()
                 Button("Continue a Session…") {
                     model.loadFound()
                     model.showContinue = true
@@ -129,13 +141,14 @@ struct DinoApp: App {
                 Button("Quick Terminal") { QuickTerminal.shared.toggle() }
                     .disabled(model.launchers.isEmpty)
                 Divider()
-                // The toolbar's panes, with its keys: ⌥⌘C, ⌥⌘P, ⌥⌘T. ⇧⌘D is Split Down, as in Ghostty.
+                // The side panes, with their keys: ⌥⌘C, ⌥⌘P, ⌥⌘T (Tasks too while the toolbar has no
+                // button for it). ⇧⌘D is Split Down, as in Ghostty.
                 Button(model.showReview ? "Hide Changes" : "Show Changes") { model.showReview.toggle() }
                     .keyboardShortcut("c", modifiers: [.command, .option])
                     .disabled(!model.showReview && model.selectedSession?.host != nil)
                 Button(model.sidePane == .preview ? "Hide Preview" : "Show Preview") { model.togglePreview() }
                     .keyboardShortcut("p", modifiers: [.command, .option])
-                    .disabled(model.sidePane != .preview && model.selectedSession?.host != nil)
+                    .disabled(model.sidePane != .preview && model.selectedSession?.previewReason != nil)
                 Button(model.sidePane == .tasks ? "Hide Tasks" : "Show Tasks") { model.toggleTasks() }
                     .keyboardShortcut("t", modifiers: [.command, .option])
                     .disabled(model.sidePane != .tasks && !(model.selectedSession?.reportsTasks ?? false))
@@ -169,7 +182,6 @@ struct DinoApp: App {
                     Button("Fork with Options…") { model.forking = model.selectedSession }
                         .keyboardShortcut("b", modifiers: [.command, .option, .control])
                         .disabled(!(model.selectedSession.map(model.canFork) ?? false))
-                    ControlMenuItems().environmentObject(model)
                     if let s = model.selectedSession { UsingMenuItems(session: s, last: true).environmentObject(model) }
                 }
                 Divider()
@@ -186,8 +198,8 @@ struct DinoApp: App {
                     .disabled(model.selectedSession == nil)
                     Button("Mark as Unread") { if let id = model.selectedSession?.id { model.markUnread(id) } }
                         .disabled(model.selectedSession == nil || model.selectedSession?.exited == true)
-                    Button("Rename…") { if let id = model.selectedSession?.id { model.renaming = Renaming(id: id, place: .tab) } }
-                        .disabled(model.selectedSession == nil)
+                    Button("Rename…") { if let id = model.selectedSession?.id { model.startRenaming(id) } }
+                        .disabled(!model.canRename(model.selected))
                     if let s = model.selectedSession {
                         Divider()
                         CopyItems(session: s)
@@ -226,10 +238,10 @@ struct DinoApp: App {
                     // Along the tab bar, as in Ghostty, Safari and every terminal.
                     Button("Show Next Tab") { model.cycleTabs(by: 1) }
                         .keyboardShortcut("]", modifiers: [.command, .shift])
-                        .disabled(model.shownTabs.count < 2)
+                        .disabled(!model.canCycleTabs)
                     Button("Show Previous Tab") { model.cycleTabs(by: -1) }
                         .keyboardShortcut("[", modifiers: [.command, .shift])
-                        .disabled(model.shownTabs.count < 2)
+                        .disabled(!model.canCycleTabs)
                     // ⌘1…⌘9: the tabs, as in Ghostty and browsers.
                     ForEach(Array(model.shownTabs.prefix(9).enumerated()), id: \.element) { i, id in
                         if let s = model.sessions.first(where: { $0.id == id }) {
@@ -288,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Run as a regular app with a Dock icon and menu bar even when launched from a binary, and
         // come forward then, as nothing else brings it. Opened by Launch Services (Finder, the Dock,
         // `open`; launchd is its parent), coming forward is Launch Services' call: `open -g`, and
-        // dino reopening after an update while you're elsewhere (`Updates.reopenAfterQuit`), stay
+        // dino reopening after an update while you're elsewhere (`Updates.afterQuit`), stay
         // behind your windows.
         NSApp.setActivationPolicy(.regular)
         if getppid() != 1 { NSApp.activate(ignoringOtherApps: true) }
@@ -299,10 +311,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         QuickTerminal.shared.registerKey()
         desktopKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             if e.window is QuickPanel { return QuickTerminal.shared.key(e) ? nil : e }
-            // Esc closes the toolbar's pickers wherever the keyboard is: their rows are buttons,
-            // which don't take Esc themselves.
-            if e.keyCode == 53, let model = self?.model, model.controlPicker != nil || model.showPR || model.showPalette || model.showSessionSearch {
-                model.controlPicker = nil
+            // Esc closes the PR popover and the palettes wherever the keyboard is: their rows are
+            // buttons, which don't take Esc themselves.
+            if e.keyCode == 53, let model = self?.model, model.showPR || model.showPalette || model.showSessionSearch {
                 model.showPR = false
                 model.showPalette = false
                 model.showSessionSearch = false
@@ -350,7 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard model.shownSplit != nil || model.sidePane != nil else { return false }
             model.closeFocusedPane()
         case ([.command, .shift], "b"), ([.command, .shift], "B"):
-            guard model.sidePane == .preview || model.selectedSession?.host == nil else { return false }
+            guard model.sidePane == .preview || model.selectedSession?.previewReason == nil else { return false }
             model.togglePreview()
         case ([.command], ";"):
             guard let s = model.selectedSession else { return false }
@@ -376,6 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Quits as ⌘Q does. Still running after it, the quit was called off: its sender hears so, as
     /// from AppKit's own handler.
     @objc private func quitEvent(_: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        QuitClock.mark("asked to by an Apple Event")
         NSApp.terminate(nil)
         reply.setParam(NSAppleEventDescriptor(int32: Int32(userCanceledErr)), forKeyword: AEKeyword(keyErrorNumber))
     }
@@ -404,10 +416,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Agents run in dinod, not in the app, so quitting leaves them running unless you say otherwise.
     /// Quitting to install an update restarts dinod instead, into the new dino (Updates.swift).
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
+        QuitClock.mark("asked whether it may")
+        let reply = shouldTerminate()
+        QuitClock.mark(reply == .terminateNow ? "may" : reply == .terminateCancel ? "may not" : "may later")
+        return reply
+    }
+
+    func applicationWillTerminate(_: Notification) {
+        QuitClock.mark("quitting")
+        // Run first of what exit() runs (the last one set up): how long the rest of quitting took.
+        atexit { NSLog("dino quit: exiting") }
+        Tunnel.shared.stop()
+        SwitchMac.reopenAfterQuit()
+    }
+
+    private func shouldTerminate() -> NSApplication.TerminateReply {
         if let model, let quit = Updates.shared.quitForUpdate(model) {
             return quit ? .terminateNow : .terminateCancel
         }
-        guard let model, !model.daemonDown, !model.sessions.isEmpty, !QuitChoice.systemIsGoingDown else {
+        // Another Mac's sessions run on there whatever this app does: nothing to ask.
+        guard let model, !model.daemonDown, !model.quitAsksAbout.isEmpty, !QuitChoice.systemIsGoingDown, !DinoEnvironment.isRemote else {
             return .terminateNow
         }
         let choice = QuitChoice(rawValue: UserDefaults.standard.string(forKey: QuitChoice.key) ?? "") ?? ask(model)
@@ -421,10 +449,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func ask(_ model: DinoModel) -> QuitChoice {
-        let count = model.sessions.count
-        let working = model.sessions.filter { [.thinking, .working, .waiting, .needsYou].contains(model.status(of: $0)) }.count
+        let sessions = model.quitAsksAbout
+        let count = sessions.count
+        let working = sessions.filter { [.thinking, .working, .waiting, .needsYou].contains(model.status(of: $0)) }.count
         // Shells aren't agents: "your 2 agents" for one agent and a shell said what isn't there.
-        let agents = model.sessions.filter { !$0.plainShell }.count
+        let agents = sessions.filter { !$0.plainShell }.count
         let shells = count - agents
         let what = agents == 0 ? (shells == 1 ? "shell" : "\(shells) shells")
             : shells == 0 ? (agents == 1 ? "agent" : "\(agents) agents")
@@ -493,6 +522,21 @@ enum Appearance: String, CaseIterable, Identifiable {
     }
 }
 
+/// Each step of quitting in the app's log, timed from the first (`log show --predicate 'process ==
+/// "Dino" AND eventMessage BEGINSWITH "dino quit"'`), with AppKit's own lines between them: a slow
+/// quit says where its time went.
+@MainActor
+enum QuitClock {
+    private static var start: Date?
+
+    static func mark(_ step: String) {
+        let now = Date()
+        let first = Self.start ?? now
+        Self.start = first
+        NSLog("dino quit: %@ (+%.3f s)", step as NSString, now.timeIntervalSince(first))
+    }
+}
+
 enum QuitChoice: String {
     case keep, stop, cancel
     static let key = "quitChoice"
@@ -510,7 +554,7 @@ struct ContentView: View {
     @EnvironmentObject var model: DinoModel
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $model.columns) {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 230, ideal: 260, max: 340)
         } detail: {
@@ -537,6 +581,7 @@ struct ContentView: View {
         .sheet(item: $model.startRequest) { StartSessionSheet(request: $0) }
         .sheet(item: $model.tmuxLook) { TmuxLook(session: $0) }
         .sheet(isPresented: $model.showNewProject) { NewProjectSheet() }
+        .sheet(isPresented: $model.showConnectToMac) { ConnectToMacSheet() }
         .sheet(isPresented: $model.showShortcuts) { ShortcutSheet() }
         .sheet(isPresented: $model.showPalette) { CommandPalette() }
         .sheet(isPresented: $model.showSessionSearch) { SessionSearch() }
@@ -681,27 +726,9 @@ struct Terminals: View {
                 .onChange(of: geo.size) { _, size in model.paneArea = size }
             }
         }
-        .toolbar {
-            // The toolbar reads left to right as what the session is set to, then what you can
-            // open: leading, over the tabs, the selected session's mode, model and effort (in a
-            // split, the focused pane's); trailing, the panes. Its name is its tab's, and its
-            // pane's in a split, not said again here; a plain shell leaves the toolbar bare.
-            ToolbarItem(placement: .navigation) {
-                if let s = model.sessions.first(where: { $0.id == model.selected }) {
-                    // Its settings come from its own observable: a change there redraws this, not
-                    // the terminals.
-                    Live(s) { s in SessionToolbarItem(session: s) }
-                }
-            }
-            // Pinned to the trailing edge on every screen: on macOS 26 and later the toolbar lays its
-            // primary actions out after the principal item, so with no session (an empty principal)
-            // they slid over to the sidebar toggle. The flexible space holds them at the right.
-            TrailingToolbarSpace()
-            ToolbarItem(placement: .primaryAction) { PRToolbarButton() }
-            ToolbarItem(placement: .primaryAction) { SidePanePicker() }
-        }
+        .toolbar { WindowToolbar(model: model) }
         .overlay(alignment: .bottomTrailing) {
-            if let s = model.selectedSession, let u = s.local_url, model.offered[s.id] != u, model.sidePane != .preview {
+            if let s = model.selectedSession, let u = s.local_url, s.previewReason == nil, model.offered[s.id] != u, model.sidePane != .preview {
                 PreviewOffer(session: s, url: u)
             } else if !model.leftovers.isEmpty {
                 LeftoversOffer(leftovers: model.leftovers)
@@ -710,6 +737,29 @@ struct Terminals: View {
             }
         }
         .animation(.spring(duration: 0.3), value: model.selectedSession?.local_url)
+    }
+}
+
+/// The main window's toolbar. Leading, over the tabs: only what dino itself routes the selected
+/// session through, when it does (in a split, the focused pane's); its mode, model and effort are
+/// the agent's own, set in it. Trailing, the panes.
+struct WindowToolbar: ToolbarContent {
+    let model: DinoModel
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            if let s = model.sessions.first(where: { $0.id == model.selected }) {
+                // Its settings come from its own observable: a change there redraws this, not
+                // the terminals.
+                Live(s) { s in SessionToolbarItem(session: s) }
+            }
+        }
+        // Pinned to the trailing edge on every screen: on macOS 26 and later the toolbar lays its
+        // primary actions out after the principal item, so with no session (an empty principal)
+        // they slid over to the sidebar toggle. The flexible space holds them at the right.
+        TrailingToolbarSpace()
+        ToolbarItem(placement: .primaryAction) { PRToolbarButton() }
+        ToolbarItem(placement: .primaryAction) { SidePanePicker() }
     }
 }
 
@@ -727,13 +777,15 @@ struct TrailingToolbarSpace: ToolbarContent {
 
 /// Changes, Preview and Tasks as one control at the toolbar's trailing edge, like Xcode's inspector
 /// toggles: each shows its pane in place of the others, and the open one stays pressed. There only
-/// while it has something to act on: a session is selected, or one of its panes is open.
+/// while it has something to act on: a session is selected, or one of its panes is open; Tasks
+/// only while something runs in the background or its pane is open.
 struct SidePanePicker: View {
     @EnvironmentObject var model: DinoModel
 
     var body: some View {
         let session = model.selectedSession
         let remote = session?.remoteReason
+        let noPreview = session?.previewReason
         let running = session.map { $0.exited ? 0 : $0.tasks?.running ?? 0 } ?? 0
         let preview = model.sidePane == .preview, tasks = model.sidePane == .tasks
         if session != nil || preview || tasks || model.showReview {
@@ -746,15 +798,18 @@ struct SidePanePicker: View {
                 Toggle(isOn: Binding(get: { preview }, set: { _ in model.togglePreview() })) {
                     Label("Preview", systemImage: "globe")
                 }
-                .help(remote ?? "Preview (⌥⌘P): view this session's dev server or any local page")
-                .disabled(remote != nil && !preview)
-                Toggle(isOn: Binding(get: { tasks }, set: { _ in model.toggleTasks() })) {
-                    Label(running > 0 ? "Tasks, \(running) running" : "Tasks", systemImage: "checklist")
+                .help(noPreview ?? "Preview (⌥⌘P): view this session's dev server or any local page")
+                .disabled(noPreview != nil && !preview)
+                // Only while something runs in the background, or to close it: ⌥⌘T opens it any time.
+                if running > 0 || tasks {
+                    Toggle(isOn: Binding(get: { tasks }, set: { _ in model.toggleTasks() })) {
+                        Label(running > 0 ? "Tasks, \(running) running" : "Tasks", systemImage: "checklist")
+                    }
+                    .help(running > 0
+                        ? "Tasks (⌥⌘T): \(running) subagents or commands running in the background"
+                        : session?.reportsTasks == true ? "Tasks (⌥⌘T): the agent's to-do list, subagents and background commands" : "Tasks (⌥⌘T): this agent doesn't report its tasks")
+                    .disabled(!(session?.reportsTasks ?? false) && !tasks)
                 }
-                .help(running > 0
-                    ? "Tasks (⌥⌘T): \(running) subagents or commands running in the background"
-                    : session?.reportsTasks == true ? "Tasks (⌥⌘T): the agent's to-do list, subagents and background commands" : "Tasks (⌥⌘T): this agent doesn't report its tasks")
-                .disabled(!(session?.reportsTasks ?? false) && !tasks)
             }
             .toggleStyle(.button)
             .labelStyle(.iconOnly)
@@ -823,16 +878,18 @@ struct EmptyState: View {
     var body: some View {
         VStack(spacing: 18) {
             DinoMark(size: 34)
-            Text("One place for every agent on your Mac").foregroundStyle(.secondary)
+            Text(DinoEnvironment.remote.map { "Every agent on \($0.host)" } ?? "One place for every agent on your Mac").foregroundStyle(.secondary)
             if let error = model.error {
                 Text(error).foregroundStyle(SessionStatus.exited.color).font(.callout)
             }
-            if model.daemonDown {
+            if model.daemonDown || model.connectingRemote, DinoEnvironment.isRemote {
+                RemoteState()
+            } else if model.daemonDown {
                 Text("dino's background service isn't running. Your sessions are saved and resume when it starts.")
                     .foregroundStyle(.secondary).font(.callout)
                 Button("Start Background Service") { model.startDaemon() }.controlSize(.large)
             }
-            if !model.daemonDown {
+            if !model.daemonDown, !model.connectingRemote {
                 Button {
                     model.loadFound()
                     model.showContinue = true
@@ -844,7 +901,7 @@ struct EmptyState: View {
                 .tint(Brand.green)
                 Text("or start a new one").font(.caption).foregroundStyle(.tertiary)
             }
-            if !model.daemonDown {
+            if !model.daemonDown, !model.connectingRemote {
                 Button { model.startSession() } label: {
                     Label("New Session…", systemImage: "plus").frame(width: 240)
                 }
@@ -1152,13 +1209,14 @@ struct Sidebar: View {
                     }
                     HStack(alignment: .firstTextBaseline) {
                         Text("Archived").font(.title3.weight(.semibold))
-                        Text("\(model.archived.count)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                        Text("\(model.listedArchive.count)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isHeader)
                 } else {
                     HStack {
                         DinoMark(size: 15)
+                        RemoteChip()
                         Spacer()
                         if !model.sessions.isEmpty {
                             Button { model.findingSessions = true } label: { Image(systemName: "magnifyingglass") }
@@ -1212,22 +1270,6 @@ struct SidebarHeading<Trailing: View>: View {
         .padding(.top, 8)
         .selectionDisabled()
         .accessibilityAddTraits(.isHeader)
-    }
-}
-
-/// For a session whose program ended: start it again in place (Enter in its pane does the same).
-struct ResumeButton: View {
-    @EnvironmentObject var model: DinoModel
-    let session: SessionInfo
-
-    var body: some View {
-        let shell = session.agent_id == "shell"
-        Button { model.resume(session.id) } label: {
-            Label(shell ? "Restart" : "Resume", systemImage: "play.fill")
-        }
-        .labelStyle(.titleAndIcon)
-        .controlSize(.small)
-        .help(shell ? "Start a new shell in the same folder (Enter in the pane)" : "Resume the conversation where it left off (Enter in the pane)")
     }
 }
 
@@ -1811,7 +1853,7 @@ func whereText(_ f: FoundSession) -> String {
 }
 
 func shortPath(_ p: String) -> String {
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let home = Folders.home
     return p.hasPrefix(home) ? "~" + p.dropFirst(home.count) : p
 }
 

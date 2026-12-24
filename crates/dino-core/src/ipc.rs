@@ -152,6 +152,10 @@ pub enum Request {
         /// names for new sessions (Settings → Agents).
         #[serde(default)]
         stay: bool,
+        /// `cwd` was chosen (picked, or typed, in a window that may be on another Mac): refused
+        /// in words when it isn't a folder, rather than started in your home folder.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chosen: bool,
     },
     Kill {
         id: String,
@@ -171,13 +175,6 @@ pub enum Request {
     KeepTerminal {
         id: String,
         on: bool,
-    },
-    /// Change a session's mode, model or effort. The agent restarts, resuming its conversation;
-    /// mid-turn, that waits until the turn is over. Each field replaces the session's, so `None`
-    /// goes back to the agent's own default.
-    SetControls {
-        id: String,
-        controls: Controls,
     },
     /// Stop a background command session `id`'s agent left serving (see `SessionInfo::servers`).
     StopServer {
@@ -613,9 +610,23 @@ pub enum Request {
         #[serde(default)]
         from: Option<String>,
     },
+    /// Whether dinod keeps `dino whatsapp run` running, and how it is (`Text`); with `on`, turned
+    /// on or off first (kept, across restarts).
+    WhatsApp {
+        #[serde(default)]
+        on: Option<bool>,
+    },
     /// Drop the messages queued for session `id` (`Cancelled`).
     CancelQueued {
         id: String,
+    },
+    /// WhatsApp's receiver's answer to its `asked` message `n` was sent (`Ok`): its `part`
+    /// (counted from 0), else all of it.
+    Answered {
+        id: String,
+        n: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<u32>,
     },
     /// The session WhatsApp talks to (`dino whatsapp`): the one kept, started again in place if
     /// it ended, or, with `new` or none kept, a new Claude in a folder of its own (answers
@@ -863,6 +874,16 @@ pub enum Response {
         build: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exe: Option<String>,
+        /// The form this dinod hands its sessions over in, when an app can have it become the dino
+        /// of a new build of itself, its sessions running on (`Request::Handover`), rather than
+        /// stop it first: under launchd, only when what keeps it becomes the new app too. The dino
+        /// to take over says the form it takes (`dino handover-format`): another, or not known,
+        /// and the sessions are stopped and resumed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<u32>,
+        /// It became this dino in place: launchd hasn't started this build.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        took_over: bool,
     },
 }
 
@@ -1204,16 +1225,10 @@ pub struct SessionInfo {
     /// The last local web address the agent printed (a dev server it started), to offer a preview of.
     #[serde(default)]
     pub local_url: Option<String>,
-    /// The mode, model and effort it runs with.
+    /// The mode, model and effort it runs with: its mode and model as the agent says they are
+    /// now (changed in the agent itself: Claude's Shift+Tab, `/model`), else as it was started.
     #[serde(default)]
     pub controls: Controls,
-    /// Asked for mid-turn; applied (by a restart) once the turn is over.
-    #[serde(default)]
-    pub pending: Option<Controls>,
-    /// The permission mode the agent says it's in, in dino's words: it can differ from `controls`
-    /// when changed in the agent itself (Claude's Shift+Tab).
-    #[serde(default)]
-    pub agent_mode: Option<String>,
     /// The model the agent says it's on, as it names it, once it has said since it started:
     /// `controls` shows it over the one it was started with, which it no longer is when changed in
     /// the agent itself (`/model`). Unlike `last_model`, never a side call's (a title, a probe).
@@ -1322,15 +1337,34 @@ pub struct SessionInfo {
     /// messages wait for it to be sent or a turn to start, and other agents' are refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsent: bool,
-    /// Who sent the user's message dinod typed into it last (its `from`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub messaged_from: Option<String>,
-    /// Turns its agent has started, as dino counts them: a prompt taken, not a permission answered.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub turns: u64,
+    /// WhatsApp's receiver: the messages dinod typed into it for someone whose answers aren't
+    /// sent yet, oldest first (`Answered` once one is).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<Asked>,
     /// It's the session WhatsApp talks to (`Request::Receiver`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub receiver: bool,
+    /// Started to answer one prompt and leave, with no screen to open (`Agent::is_one_shot`: Claude's
+    /// `-p`), unless it ended without finishing: it failed, or was cut short. The app leaves it out of the sidebar; everything else counts it
+    /// as any session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
+}
+
+/// A message dinod typed into WhatsApp's receiver for someone, its answer owed to them: its prompt
+/// is the first in the receiver's conversation at or after `at`, where that ended as it went in.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct Asked {
+    /// Counts up for the receiver, across dinod restarts.
+    pub n: u64,
+    pub from: String,
+    pub at: u64,
+    /// The conversation it went into (`SessionInfo::conversation` may not say yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    /// The parts of its answer sent so far (counted from 0): not sent again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<u32>,
 }
 
 /// A message from the user waiting for its session's turn to end (`Request::UserMessage`).
@@ -1555,6 +1589,9 @@ pub struct ArchivedInfo {
     pub agent: String,
     pub agent_session: Option<String>,
     pub pinned: bool,
+    /// As `SessionInfo::headless`: the app leaves it out of the archive's list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
 }
 
 /// A worktree dino made, for the Storage list.
@@ -1879,10 +1916,6 @@ pub struct ModelRow {
     pub agents: Vec<crate::compat::Verdict>,
 }
 
-fn is_zero(n: &u64) -> bool {
-    *n == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1960,11 +1993,19 @@ mod tests {
         // An older dinod says only its version: no build, no binary.
         let old: Response = serde_json::from_str(r#"{"type":"version","dino":"0.1.3","installed":null}"#).unwrap();
         assert!(matches!(old, Response::Version { build: None, exe: None, .. }));
-        let v = Response::Version { dino: "0.1.4".into(), installed: None, launchd: None, build: Some("c1ddaea2f".into()), exe: Some("/Applications/Dino.app/Contents/Helpers/dino".into()) };
+        let v = Response::Version {
+            dino: "0.1.4".into(),
+            installed: None,
+            launchd: None,
+            build: Some("c1ddaea2f".into()),
+            exe: Some("/Applications/Dino.app/Contents/Helpers/dino".into()),
+            handover: None,
+            took_over: false,
+        };
         let json = serde_json::to_string(&v).unwrap();
         assert_eq!(json, r#"{"type":"version","dino":"0.1.4","installed":null,"build":"c1ddaea2f","exe":"/Applications/Dino.app/Contents/Helpers/dino"}"#);
         // A plain `cargo build` has no build to say: the field isn't sent.
-        let plain = Response::Version { dino: "0.1.4".into(), installed: None, launchd: None, build: None, exe: None };
+        let plain = Response::Version { dino: "0.1.4".into(), installed: None, launchd: None, build: None, exe: None, handover: None, took_over: false };
         assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"type":"version","dino":"0.1.4","installed":null}"#);
     }
 

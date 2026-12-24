@@ -171,9 +171,23 @@ mod tests {
         assert!(!running(&socket), "never started");
         let daemon = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         assert!(running(&socket));
-        // Stopped, its socket's file left behind.
+        // Stopped, its socket's file left behind. A process another test forks meanwhile has the
+        // listener too, until it runs its program: stopped a moment after, as here.
+        // SAFETY: a copy of a descriptor `daemon` owns, closed once, below.
+        let copy = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(&daemon)) };
         drop(daemon);
-        assert!(socket.exists() && !running(&socket));
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            // SAFETY: the copy above, closed only here.
+            unsafe { libc::close(copy) };
+        });
+        let stopped = (0..200).any(|_| {
+            !running(&socket) || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(socket.exists() && stopped);
         let _ = std::fs::remove_file(&socket);
     }
 

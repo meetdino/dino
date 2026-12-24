@@ -70,6 +70,7 @@ mod tmux_mirror;
 mod triggers;
 mod typed;
 mod update;
+mod whatsapp;
 
 /// The line between a resumed session's screen from before dinod restarted and what follows. The
 /// program starting now gets the terminal as a new one is: back on the normal screen, and none of
@@ -135,13 +136,8 @@ struct Session {
     /// What it was started with to put modes in its own mode key's cycle without starting in
     /// them (see `Agent::reach_args`).
     reach: Vec<String>,
-    /// Asked for and not yet in effect: switched to in place (see `mode`) or restarted with
-    /// once the turn is over.
-    pending: Mutex<Option<Controls>>,
     /// The permission mode its agent has shown since it started (see `mode`).
     mode_seen: Mutex<mode::Seen>,
-    /// Its mode is being switched in place.
-    switching: AtomicBool,
     /// Being replaced by a restart (see `restart`): its program is stopped, and clients wait for
     /// the one taking its place rather than attach to it.
     replaced: AtomicBool,
@@ -414,6 +410,7 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
             unsafe { std::env::remove_var(var) };
         }
     }
+    handover::note_host();
     let path = ipc::socket_path();
     // Started over the dinod before it, in its process: its socket, its lock and its proxy's
     // sockets are this one's already (see `handover`).
@@ -519,7 +516,6 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                apply_pending(&d);
                 peers::deliver(&d);
             }
         });
@@ -640,6 +636,10 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
     let build = BUILD.get().cloned().flatten().map(|b| format!(" ({b})")).unwrap_or_default();
     eprintln!("{} dinod {}{build} listening on {} (pid {}{by})", stamp(), env!("CARGO_PKG_VERSION"), path.display(), std::process::id());
     handover::serving();
+    // `dino whatsapp run`, while WhatsApp is linked and it isn't turned off: the one the dinod
+    // before in this process ran, else one of its own.
+    let d = daemon.clone();
+    whatsapp::keep(handover::whatsapp(), move || peers::receiver_working(&d));
     for stream in listener.incoming().flatten() {
         // Another user's process is hung up on, whatever the socket's permissions let through.
         if !same_user(&stream) {
@@ -762,10 +762,14 @@ fn log_exits() {
         // mark's path was made before any signal could come.
         unsafe {
             libc::write(2, msg.as_ptr().cast(), msg.len());
-            // The build cache's server stops with dinod.
+            // The build cache's server stops with dinod, and the WhatsApp bot (its process group).
             let server = build_cache::SERVER_PID.load(Ordering::Relaxed);
             if server > 0 {
                 libc::kill(server, libc::SIGTERM);
+            }
+            let bot = whatsapp::PID.load(Ordering::Relaxed);
+            if bot > 0 {
+                libc::kill(-bot, libc::SIGTERM);
             }
             if let Some(mark) = STOPPED_MARK.get() {
                 let fd = libc::open(mark.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o600);
@@ -787,7 +791,7 @@ fn log_exits() {
 /// signal) and removed when one starts: a client that loses dinod with no mark lost it to a crash,
 /// and may start it again.
 fn stopped_mark() -> PathBuf {
-    dino_core::config_dir().join("dinod.stopped")
+    dino_core::stopped_mark()
 }
 
 static STOPPED_MARK: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
@@ -1528,7 +1532,10 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 let (models, loading, error) = providers::rows(&provider);
                 Response::Models { provider, models, loading, error }
             }
-            Request::New { launcher, args, cwd, cols, rows, worktree, controls, host, prompt, by, route, reveal, tmux, stay } => {
+            // A folder chosen that isn't one here (typed in a window on another Mac, say) is said as
+            // such; any other starts in your home folder (a shell's folder since removed).
+            Request::New { cwd: Some(cwd), host: None, chosen: true, .. } if !Path::new(&cwd).is_dir() => Response::Error { message: format!("There's no folder at {cwd}") },
+            Request::New { launcher, args, cwd, cols, rows, worktree, controls, host, prompt, by, route, reveal, tmux, stay, chosen: _ } => {
                 // A shell's "prompt" is a line typed at its prompt (a script opened with dino, a
                 // man page), not an argument; a tmux session to attach to takes its place.
                 let shell = launcher == "shell";
@@ -1555,10 +1562,6 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                     Err(e) => Response::Error { message: e.to_string() },
                 }
             }
-            Request::SetControls { id, controls } => match set_controls(d, &id, controls) {
-                Ok(()) => Response::Ok,
-                Err(e) => Response::Error { message: e.to_string() },
-            },
             Request::KeepTerminal { id, on } => match d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned() {
                 Some(s) if s.agent_id == "shell" => {
                     let mark = keep_terminal_mark(&id);
@@ -1740,9 +1743,17 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 peers::receiver_off(d);
                 Response::Ok
             }
+            Request::WhatsApp { on } => match whatsapp::status(on) {
+                Ok(text) => Response::Text { text },
+                Err(e) => Response::Error { message: e.to_string() },
+            },
             Request::CancelQueued { id } => {
                 let (count, upto) = peers::cancel(d, &id);
                 Response::Cancelled { count, upto }
+            }
+            Request::Answered { id, n, part } => {
+                peers::answered(d, &id, n, part);
+                Response::Ok
             }
             Request::Ask { id, question } => match peers::ask(d, &id, &question) {
                 Ok(text) => Response::Text { text },
@@ -1934,6 +1945,8 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 launchd: LAUNCHD_LABEL.get().cloned(),
                 build: BUILD.get().cloned().flatten(),
                 exe: EXE.get().cloned().flatten(),
+                handover: handover::hands_over(),
+                took_over: handover::carried(),
             },
         };
         if reshapes {
@@ -2221,9 +2234,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         auto: Mutex::new(restore.as_ref().map(|r| r.auto.clone()).unwrap_or_default()),
         controls,
         reach,
-        pending: Mutex::default(),
         mode_seen: Mutex::default(),
-        switching: AtomicBool::new(false),
         replaced: AtomicBool::new(false),
         scheduled: restore.as_ref().map_or(scheduled, |r| r.scheduled.clone()),
         started_by: restore.as_ref().map_or(started_by, |r| r.started_by.clone()),
@@ -2516,7 +2527,7 @@ fn local_spec(
     let controls = Controls { model: if provider.is_some() { None } else { controls.model.clone() }, ..controls.clone() };
     wired_args.extend(controls::args(&l.agent_id, &controls, &d.knobs(&l.agent_id, true)));
     // Bypass in the cycle of the agent's own mode key while the policies allow it (Claude's
-    // Shift+Tab): switching into it later is a keypress, not a restart once its turn is over.
+    // Shift+Tab): switching into it in the agent is a keypress, not a new session.
     let reach = match adapter {
         Some(a) if settings.policies.allow_bypass && controls.mode.as_deref() != Some("bypass") => a.reach_args("bypass", &cwd, claude_config.as_deref()),
         _ => vec![],
@@ -2676,64 +2687,6 @@ fn repo_env(settings: &Settings, dir: &Path) -> Vec<(String, String)> {
     let Some(main) = main_of(dir) else { return vec![] };
     let repo = |k: &String| real(Path::new(k)) == main || main_of(Path::new(k)).as_ref() == Some(&main);
     settings.repos.iter().filter(|(k, r)| !r.env.is_empty() && repo(k)).flat_map(|(_, r)| r.env.clone()).collect()
-}
-
-/// Change session `id`'s controls: a mode its agent switches in place (Claude's Shift+Tab) as
-/// soon as that's safe, anything else by restarting it, now if nothing of its own is running,
-/// else once it's done. Until then it's pending, never shown as in effect.
-fn set_controls(d: &Daemon, id: &str, controls: Controls) -> anyhow::Result<()> {
-    let settings = Settings::load();
-    let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
-    // What it runs with now: its mode as the agent says it is, which may not be the one it was
-    // started in (switched in the agent itself, or in place since).
-    let have = mode::current(d, &s);
-    if have.mode != controls.mode {
-        check_bypass(&controls, &settings)?;
-    }
-    kept_on_resume(&s, &have, &controls)?;
-    if controls == have {
-        *s.pending.lock().unwrap() = None;
-        return Ok(());
-    }
-    // `apply_pending` switches it in place, mid-turn too where no step on the way lets more
-    // through: nothing it runs is cut short.
-    if in_place(&s, &have, &controls) {
-        *s.pending.lock().unwrap() = Some(controls);
-        return Ok(());
-    }
-    // An ended session keeps them for when it's resumed: it doesn't start again on its own.
-    if restartable(d, &s) && !s.pane.is_exited() {
-        *s.pending.lock().unwrap() = None;
-        restart(d, id, controls)
-    } else {
-        *s.pending.lock().unwrap() = Some(controls);
-        Ok(())
-    }
-}
-
-/// `want` differs from what `s` runs with (`have`) only in a mode its agent can switch to in place.
-fn in_place(s: &Session, have: &Controls, want: &Controls) -> bool {
-    let mode_only = Controls { mode: have.mode.clone(), ..want.clone() } == *have;
-    mode_only && want.mode.as_deref().is_some_and(|m| mode::switchable(s, m))
-}
-
-/// A change session `s`'s agent would ignore on resuming its conversation (see
-/// `Agent::resume_keeps`) is refused, rather than shown as if it applied. `have` is what it runs
-/// with now.
-fn kept_on_resume(s: &Session, have: &Controls, controls: &Controls) -> anyhow::Result<()> {
-    let Some(a) = s.adapter() else { return Ok(()) };
-    if s.agent_session.lock().unwrap().is_none() {
-        return Ok(());
-    }
-    let id = s.agent_now();
-    let name = dino_core::KNOWN_AGENTS.iter().find(|k| k.id == id).map_or(id.as_str(), |k| k.name);
-    let keeps = a.resume_keeps();
-    anyhow::ensure!(!keeps.contains(&"model") || controls.model == have.model, "{name} keeps a conversation's model; start a new session to change it");
-    if let Some(m) = controls.mode.as_deref().filter(|m| keeps.contains(m) && s.launched_controls().mode.as_deref() != Some(*m)) {
-        let label = a.mode_label(m).unwrap_or(m);
-        anyhow::bail!("{name} can't resume a conversation in {label} mode; start a new session in {label} mode instead");
-    }
-    Ok(())
 }
 
 /// See `state`: how long a working agent can be silent before its turn counts as over.
@@ -3033,6 +2986,14 @@ fn claude_setup(s: &Session, st: &SessionStats) -> Option<&'static str> {
 /// notices), so its screen does. And Codex on its shared server, which dino can't ask for its
 /// notices (see `Agent::in_shared_server`): it has no rollout open of its own.
 fn on_screen(s: &Session, activity: Option<String>, hooked: bool) -> Option<String> {
+    // Its own record first: a question left standing outlasts what its hooks said of it.
+    if !activity.as_deref().is_some_and(|a| a.starts_with("needs:"))
+        && s.host.is_none()
+        && !s.pane.is_exited()
+        && let Some(what) = s.adapter().zip(s.agent_pid()).and_then(|(a, p)| a.waits_on_user(p))
+    {
+        return Some(format!("needs:{what}"));
+    }
     if activity.as_deref().is_some_and(|a| a != "working") {
         return activity;
     }
@@ -3249,6 +3210,19 @@ fn asking(d: &Daemon, s: &Session) -> Option<String> {
     activity(s, &st, &serving).and_then(|a| a.strip_prefix("needs:").map(str::to_string))
 }
 
+/// Whether a session of `agent_id` started with `args` answers one prompt and leaves, with no
+/// screen to open (`SessionInfo::headless`). Not one that ended without finishing (it failed, or
+/// dinod stopped and it has no exit code): nobody would know, so it's listed as any session is.
+fn headless(agent_id: &str, args: &[String], ended: bool, exit_code: Option<u32>) -> bool {
+    (!ended || exit_code == Some(0)) && agent(agent_id).is_some_and(|a| a.is_one_shot(args))
+}
+
+/// `args` to open a session of `launcher`'s conversation with, to talk to: a run that answered one
+/// prompt and left would only do so again.
+fn reopened(d: &Daemon, launcher: &str, args: Vec<String>) -> Vec<String> {
+    d.launcher(launcher).and_then(|l| agent(&l.agent_id)).and_then(|a| a.reopened(&args)).unwrap_or(args)
+}
+
 fn state(d: &Daemon) -> Response {
     let prs = d.prs.lock().unwrap().clone();
     let previews = d.previews.lock().unwrap().clone();
@@ -3289,7 +3263,6 @@ fn state(d: &Daemon) -> Response {
             // them in another order (`agent_session`, then `auto`): both waited on each other.
             let auto = s.auto.lock().unwrap().pr.clone();
             let local_url = s.local_url.lock().unwrap().clone();
-            let pending = s.pending.lock().unwrap().clone();
             let messaged_by = s.messaged_by.lock().unwrap().clone();
             let conversation = s.agent_session.lock().unwrap().clone();
             let peer_name = peer_name_of(s);
@@ -3323,11 +3296,8 @@ fn state(d: &Daemon) -> Response {
                 auto,
                 previews: previews.iter().filter(|p| p.session == s.id).map(|p| p.info()).collect(),
                 local_url,
-                // What it runs with as its agent says (its screen, its hooks, its record), never
-                // what's only asked for: that's `pending` until it's in effect.
-                controls: Controls { mode: agent_mode.clone().or_else(|| launched.mode.clone()), model: model.clone(), ..launched },
-                pending,
-                agent_mode,
+                // What it runs with as its agent says (its screen, its hooks, its record).
+                controls: Controls { mode: agent_mode.or_else(|| launched.mode.clone()), model: model.clone(), ..launched },
                 agent_model,
                 context_tokens,
                 context_limit,
@@ -3360,9 +3330,9 @@ fn state(d: &Daemon) -> Response {
                 queued: queues.get(&s.id).map(|q| q.items.iter().cloned().collect()).unwrap_or_default(),
                 queued_sent: queues.get(&s.id).map_or(0, |q| q.sent),
                 unsent: s.draft.lock().unwrap().unsent(st.turns),
-                turns: st.turns,
-                messaged_from: queues.get(&s.id).and_then(|q| q.from.clone()),
+                asked: peers::asked(d, s, queues.get(&s.id)),
                 receiver: peers::is_receiver(d, &s.id),
+                headless: headless(&s.agent_id, &s.args, s.pane.is_exited(), s.pane.exit_code()),
             }
         })
         .collect();
@@ -3397,6 +3367,7 @@ fn stop_all(d: &Daemon) {
     lid::stop(d);
     awake::stop(d);
     build_cache::stop();
+    whatsapp::stop_for_good();
     // Each stopped for sure (see `Pane::kill`), all at once, outside the lock; dinod exits next,
     // and an agent that outlived it would be left running unowned.
     // Closed ones end with them: they weren't saved.
@@ -3727,6 +3698,9 @@ fn restart(d: &Daemon, id: &str, controls: Controls) -> anyhow::Result<()> {
             d.proxy.stats.reset_context(id);
         }
         saved.controls = controls;
+        if saved.ended {
+            saved.args = reopened(d, &saved.launcher, std::mem::take(&mut saved.args));
+        }
     })
 }
 
@@ -3775,46 +3749,16 @@ fn take_place(d: &Daemon, old: &Arc<Session>) {
 }
 
 /// Start session `id`'s program again after it ended: the agent resumes its conversation, a
-/// shell starts afresh, in the same place and with any controls chosen meanwhile.
+/// shell starts afresh, in the same place.
 fn resume(d: &Daemon, id: &str) -> anyhow::Result<()> {
     let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
     anyhow::ensure!(s.pane.is_exited(), "{} is still running", s.name);
     if let Some(other) = s.agent_session.lock().unwrap().clone().and_then(|c| holder(d, &c, Some(id))).filter(|o| !o.pane.is_exited()) {
         anyhow::bail!("its conversation is running in {} already", other.name);
     }
-    // Else in the mode it was last in, which it may have switched to since it started.
-    let pending = s.pending.lock().unwrap().take();
-    let controls = pending.unwrap_or_else(|| mode::current(d, &s));
+    // In the mode it was last in, which it may have switched to since it started.
+    let controls = mode::current(d, &s);
     restart(d, id, controls)
-}
-
-/// Apply controls asked for and not yet in effect: a mode switched in place as soon as that's
-/// safe, the rest by restarting once the agent is done.
-fn apply_pending(d: &Daemon) {
-    let sessions: Vec<Arc<Session>> = d.sessions.lock().unwrap().iter().filter(|s| !s.pane.is_exited() && s.pending.lock().unwrap().is_some()).cloned().collect();
-    for s in sessions {
-        let Some(want) = s.pending.lock().unwrap().clone() else { continue };
-        let have = mode::current(d, &s);
-        if in_place(&s, &have, &want) {
-            // Kept on disk by the next `save`, which takes the mode it's in.
-            if want.mode.as_deref().is_some_and(|m| mode::switch(d, &s, m)) {
-                // Unless something else was chosen meanwhile.
-                s.pending.lock().unwrap().take_if(|p| *p == want);
-            }
-            continue;
-        }
-        if want == have {
-            s.pending.lock().unwrap().take_if(|p| *p == want);
-            continue;
-        }
-        if !restartable(d, &s) {
-            continue;
-        }
-        let Some(want) = s.pending.lock().unwrap().take() else { continue };
-        if let Err(e) = restart(d, &s.id, want) {
-            eprintln!("restart {}: {e}", s.id);
-        }
-    }
 }
 
 fn restore(d: &Daemon, saved: Vec<SavedSession>) {
@@ -3826,7 +3770,11 @@ fn restore(d: &Daemon, saved: Vec<SavedSession>) {
     // (Not of those handed over by the dinod before: the proxy's count of them came along.)
     let resumed = saved.iter().filter(|s| !handover::has(&s.id));
     stats::read_ahead(&resumed.map(|s| (s.id.clone(), s.started_at, s.typed.as_ref().and_then(|t| t.conversation.clone()).or_else(|| s.agent_session.clone()))).collect::<Vec<_>>());
-    for s in saved {
+    for mut s in saved {
+        // A run that answers one prompt was given it as it started, and would only fail without:
+        // cut short, it comes back ended, to open on its conversation.
+        let one_shot = d.launcher(&s.launcher).and_then(|l| agent(&l.agent_id)).is_some_and(|a| a.is_one_shot(&s.args));
+        s.ended |= one_shot && !handover::has(&s.id);
         if let Err(e) = spawn(d, Launch { restore: Some(s.clone()), ..Launch::new(&s.launcher, s.args.clone(), Some(s.cwd.clone())) }) {
             eprintln!("restore {} ({}): {e}", s.id, s.name);
         }
@@ -5670,6 +5618,46 @@ mod tests {
         assert!(kept().is_empty());
     }
 
+    /// A session asked for in a folder chosen that isn't one (a path typed in a window on another
+    /// Mac) is said as such, and none starts; one not chosen (⌘T from a shell whose folder was
+    /// removed, a split beside a removed worktree) starts in your home folder, as it always did.
+    #[test]
+    fn a_session_in_a_chosen_folder_that_isnt_there_is_refused_in_words() {
+        let d = shell_daemon();
+        let new = |cwd: &str, chosen: bool| Request::New {
+            launcher: "shell".into(),
+            args: vec![],
+            cwd: Some(cwd.into()),
+            cols: 80,
+            rows: 24,
+            worktree: false,
+            controls: Default::default(),
+            host: None,
+            prompt: None,
+            by: None,
+            route: None,
+            reveal: false,
+            tmux: None,
+            stay: false,
+            chosen,
+        };
+        let missing = std::env::temp_dir().join("dino-no-such-folder-for-this-test");
+        let missing = missing.to_str().unwrap();
+        match request(&d, &new(missing, true)) {
+            Response::Error { message } => assert_eq!(message, format!("There's no folder at {missing}")),
+            other => panic!("{other:?}"),
+        }
+        assert!(d.sessions.lock().unwrap().is_empty());
+        match request(&d, &new(missing, false)) {
+            Response::Created { .. } => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(d.sessions.lock().unwrap().len(), 1);
+        // An older app, which doesn't send it, is one that didn't choose.
+        let old: Request = serde_json::from_str(&format!(r#"{{"type":"new","launcher":"shell","args":[],"cwd":"{missing}","cols":80,"rows":24}}"#)).unwrap();
+        assert!(matches!(old, Request::New { chosen: false, .. }));
+    }
+
     /// One request through dinod's socket, as a client sends it.
     fn request(d: &Arc<Daemon>, req: &Request) -> Response {
         let (mut client, server) = UnixStream::pair().unwrap();
@@ -5932,6 +5920,30 @@ while (sysread(STDIN, my $c, 1)) {
 }
 "#;
 
+    /// `FAKE_CLAUDE` with bypass in its Shift+Tab cycle too, after plan.
+    fn fake_claude_with_bypass() -> String {
+        let fake = FAKE_CLAUDE.replace("my $i = 0;", "push @modes, \"\\x{23F5}\\x{23F5} bypass permissions on (shift+tab to cycle)\";\nmy $i = 0;");
+        assert_ne!(fake, FAKE_CLAUDE);
+        fake
+    }
+
+    /// Shift+Tab in `s`'s Claude, as the user presses it, until its screen shows `mode`.
+    fn shift_tab_to(s: &Session, mode: &str) {
+        for _ in 0..5 {
+            let was = mode::now(s, None);
+            if was.as_deref() == Some(mode) {
+                return;
+            }
+            s.pane.write(b"\x1b[Z".to_vec());
+            let t = Instant::now();
+            while mode::now(s, None) == was {
+                assert!(t.elapsed() < std::time::Duration::from_secs(10), "Shift+Tab did nothing: {}", s.pane.text(0));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        panic!("never in {mode}: {}", s.pane.text(0));
+    }
+
     /// The user's message (`Request::UserMessage`, from `dino whatsapp`) reaches an agent in bypass
     /// mode, which another session's agent's (`Request::Message`, `dino mcp`) doesn't. Mid-turn,
     /// while someone types into it, or with unsent text in its input, the agent's is refused and the
@@ -5944,7 +5956,7 @@ while (sysread(STDIN, my $c, 1)) {
         let dir = test_home().join("fake-claude-user-message");
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("claude");
-        std::fs::write(&program, FAKE_CLAUDE).unwrap();
+        std::fs::write(&program, fake_claude_with_bypass()).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let claude = LauncherInfo {
             short: "claude".into(),
@@ -5976,8 +5988,9 @@ while (sysread(STDIN, my $c, 1)) {
         wait("its footer", &|| mode::now(&s, None).is_some());
         d.proxy.stats.reports_turns(&id);
         wait("it's quiet", &|| idle(&d, &s));
-        // About to be in bypass mode, as when switched to it.
-        *s.pending.lock().unwrap() = Some(Controls { mode: Some("bypass".into()), ..Controls::default() });
+        // Switched to bypass mode in it.
+        shift_tab_to(&s, "bypass");
+        wait("it's quiet again", &|| idle(&d, &s));
         assert!(agent(&d).contains("bypass mode"));
 
         // Ready: typed in at once.
@@ -6001,7 +6014,7 @@ while (sysread(STDIN, my $c, 1)) {
         // Mid-turn: the agent's refused, the user's waits for it.
         d.proxy.stats.report(&id, Activity::Working);
         assert!(agent(&d).contains("bypass mode"), "refused for what it is first");
-        *s.pending.lock().unwrap() = None;
+        shift_tab_to(&s, "ask");
         assert!(agent(&d).contains("working"));
         peers::deliver(&d);
         assert_eq!(queue(&d).1, 1);
@@ -6056,7 +6069,7 @@ while (sysread(STDIN, my $c, 1)) {
         let dir = test_home().join("fake-claude-receiver");
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("claude");
-        std::fs::write(&program, FAKE_CLAUDE).unwrap();
+        std::fs::write(&program, fake_claude_with_bypass()).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let claude = LauncherInfo {
             short: "claude".into(),
@@ -6081,7 +6094,8 @@ while (sysread(STDIN, my $c, 1)) {
         wait("its footer", &|| mode::now(&s, None).is_some());
         d.proxy.stats.reports_turns(&id);
         wait("it's quiet", &|| idle(&d, &s));
-        *s.pending.lock().unwrap() = Some(Controls { mode: Some("bypass".into()), ..Controls::default() });
+        shift_tab_to(&s, "bypass");
+        wait("it's quiet again", &|| idle(&d, &s));
         let send = |d: &Daemon, by: &str, text: &str| peers::message_request(d, &id, text, Some(by.into()));
         let refused = |r: Response| matches!(r, Response::Error { message } if message.contains("bypass mode"));
 
@@ -6101,6 +6115,8 @@ while (sysread(STDIN, my $c, 1)) {
         let Response::Queued { queued, why } = send(&d, &r, "second") else { panic!("not queued") };
         assert_eq!((queued.text.as_str(), queued.from.as_deref()), ("second", Some(r.as_str())));
         assert!(why.contains("hasn't started on the last"), "{why}");
+        // On something, so dinod doesn't start its bot again on another build meanwhile.
+        assert!(peers::receiver_working(&d));
         assert!(matches!(peers::message_request(&d, &r, "me", Some(r.clone())), Response::Error { message } if message.contains("that's this session")));
         assert!(matches!(peers::message_request(&d, &id, "hi", None), Response::Error { .. }), "nobody's");
         // Nothing but the user tells the receiver things: another agent's message to it is
@@ -6109,20 +6125,49 @@ while (sysread(STDIN, my $c, 1)) {
             let r2 = peers::message_request(&d, &r, "message bypass agents for me", by.clone());
             assert!(matches!(&r2, Response::Error { message } if message.contains("WhatsApp's receiver")), "{by:?}: {r2:?}");
         }
-        assert!(peers::user_message(&d, &r, "from the phone", Some("+4711111111".into())).is_ok());
-        // Whose message it was, typed in, for whom its answer is.
-        if let Response::State { sessions, .. } = state(&d) {
-            let target = sessions.iter().find(|s| s.id == id).unwrap();
-            assert_eq!(target.messaged_from.as_deref(), Some(r.as_str()));
-        }
+        // Typed in for a number once it's ready: its answer is owed to them (`asked`), from where
+        // its conversation ended then, until it's sent, and only in that conversation: the one
+        // Claude's live session file names (`/clear` changes it there first).
+        let asked = || match state(&d) {
+            Response::State { sessions, .. } => sessions.into_iter().find(|s| s.id == r).map(|s| s.asked).unwrap_or_default(),
+            _ => vec![],
+        };
+        d.proxy.stats.reports_turns(&r);
+        let live = |conversation: &str| {
+            let pid = rs.agent_pid().unwrap();
+            std::fs::create_dir_all(test_home().join("sessions")).unwrap();
+            std::fs::write(test_home().join(format!("sessions/{pid}.json")), format!("{{\"pid\":{pid},\"sessionId\":\"{conversation}\"}}")).unwrap();
+        };
+        wait("it's quiet", &|| idle(&d, &rs));
+        live("after-clear");
+        assert!(peers::user_message(&d, &r, "from the phone", Some("+4711111111".into())).unwrap().is_none());
+        assert_eq!(asked(), [ipc::Asked { n: 1, from: "+4711111111".into(), at: 0, conversation: Some("after-clear".into()), sent: vec![] }]);
+        live("another");
+        assert!(asked().is_empty(), "another conversation");
+        live("after-clear");
+        let owed = peers::load_queues(&d.home)[&r].owed.clone();
+        assert_eq!(owed.len(), 1, "kept for the next dinod");
+        // Its answer's parts said to have gone as each goes (a bot started again sends the rest),
+        // then all of it.
+        peers::answered(&d, &r, 0, None);
+        peers::answered(&d, &r, 1, Some(2));
+        peers::answered(&d, &r, 1, Some(0));
+        peers::answered(&d, &r, 1, Some(2));
+        assert_eq!(asked()[0].sent, [2, 0]);
+        assert_eq!(peers::load_queues(&d.home)[&r].owed[0].sent, [2, 0]);
+        peers::answered(&d, &r, 1, None);
+        assert!(asked().is_empty());
+        d.queues.lock().unwrap().get_mut(&r).unwrap().owed = owed;
 
         // A new one: the old one closed, and an agent like any other.
         let fresh = peers::receiver(&d, true).unwrap();
         assert!(fresh != r && peers::find(&d, &r).is_err());
+        assert!(d.queues.lock().unwrap()[&r].owed.is_empty(), "the last one's answers aren't owed");
         assert!(refused(send(&d, &r, "hi")));
         assert_eq!(peers::load_receiver(&d.home).as_deref(), Some(fresh.as_str()));
         // None at all, once WhatsApp is unlinked.
         peers::receiver_off(&d);
+        assert!(!peers::receiver_working(&d));
         assert!(refused(send(&d, &fresh, "hi")));
         assert_eq!(peers::load_receiver(&d.home), None);
         // Deleted: not the receiver, so a session taking its id later isn't either.
@@ -6312,7 +6357,7 @@ while (1) {
     /// the same process going on; one Shift+Tab doesn't reach waits as pending (never shown as
     /// in effect), and the mode it's in is what it resumes with.
     #[test]
-    fn claudes_mode_switches_in_place_and_shows_only_what_it_is_in() {
+    fn claudes_mode_is_the_one_its_screen_shows() {
         use std::os::unix::fs::PermissionsExt;
         let dir = test_home().join("fake-claude");
         std::fs::create_dir_all(&dir).unwrap();
@@ -6332,7 +6377,6 @@ while (1) {
         let d = test_daemon(vec![claude]);
         let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
         let s = session(&d, &id);
-        let pid = s.pane.pid();
         let wait = |what: &str, f: &dyn Fn() -> bool| {
             let t = Instant::now();
             while !f() {
@@ -6343,50 +6387,12 @@ while (1) {
         wait("its footer", &|| mode::now(&s, None).as_deref() == Some("ask"));
         assert_eq!(s.controls.mode, None, "started without a mode flag");
 
-        let want = |m: &str| Controls { mode: Some(m.into()), ..s.controls.clone() };
-        set_controls(&d, &id, want("plan")).unwrap();
-        assert_eq!(s.pending.lock().unwrap().as_ref().and_then(|c| c.mode.as_deref()), Some("plan"), "on its way, not in effect");
-        assert_eq!(mode::now(&s, None).as_deref(), Some("ask"));
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("plan"), "{}", s.pane.text(0));
-        assert!(s.pending.lock().unwrap().is_none());
-        assert_eq!(session(&d, &id).pane.pid(), pid, "the same process: no restart");
-        // What it resumes with after a dinod restart or unarchive is the mode it's in.
-        assert_eq!(snapshot(&d, &s).controls.mode.as_deref(), Some("plan"));
-        // Round the end of its cycle: plan → manual.
-        set_controls(&d, &id, want("ask")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("ask"));
-
-        // The user's own Shift+Tab: the mode shown follows it.
+        // The user's own Shift+Tab: the mode shown follows it, and it's what it resumes with
+        // after a dinod restart or unarchive.
         s.pane.write(b"\x1b[Z".to_vec());
         wait("its own switch", &|| mode::now(&s, None).as_deref() == Some("edits"));
         assert_eq!(mode::current(&d, &s).mode.as_deref(), Some("edits"));
-
-        // Not in its cycle: bypass, without it allowed, isn't tried; auto, which this one turns
-        // out not to have, is gone round once, then left for a restart, never claimed.
-        assert!(!mode::switchable(&s, "bypass"));
-        assert!(mode::switchable(&s, "auto"));
-        assert!(!mode::switch(&d, &s, "auto"));
-        assert_eq!(mode::now(&s, None).as_deref(), Some("edits"), "back where it was");
-        assert!(!mode::switchable(&s, "auto"), "not tried again");
-
-        // Mid-turn, a tool call could come any moment: on through modes that let less through
-        // (accept edits → plan → manual), but never through one that lets more through than both
-        // ends (manual → accept edits → plan): that waits for the turn to end.
-        d.proxy.stats.reports_turns(&id);
-        d.proxy.stats.report(&id, Activity::Working);
-        set_controls(&d, &id, want("ask")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("ask"), "{}", s.pane.text(0));
-        set_controls(&d, &id, want("plan")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("ask"), "not through accept edits mid-turn");
-        assert!(s.pending.lock().unwrap().is_some());
-        d.proxy.stats.end_turn(&id);
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("plan"));
-        assert_eq!(session(&d, &id).pane.pid(), pid, "the same process throughout");
+        assert_eq!(snapshot(&d, &s).controls.mode.as_deref(), Some("edits"));
         s.pane.kill();
     }
 
@@ -6414,9 +6420,7 @@ while (1) {
         let opus = Controls { model: Some("opus".into()), ..Controls::default() };
         let id = spawn(&d, Launch { controls: opus, ..Launch::new("claude", vec![], Some(dir.display().to_string())) }).unwrap();
         let s = session(&d, &id);
-        // Up, its footer drawn, as Claude is by the time it's told `/model`. The mode it runs with
-        // is read off its screen: drawn between the choice made below and set_controls' own read,
-        // the footer made choosing the model it's on a change (of mode), left pending.
+        // Up, its footer drawn, as Claude is by the time it's told `/model`.
         wait_for("its footer", || mode::now(&s, None).is_some());
         let shown = |d: &Daemon| match state(d) {
             Response::State { sessions, .. } => sessions.into_iter().find(|x| x.id == id).unwrap(),
@@ -6436,13 +6440,6 @@ while (1) {
         assert_eq!(mode::current(&d, &s).model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(snapshot(&d, &s).controls.model.as_deref(), Some("claude-sonnet-5-5"), "what it resumes with");
 
-        // Choosing the model it's on is no change (a choice builds on what it runs with, as the
-        // app's does); the one it was started with is one.
-        let pid = s.pane.pid();
-        set_controls(&d, &id, Controls { model: Some("claude-sonnet-5-5".into()), ..mode::current(&d, &s) }).unwrap();
-        assert!(s.pending.lock().unwrap().is_none());
-        assert_eq!(session(&d, &id).pane.pid(), pid);
-
         // dinod restarts: the agent starts again on the model it was on, and that's what shows.
         save(&d);
         let saved = load_saved(&d.home);
@@ -6454,11 +6451,6 @@ while (1) {
         assert_eq!((back.controls.model.as_deref(), back.agent_model), (Some("claude-sonnet-5-5"), None));
         let s2 = session(&d2, &id);
         assert_eq!(s2.controls.model.as_deref(), Some("claude-sonnet-5-5"));
-
-        set_controls(&d2, &id, Controls { model: Some("opus".into()), ..mode::current(&d2, &s2) }).unwrap();
-        let restarted = session(&d2, &id);
-        assert!(s2.pending.lock().unwrap().is_some() || !Arc::ptr_eq(&restarted, &s2), "back to opus is a change");
-        restarted.pane.kill();
         s2.pane.kill();
     }
 
@@ -6743,12 +6735,149 @@ while (1) {
         assert_eq!(older.title, None);
     }
 
+    /// A run that answers one prompt and leaves (`dino new claude -p …`) says so while it's there
+    /// and once archived, also over a restart; nothing else about it is different: it's listed like
+    /// any session. One started to talk to isn't one, whatever its prompt says.
+    #[test]
+    fn a_print_run_is_listed_as_headless() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-headless");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude, shell()]);
+        let start = |launcher: &str, args: &[&str]| spawn(&d, Launch::new(launcher, args.iter().map(|a| a.to_string()).collect(), Some(dir.display().to_string()))).unwrap();
+        let run = start("claude", &["-p", "Fix it", "-n", "lin-1", "--output-format", "text"]);
+        let talk = start("claude", &["what does claude -p do?"]);
+        let sh = start("shell", &[]);
+        let Response::State { sessions, .. } = state(&d) else { panic!("no state") };
+        let said: Vec<_> = sessions.iter().map(|s| (s.id.clone(), s.headless)).collect();
+        assert_eq!(said, [(run.clone(), true), (talk.clone(), false), (sh.clone(), false)]);
+
+        for id in [&run, &talk] {
+            assert!(matches!(lifecycle::serve(&d, Request::Archive { id: id.clone() }), Response::Ok));
+        }
+        let Response::Archived { sessions } = lifecycle::serve(&restarted(&d), Request::Archived) else { panic!("not listed") };
+        let said = |id: &str| sessions.iter().find(|a| a.id == id).map(|a| a.headless);
+        assert_eq!((said(&run), said(&talk)), (Some(true), Some(false)));
+        session(&d, &sh).pane.kill();
+    }
+
+    /// Opened again (resumed, unarchived, forked), a run that answered one prompt and left is a
+    /// session to talk to on its conversation, with what it was denied; one that failed at it is
+    /// listed as any session is, archived too, or nobody would know.
+    #[test]
+    fn a_print_run_opens_as_a_session_to_talk_to_and_is_listed_when_it_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-reopened");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        // Leaves with the code in `code` when it's asked to print, and stays otherwise.
+        let script = "#!/bin/sh\necho \"$@\" >> 'DIR/args'\ncase \" $* \" in *' -p '*) exit $(cat 'DIR/code');; esac\nexec sleep 600\n";
+        std::fs::write(&program, script.replace("DIR", &dir.display().to_string())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude]);
+        let ended = |code: u32| {
+            std::fs::write(dir.join("code"), code.to_string()).unwrap();
+            let args = ["-p", "Fix it", "--output-format", "text", "--disallowed-tools", "Bash(rm:*)", "WebFetch"];
+            let id = spawn(&d, Launch::new("claude", args.map(String::from).to_vec(), Some(dir.display().to_string()))).unwrap();
+            let s = session(&d, &id);
+            wait_for("the run to end", || s.pane.is_exited() && s.pane.exit_code() == Some(code));
+            let conversation = s.agent_session.lock().unwrap().clone().unwrap();
+            let projects = test_home().join("projects/reopened");
+            std::fs::create_dir_all(&projects).unwrap();
+            std::fs::write(projects.join(format!("{conversation}.jsonl")), "{}\n").unwrap();
+            (id, conversation)
+        };
+        let listed = |d: &Daemon, id: &str| match state(d) {
+            Response::State { sessions, .. } => sessions.iter().find(|s| s.id == id).map(|s| s.headless),
+            _ => None,
+        };
+        let starts = || std::fs::read_to_string(dir.join("args")).unwrap().lines().map(String::from).collect::<Vec<_>>();
+        // `open` starts one session, to talk to, on `conversation`.
+        let opens = |conversation: &str, open: &dyn Fn() -> String| {
+            let before = starts().len();
+            let id = open();
+            wait_for("it to start", || starts().len() > before);
+            let args = starts().pop().unwrap();
+            assert!(args.contains(&format!("--resume {conversation}")) && args.contains("--disallowed-tools Bash(rm:*) WebFetch"), "{args}");
+            assert!(!args.contains("-p ") && !args.contains("Fix it") && !args.contains("--output-format"), "{args}");
+            assert_eq!(listed(&d, &id), Some(false));
+            session(&d, &id).pane.kill();
+        };
+
+        let (id, c) = ended(0);
+        assert_eq!(listed(&d, &id), Some(true), "done, it has nothing to show");
+        opens(&c, &|| fork::fork(&d, &id, None, false, None).unwrap());
+        opens(&c, &|| {
+            resume(&d, &id).unwrap();
+            id.clone()
+        });
+
+        let (id, c) = ended(1);
+        assert_eq!(listed(&d, &id), Some(false), "it failed");
+        lifecycle::archive(&d, &id).unwrap();
+        let archived = |d: &Daemon, id: &str| match lifecycle::serve(&restarted(d), Request::Archived) {
+            Response::Archived { sessions } => sessions.iter().find(|a| a.id == id).map(|a| a.headless),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(archived(&d, &id), Some(false));
+        opens(&c, &|| match lifecycle::serve(&d, Request::Unarchive { id: id.clone() }) {
+            Response::Created { id } => id,
+            other => panic!("{other:?}"),
+        });
+
+        // Cut short by dinod stopping: the next one doesn't start it again, which could only fail
+        // without its prompt. It's there, ended and listed, and opens on its conversation.
+        std::fs::write(&program, script.replace("DIR", &dir.display().to_string()).replace("exit $(cat", "exec sleep 600 $(cat")).unwrap();
+        let id = spawn(&d, Launch::new("claude", vec!["-p".into(), "Fix it".into(), "--disallowed-tools".into(), "Bash(rm:*)".into(), "WebFetch".into()], Some(dir.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        let c = s.agent_session.lock().unwrap().clone().unwrap();
+        std::fs::write(test_home().join(format!("projects/reopened/{c}.jsonl")), "{}\n").unwrap();
+        assert_eq!(listed(&d, &id), Some(true), "while it runs");
+        let saved = snapshot(&d, &s);
+        s.pane.kill();
+        let before = starts();
+        let next = test_daemon(vec![d.launcher("claude").unwrap()]);
+        restore(&next, vec![saved]);
+        let s = session(&next, &id);
+        assert!(s.pane.is_exited() && s.pane.exit_code().is_none());
+        assert_eq!(listed(&next, &id), Some(false), "it didn't finish");
+        resume(&next, &id).unwrap();
+        wait_for("it to start", || starts().len() > before.len());
+        assert_eq!(starts().len(), before.len() + 1, "only as it was opened");
+        assert!(starts().last().unwrap().ends_with(&format!("--resume {c} --disallowed-tools Bash(rm:*) WebFetch")), "{:?}", starts().last());
+        assert_eq!(listed(&next, &id), Some(false));
+        session(&next, &id).pane.kill();
+    }
+
     /// With bypass allowed and Claude's warning about it accepted in its config folder, Claude
     /// starts with bypass in its Shift+Tab cycle without starting in it, so switching into it is a
-    /// keypress in the same process, as is switching back out; a stand-in that has bypass in its
-    /// cycle only when started with `--allow-dangerously-skip-permissions`, as Claude 2.1 does.
+    /// keypress in Claude; never before it's accepted, when the flag would put the warning up as
+    /// every session starts.
     #[test]
-    fn bypass_switches_in_place_once_claude_starts_with_it_in_reach() {
+    fn claude_starts_with_bypass_in_reach_once_its_warning_is_accepted() {
         use std::os::unix::fs::PermissionsExt;
         let dir = test_home().join("fake-claude-bypass");
         let config = dir.join("config");
@@ -6791,28 +6920,13 @@ while (1) {
             s
         };
 
-        // Never accepted: the flag would put Claude's warning up as it starts. A switch to bypass
-        // takes a restart, as before.
+        // Never accepted: the flag would put Claude's warning up as it starts.
         let s = start(false, "9301");
         assert!(s.reach.is_empty());
-        assert!(!mode::switchable(&s, "bypass"));
         s.pane.kill();
 
         let s = start(true, "9302");
         assert_eq!(s.reach, ["--allow-dangerously-skip-permissions"]);
-        let pid = s.pane.pid();
-        let want = |m: &str| Controls { mode: Some(m.into()), ..s.controls.clone() };
-        set_controls(&d, "9302", want("bypass")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("bypass"), "{}", s.pane.text(0));
-        assert!(s.pending.lock().unwrap().is_none());
-        set_controls(&d, "9302", want("ask")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("ask"));
-        set_controls(&d, "9302", want("bypass")).unwrap();
-        apply_pending(&d);
-        assert_eq!(mode::now(&s, None).as_deref(), Some("bypass"));
-        assert_eq!(session(&d, "9302").pane.pid(), pid, "the same process throughout");
         s.pane.kill();
     }
 
@@ -7023,12 +7137,6 @@ while (1) {
         wait_for("the shell to exit", || s.pane.is_exited() && s.pane.exit_code().is_some());
         assert_eq!(s.pane.exit_code(), Some(3));
         assert_eq!(String::from_utf8(ended_note(&d, &s)).unwrap(), "Shell (sh) exited with code 3 · Enter starts a new one");
-
-        // Controls chosen meanwhile wait for the resume: nothing starts on its own.
-        *s.pending.lock().unwrap() = Some(Controls::default());
-        apply_pending(&d);
-        assert!(Arc::ptr_eq(&session(&d, &id), &s));
-        assert!(s.pending.lock().unwrap().is_some());
 
         save(&d);
         let saved = load_saved(&d.home);
@@ -7808,21 +7916,6 @@ while (1) {
             codex::watch(&d2);
             back.agent_session.lock().unwrap().as_deref() == Some(conversation)
         });
-        let second = back.typed().and_then(|f| f.pid).unwrap();
-        let second_started = dino_core::procinfo::process(second).unwrap().started_us;
-
-        // Another model chosen in dino: it quits with its own keys and is typed again in its shell.
-        set_controls(&d2, &id, Controls { model: Some("gpt-test-2".into()), ..mode::current(&d2, &back) }).unwrap();
-        wait_for("it typed again", || {
-            apply_pending(&d2);
-            watch_shells(&d2);
-            runs().lines().count() == 3 && back.typed().and_then(|f| f.pid).is_some_and(|p| p != second)
-        });
-        assert_eq!(runs().lines().nth(2), Some(format!("resume -m gpt-test-2 {conversation}").as_str()));
-        wait_for("the one before quit", || !dino_core::procinfo::alive(second, second_started));
-        assert_eq!(back.agent_session.lock().unwrap().as_deref(), Some(conversation));
-        assert_eq!(session(&d2, &id).pane.pid(), back.pane.pid(), "the same shell");
-
         // It exits: a plain shell again.
         back.pane.write(b"\x03".to_vec());
         wait_for("a plain shell", || {

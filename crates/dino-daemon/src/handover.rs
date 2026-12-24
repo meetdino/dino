@@ -58,6 +58,15 @@ struct Record {
     /// Builds found running for no session when dinod started, still offered to be stopped.
     #[serde(default)]
     leftovers: Vec<(dino_core::ipc::Leftover, u64)>,
+    /// The `dino whatsapp run` dinod keeps running (see `whatsapp`), its process id, and when it
+    /// started (ms since the epoch).
+    #[serde(default)]
+    whatsapp: Option<u32>,
+    #[serde(default)]
+    whatsapp_since: Option<u64>,
+    /// Which build of dino it runs (see `whatsapp::build`).
+    #[serde(default)]
+    whatsapp_build: Option<String>,
 }
 
 /// A session's terminal, its program running, and what the session knew of it that only starting
@@ -107,6 +116,7 @@ struct Taken {
     terminals: HashMap<String, (Terminal, std::thread::JoinHandle<Arc<Pane>>)>,
     closed: Vec<Closed>,
     leftovers: Vec<(dino_core::ipc::Leftover, u64)>,
+    whatsapp: Option<crate::whatsapp::Handed>,
 }
 
 /// dinod ends one way at a time: becoming another dino (held through `go`), or stopping (held
@@ -115,6 +125,29 @@ struct Taken {
 pub(crate) static ENDING: Mutex<()> = Mutex::new(());
 /// A stop is waiting for `ENDING`: `go` gives way to it.
 pub(crate) static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Set for dinod by what keeps it under launchd when that is the app's executable and can become,
+/// on SIGUSR2, the app's executable as it is on disk by then (the app's `DinodHost`). macOS gives
+/// what dinod starts the privacy permissions of that process's app: once an update has put a new
+/// app in its place, it's the new one's again only when both have become it.
+const HOST_ENV: &str = "DINO_HOST_BECOMES";
+static HOST: AtomicBool = AtomicBool::new(false);
+
+/// As dinod starts, before any thread: whether what keeps it can become the new app (`HOST_ENV`),
+/// kept out of what dinod starts.
+pub(crate) fn note_host() {
+    if std::env::var_os(HOST_ENV).is_some() {
+        // SAFETY: before dinod starts any thread.
+        unsafe { std::env::remove_var(HOST_ENV) };
+        HOST.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The form the sessions are handed over in, when an app can keep them running across an update
+/// of itself: dinod becomes the new dino, and under launchd what keeps it becomes the new app.
+pub(crate) fn hands_over() -> Option<u32> {
+    (crate::LAUNCHD_LABEL.get().is_none() || HOST.load(Ordering::SeqCst)).then_some(FORMAT)
+}
 
 static TAKEN: Mutex<Option<Taken>> = Mutex::new(None);
 static SERVING: AtomicBool = AtomicBool::new(false);
@@ -267,6 +300,8 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
     // ends with this process.
     crate::stats::flush(d);
     let (proxy, remote) = d.proxy.listeners();
+    // Nothing more started from here: the next dinod waits for this one, or none.
+    let whatsapp = crate::whatsapp::hand_over();
     let record = Record {
         format: FORMAT,
         from: crate::BUILD.get().cloned().flatten().unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()),
@@ -280,11 +315,15 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         terminals,
         closed: record_closed,
         leftovers: d.leftovers.lock().unwrap().clone(),
+        whatsapp: whatsapp.as_ref().map(|w| w.0),
+        whatsapp_since: whatsapp.as_ref().and_then(|w| w.1),
+        whatsapp_build: whatsapp.and_then(|w| w.2),
     };
     // Private: it holds the proxy's secret, until the next dinod has read it.
     let path = dir(home).join("record.json");
     if let Err(e) = crate::write_private(&path, &serde_json::to_vec(&record).unwrap_or_default()) {
         let _ = std::fs::remove_dir_all(dir(home));
+        crate::whatsapp::kept_on();
         return anyhow::anyhow!("couldn't write the record: {e}");
     }
     let keep: Vec<RawFd> = [record.socket, record.lock, record.proxy, record.remote].into_iter().chain(record.terminals.iter().map(|t| t.master)).collect();
@@ -300,15 +339,21 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         // SAFETY: a copy of this process's standard error.
         unsafe { libc::dup(2) };
     }
+    // What keeps it can become the new app still, in the next dino's eyes too.
+    let mut env = vec![(ENV, path.as_os_str())];
+    if HOST.load(Ordering::SeqCst) {
+        env.push((HOST_ENV, OsStr::new("1")));
+    }
     // Only returns if it failed: this dinod goes on.
     let e = if STOPPING.load(Ordering::SeqCst) {
         std::io::Error::other("dinod was asked to stop meanwhile")
     } else {
         eprintln!("{} dinod handing {} terminals over to {}", crate::stamp(), record.terminals.len(), exe.display());
-        become_dino(exe, &[(ENV, path.as_os_str())], &keep)
+        become_dino(exe, &env, &keep)
     };
     let _ = std::fs::remove_dir_all(dir(home));
     drop(gate);
+    crate::whatsapp::kept_on();
     anyhow::anyhow!("couldn't start {}: {e}", exe.display())
 }
 
@@ -351,8 +396,8 @@ pub(crate) fn begin() -> Option<Carried> {
     }
     eprintln!("{} dinod taking over {} terminals from {}", crate::stamp(), record.terminals.len(), record.from);
     // What the dinod before started besides: nothing waits for those, so each is waited for here
-    // as it ends, rather than left a zombie.
-    for pid in dino_core::procinfo::children_of(std::process::id()).into_iter().filter(|p| !record.terminals.iter().any(|t| t.pid == *p)) {
+    // as it ends, rather than left a zombie. Its WhatsApp bot is waited for as this one's.
+    for pid in dino_core::procinfo::children_of(std::process::id()).into_iter().filter(|p| !record.terminals.iter().any(|t| t.pid == *p) && record.whatsapp != Some(*p)) {
         std::thread::spawn(move || {
             // SAFETY: a child of this process that nothing else waits for.
             unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
@@ -369,7 +414,15 @@ pub(crate) fn begin() -> Option<Carried> {
         })
     };
     let terminals: HashMap<_, _> = record.terminals.into_iter().map(|t| (t.id.clone(), (showing(&t), t))).map(|(id, (pane, t))| (id, (t, pane))).collect();
-    *TAKEN.lock().unwrap() = Some(Taken { since, unread_since: record.unread_since, count: terminals.len(), terminals, closed: record.closed, leftovers: record.leftovers });
+    *TAKEN.lock().unwrap() = Some(Taken {
+        since,
+        unread_since: record.unread_since,
+        count: terminals.len(),
+        terminals,
+        closed: record.closed,
+        leftovers: record.leftovers,
+        whatsapp: record.whatsapp.map(|pid| (pid, record.whatsapp_since, record.whatsapp_build)),
+    });
     // SAFETY: descriptors the dinod before left open for this one, named in its record; each is
     // owned once, here.
     unsafe {
@@ -404,6 +457,11 @@ pub(crate) fn leftovers() -> Vec<(dino_core::ipc::Leftover, u64)> {
     TAKEN.lock().unwrap().as_mut().map(|t| std::mem::take(&mut t.leftovers)).unwrap_or_default()
 }
 
+/// The `dino whatsapp run` the dinod before ran, once.
+pub(crate) fn whatsapp() -> Option<crate::whatsapp::Handed> {
+    TAKEN.lock().unwrap().as_mut().and_then(|t| t.whatsapp.take())
+}
+
 /// The sessions that were closed with time left to undo it, once.
 pub(crate) fn closed() -> Vec<Closed> {
     TAKEN.lock().unwrap().as_mut().map(|t| std::mem::take(&mut t.closed)).unwrap_or_default()
@@ -429,6 +487,10 @@ pub(crate) fn settle(home: &Path) {
 pub(crate) fn serving() {
     SERVING.store(true, Ordering::SeqCst);
     if let Some(t) = TAKEN.lock().unwrap().as_ref() {
+        if HOST.load(Ordering::SeqCst) {
+            // SAFETY: a signal to this process's parent, which asked for it (`HOST_ENV`).
+            unsafe { libc::kill(libc::getppid(), libc::SIGUSR2) };
+        }
         eprintln!(
             "{} dinod took over {} terminals: unanswered for {} ms, {} ms of it this dino starting",
             crate::stamp(),
@@ -466,7 +528,7 @@ mod tests {
         let closed = serde_json::to_value(Closed { session: SavedSession::default(), at: 0, left_ms: 0 }).unwrap();
         let now = [fields(&record), fields(&record["terminals"][0]), fields(&record["kept"]), fields(&closed)];
         let known = [
-            "format from unread_since socket lock proxy remote kept launchd terminals closed leftovers",
+            "format from unread_since socket lock proxy remote kept launchd terminals closed leftovers whatsapp whatsapp_since whatsapp_build",
             "id master pid cols rows cwd server reach shell_cwd draft",
             "secret tokens sessions limited quotas",
             "session at left_ms",

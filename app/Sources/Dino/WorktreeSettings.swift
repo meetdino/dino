@@ -29,7 +29,7 @@ struct WorktreesPane: View {
                         TextField("", text: $location, prompt: Text(DinoSettings.Worktrees.defaultLocation))
                             .onSubmit { saveLocation() }
                             .frame(minWidth: 180)
-                        Button("Choose…") { chooseLocation() }
+                        Button("Choose…") { chooseLocation() }.choosesFolderHere()
                     }
                 }
                 .orgLocked("worktrees.location")
@@ -232,8 +232,9 @@ private struct WorktreeStorageSection: View {
                 .font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .help(w.size == nil ? "Measuring…" : "On disk")
-            Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: w.path)]) } label: { Image(systemName: "magnifyingglass") }
+            Button { Finder.reveal(w.path) } label: { Image(systemName: "magnifyingglass") }
                 .buttonStyle(.borderless)
+                .disabled(!Folders.here)
                 .help("Show in Finder")
                 .accessibilityLabel("Show \(w.branch) in Finder")
             if removing.contains(w.path) {

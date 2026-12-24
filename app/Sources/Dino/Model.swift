@@ -134,11 +134,13 @@ final class DinoModel: ObservableObject {
 
     /// The New Session sheet: agent, place, mode, model and effort.
     @Published var showNewSession = false
+    /// The main window's columns: the sidebar hidden or shown.
+    @Published var columns: NavigationSplitViewVisibility = .automatic
     @Published var showNewProject = false
+    /// File → Connect to Mac….
+    @Published var showConnectToMac = false
     /// The new-session picker that's open (StartSession.swift): where, then which agent.
     @Published var startRequest: StartRequest?
-    /// The toolbar's mode, model or effort picker that's open (⇧⌘M, ⇧⌘I, ⇧⌘E).
-    @Published var controlPicker: ControlKind?
     /// A session worktree the user is about to close, and whether its changes come along.
     @Published var closingWorktree: ClosingWorktree?
     /// Clean Up… waiting on the user's yes.
@@ -213,10 +215,9 @@ final class DinoModel: ObservableObject {
     }
     static let lastFolderKey = "folder.\(DinoEnvironment.home)"
     private static var lastFolder: URL {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let home = URL(fileURLWithPath: Folders.home)
         guard let path = UserDefaults.standard.string(forKey: lastFolderKey) else { return home }
-        var dir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue ? URL(fileURLWithPath: path) : home
+        return Folders.isDir(path) ? URL(fileURLWithPath: path) : home
     }
 
     /// Launch has been handled: the session left selected is back, or a shell was started.
@@ -275,17 +276,29 @@ final class DinoModel: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        if DinoEnvironment.isRemote {
+            Tunnel.shared.start()
+            connectingRemote = true
+        }
         Task.detached {
             do {
-                // Before dinod starts: `dino ping` starts it through the agent, once registered.
-                // Not running (stopped as dino quit for an update, say): the agent can be
-                // registered again if an update changed it.
-                DinodAgent.setUp(stopped: (try? DinoConnection(path: DinoEnvironment.socketPath)) == nil)
-                try DinoEnvironment.ensureDaemon()
-                let conn = try DinoConnection(path: DinoEnvironment.socketPath)
+                let conn: DinoConnection
+                if DinoEnvironment.isRemote {
+                    // Another Mac's dinod: there once SSH has it here, never started from here.
+                    conn = await Self.remoteConnection()
+                } else {
+                    // Before dinod starts: `dino ping` starts it through the agent, once registered.
+                    // Not running (stopped as dino quit for an update, say): the agent can be
+                    // registered again if an update changed it.
+                    DinodAgent.setUp(stopped: (try? DinoConnection(path: DinoEnvironment.socketPath)) == nil)
+                    try DinoEnvironment.ensureDaemon()
+                    conn = try DinoConnection(path: DinoEnvironment.socketPath)
+                }
                 let launchers = try conn.request(["type": "launchers"]).launchers ?? []
                 await MainActor.run {
                     self.connection = conn
+                    self.connectingRemote = false
+                    self.startRemote()
                     self.checkDaemonVersion()
                     self.launchers = launchers
                     self.polling = true
@@ -298,12 +311,46 @@ final class DinoModel: ObservableObject {
                     DinodAgent.askForApproval()
                 }
             } catch {
-                await MainActor.run { self.error = error.localizedDescription }
+                await MainActor.run {
+                    // Another Mac's, lost between answering and listing: waited for again.
+                    if DinoEnvironment.isRemote {
+                        self.started = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.start() }
+                        return
+                    }
+                    self.error = error.localizedDescription
+                }
             }
         }
     }
 
+    /// The other Mac's dinod, once the connection to it answers: tried every second meanwhile.
+    nonisolated private static func remoteConnection() async -> DinoConnection {
+        while true {
+            if let conn = try? DinoConnection(path: DinoEnvironment.socketPath) {
+                conn.timeout(10)
+                // The forward takes a connection even while the other end can't: dinod's answer counts.
+                if (try? conn.request(["type": "version"])) != nil {
+                    conn.timeout(0)
+                    return conn
+                }
+            }
+            try? await Task.sleep(for: .seconds(1))
+        }
+    }
+
+    /// Connected to another Mac for the first time this launch: where new sessions start is its
+    /// home folder until one has been chosen there.
+    private func startRemote() {
+        guard let remote = DinoEnvironment.remote, UserDefaults.standard.string(forKey: Self.lastFolderKey) == nil,
+              remote.knowsHome, folder.path != remote.home else { return }
+        folder = URL(fileURLWithPath: remote.home)
+    }
+
     @Published private(set) var daemonDown = false
+    /// Another Mac's dinod hasn't answered yet this launch. Not `daemonDown`: the sidebar is built
+    /// once dinod's first answers are in, as it is here.
+    @Published private(set) var connectingRemote = false
     /// dinod has answered once for everything the sidebar lists: the sessions, the repos and
     /// worktrees they're filed under, the agents in other terminals and the scheduled tasks. The
     /// sidebar is built then, whole (see Sidebar).
@@ -313,7 +360,7 @@ final class DinoModel: ObservableObject {
     private var treePolled = false
     private var elsewherePolled = false
 
-    private func notePolled(sessions: Bool = false, schedule: Bool = false, tree: Bool = false, elsewhere: Bool = false) {
+    func notePolled(sessions: Bool = false, schedule: Bool = false, tree: Bool = false, elsewhere: Bool = false) {
         sessionsPolled = sessionsPolled || sessions
         schedulePolled = schedulePolled || schedule
         treePolled = treePolled || tree
@@ -323,6 +370,8 @@ final class DinoModel: ObservableObject {
     /// dinod isn't the dino this app carries (it's from before an update); see Updates.swift.
     @Published var daemonOutdated = false
     @Published var daemonVersion: String?
+    /// The other Mac's dinod is another build than this app's dino: said, never changed from here.
+    @Published var remoteOtherBuild = false
     /// dinod isn't run by this app's launch agent, though it's registered: it was started before
     /// the agent was (or allowed), so what it runs lacks dino's permissions; or an update changed
     /// the agent. Offered a restart like an outdated one (LaunchAgent.swift).
@@ -331,6 +380,8 @@ final class DinoModel: ObservableObject {
 
     /// dinod's tag for the state last applied: it answers once there's something else to show.
     private var stateSeen: UInt64?
+    /// dinod has said what runs, on this connection: until then `sessions` is empty, not quiet.
+    var sessionsKnown: Bool { stateSeen != nil }
     /// The waits have a connection of their own: on the shared one, every request would wait too.
     private var stateConnection: DinoConnection?
 
@@ -362,12 +413,13 @@ final class DinoModel: ObservableObject {
                         self.claudeAccounts = accounts
                         ClaudeAccountInfo.ownShort = accounts.first(where: \.isOwn)?.short ?? "Claude account 1"
                     }
-                    let codex = resp.codex_accounts ?? []
+                    let codex = AccountsKind.codex.mark(resp.codex_accounts ?? [])
                     if codex != self.codexAccounts {
                         self.codexAccounts = codex
                         ClaudeAccountInfo.codexOwnShort = codex.first(where: \.isOwn)?.short ?? "ChatGPT account 1"
                     }
                     self.stateSeen = resp.version
+                    Updates.shared.sessionsArrived()
                     self.poll()
                 } else if refused {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.poll() }
@@ -388,6 +440,7 @@ final class DinoModel: ObservableObject {
         terminals.removeAll()
         sessions = []
         restartAfterCrash()
+        Tunnel.shared.lost()
         reconnect()
     }
 
@@ -398,6 +451,7 @@ final class DinoModel: ObservableObject {
     /// again, so its sessions come back, as they would at the next launch. One stopped on purpose
     /// (`dino stop`, quitting with Stop) stays stopped until someone starts it.
     private func restartAfterCrash() {
+        guard !DinoEnvironment.isRemote else { return }
         let mark = URL(fileURLWithPath: DinoEnvironment.socketPath).deletingLastPathComponent().appendingPathComponent("dinod.stopped")
         guard !FileManager.default.fileExists(atPath: mark.path) else { return }
         crashRestarts = crashRestarts.filter { $0.timeIntervalSinceNow > -60 }
@@ -411,7 +465,9 @@ final class DinoModel: ObservableObject {
 
     private func reconnect() {
         Task.detached {
-            if let conn = try? DinoConnection(path: DinoEnvironment.socketPath) {
+            var found: DinoConnection?
+            if DinoEnvironment.isRemote { found = await Self.remoteConnection() } else { found = try? DinoConnection(path: DinoEnvironment.socketPath) }
+            if let conn = found {
                 await MainActor.run {
                     self.connection = conn
                     self.checkDaemonVersion()
@@ -432,7 +488,9 @@ final class DinoModel: ObservableObject {
     }
 
     /// Saves and stops every session; the next dinod resumes them. Blocks: used while quitting.
+    /// Never another Mac's.
     func stopDaemon() {
+        guard !DinoEnvironment.isRemote else { return }
         _ = try? DinoConnection(path: DinoEnvironment.socketPath).request(["type": "shutdown"])
     }
 
@@ -445,7 +503,13 @@ final class DinoModel: ObservableObject {
         PowerState.shared.info = next
     }
 
-    private func apply(_ next: [SessionInfo], _ quotas: [QuotaInfo]) {
+    /// The session after `id` in `order` still in `live`, else the one before it.
+    static func beside(_ id: String?, in order: [String], live: Set<String>) -> String? {
+        guard let id, let i = order.firstIndex(of: id) else { return nil }
+        return order[(i + 1)...].first(where: live.contains) ?? order[..<i].last(where: live.contains)
+    }
+
+    func apply(_ next: [SessionInfo], _ quotas: [QuotaInfo]) {
         // The quick terminal's shell is its own, not a session in the sidebar.
         let quick = next.first { $0.id == QuickTerminal.shared.sessionID }
         QuickTerminal.shared.sessionAlive = quick.map { !$0.exited } ?? false
@@ -507,7 +571,8 @@ final class DinoModel: ObservableObject {
                 // ends (Claude Code does): its Needs you and Done already say what it means.
                 if s.bells > prev.bells, !s.reportsStatus, !attention.contains(s.id) { attention.insert(s.id) }
                 let wasBusy = prev.activity == "working" || prev.needs != nil || prev.waitingOn != nil
-                if s.activity == "done", wasBusy {
+                // A run with no screen has nothing to look at when it's done.
+                if s.activity == "done", wasBusy, s.headless != true {
                     unseenDone.insert(s.id)
                     if s.scheduled == nil {
                         Notifier.post(session: s, title: "\(s.display) finished", body: s.title ?? "Ready for your review")
@@ -548,6 +613,8 @@ final class DinoModel: ObservableObject {
         if let id = selected, let s = next.first(where: { $0.id == id }), s.host == nil, let here = s.here,
            here != sessions.first(where: { $0.id == id })?.here { folder = URL(fileURLWithPath: here) }
         placeHandedOff(next)
+        // The selected session going: the sidebar as it was, for the one beside it.
+        let orderBefore = selected.map { id in !id.contains(":") && !next.contains { $0.id == id } } == true ? sidebarOrder : []
         if next != sessions { sessions = next }
         notePolled(sessions: true)
         syncTabs(next)
@@ -581,6 +648,8 @@ final class DinoModel: ObservableObject {
             pendingSelect = nil
             select(want)
         }
+        // The ones dino shows by itself: not a run with no screen.
+        let shown = next.filter { $0.headless != true }
         // Opening dino opens a terminal: a shell when there's nothing to come back to, or always if
         // Settings says so.
         if !launched {
@@ -589,25 +658,26 @@ final class DinoModel: ObservableObject {
             if !Opening.pending.isEmpty {
                 open(Opening.pending)
                 Opening.pending = []
-            } else if revealed == nil, next.isEmpty || StartWith.current == .shell {
+            } else if revealed == nil, shown.isEmpty || StartWith.current == .shell {
                 startingShell = newShell()
             }
         }
         // Rows that aren't sessions (subagents, runs) carry a "kind:" prefix: one of
         // those stays selected. Only a session that's gone falls back to another.
         let sessionGone = selected.map { !$0.contains(":") && !live.contains($0) } ?? true
-        if !startingShell, sessionGone, !(shownOne && tabs.isEmpty) {
-            // The one selected when the app last quit, else the one that last did something; once
-            // running, only among the tabs: with the last one closed, nothing is.
+        if !startingShell, sessionGone {
+            // The one selected when the app last quit, else the one that last did something. Once
+            // running, one that goes is followed by the one beside it in the sidebar, as when it's
+            // archived, else a tab, else nothing.
             // Through select(), so the terminal also takes keyboard focus on launch.
-            let last = UserDefaults.standard.string(forKey: Self.lastSelectedKey).flatMap { live.contains($0) ? $0 : nil }
-            let recent = raw.filter { !$0.exited }.min { ($0.output_ms_ago ?? .max) < ($1.output_ms_ago ?? .max) }
+            let last = UserDefaults.standard.string(forKey: Self.lastSelectedKey).flatMap { id in shown.contains { $0.id == id } ? id : nil }
+            let recent = raw.filter { !$0.exited && $0.headless != true }.min { ($0.output_ms_ago ?? .max) < ($1.output_ms_ago ?? .max) }
             let open = tabs.first { live.contains($0) }
-            select(shownOne ? open : last ?? recent?.id ?? next.first?.id)
+            select(shownOne ? Self.beside(selected, in: orderBefore, live: live) ?? open : last ?? recent?.id ?? shown.first?.id)
         }
         // An update waiting for quiet installs now, restarting dino and dinod both (Updates.swift).
         if Updates.shared.pending?.whenIdle == true {
-            Updates.shared.sessionsChanged(quiet: restartIsQuiet)
+            Updates.shared.sessionsChanged(quiet: nothingWorking)
         }
         updateBadge(next)
     }
@@ -763,8 +833,7 @@ final class DinoModel: ObservableObject {
     /// as `super+,`, and an unbind takes away only a binding written the same way.
     static let menuKeys = ((["d", "shift+d", "alt+c", "w", "k", "alt+k", "j", "o", "n", "t", "shift+n", "alt+n", "ctrl+n", "alt+shift+n",
                              "comma", ",", "shift+backspace", "s", "shift+o", "alt+p", "alt+t", "shift+p", "shift+bracket_left", "shift+[",
-                             "shift+bracket_right", "shift+]", "shift+semicolon", "shift+;", "backslash", "\\", "shift+m", "shift+i",
-                             "shift+e", "alt+b", "ctrl+alt+b", "shift+k"]
+                             "shift+bracket_right", "shift+]", "shift+semicolon", "shift+;", "backslash", "\\", "alt+b", "ctrl+alt+b", "shift+k"]
         + (1 ... 9).flatMap { ["\($0)", "digit_\($0)"] })
         .map { "super+\($0)" }
         // Ctrl+Tab cycles sessions, ⌃` swaps split panes, ⌘/ lists shortcuts, ⇧⌘A archives, ⇧⌘F
@@ -893,7 +962,7 @@ final class DinoModel: ObservableObject {
     /// `tmux`: for a shell, the tmux session it attaches to at its prompt (dinod types it, and keeps
     /// a plain shell when tmux doesn't answer); `line` is that for a dinod that doesn't know it.
     /// `stay`: start this agent even while it's at its limit, not the one Settings → Agents names.
-    func newSession(_ launcher: LauncherInfo, worktree: Bool = false, controls: Controls = Controls(), host: String? = nil, remoteFolder: String = "", in dir: String? = nil, line: String? = nil, tmux: String? = nil, label: String? = nil, route: ProviderRoute? = nil, stay: Bool = false) {
+    func newSession(_ launcher: LauncherInfo, worktree: Bool = false, controls: Controls = Controls(), host: String? = nil, remoteFolder: String = "", in dir: String? = nil, chosen: Bool = false, line: String? = nil, tmux: String? = nil, label: String? = nil, route: ProviderRoute? = nil, stay: Bool = false) {
         guard let conn = connection else { return }
         var body: [String: Any] = [
             "type": "new", "launcher": launcher.short, "args": [], "cwd": dir ?? folder.path, "cols": 120, "rows": 40,
@@ -903,6 +972,8 @@ final class DinoModel: ObservableObject {
         if let tmux { body["tmux"] = tmux }
         if let route { body["route"] = ["provider": route.provider, "model": route.model] }
         if stay { body["stay"] = true }
+        // Picked or typed: dinod says if it isn't a folder there, rather than starting in home.
+        if chosen { body["chosen"] = true }
         if let host {
             body["host"] = host
             body["cwd"] = remoteFolder.isEmpty ? nil : remoteFolder
@@ -966,7 +1037,10 @@ final class DinoModel: ObservableObject {
     }
 
     /// A folder on this Mac a session was started in, first among the picker's recent places.
-    func rememberLocalFolder(_ folder: String) { rememberFolder(folder, on: "local") }
+    func rememberLocalFolder(_ folder: String) { rememberFolder(folder, on: Self.thisMac) }
+
+    /// The Mac whose folders "local" ones are: this one, or the one dino is connected to.
+    nonisolated static let thisMac = DinoEnvironment.remote.map { "mac:\($0.host)" } ?? "local"
 
     private func rememberFolder(_ folder: String, on host: String) {
         let list = [folder] + recentFolders(on: host).filter { $0 != folder }
@@ -1332,18 +1406,6 @@ final class DinoModel: ObservableObject {
     func mergePR(_ session: String) async throws {
         let pr = try await Task.detached { try DinoConnection(path: DinoEnvironment.socketPath).prMerge(session: session) }.value
         acted[session] = pr
-    }
-
-    /// Turn automatic fixing or merging of the session's PR on or off; the next poll shows it.
-    /// The agent restarts with them, resuming its conversation; mid-turn, once the turn is over.
-    func setControls(_ session: String, _ controls: Controls) {
-        Task.detached {
-            do {
-                try DinoConnection(path: DinoEnvironment.socketPath).setControls(session: session, controls: controls)
-            } catch {
-                await MainActor.run { self.error = "\(error)" }
-            }
-        }
     }
 
     /// Stop a server the agent left running; the agent sees its command end.

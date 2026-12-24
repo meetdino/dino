@@ -286,21 +286,6 @@ impl Agent for Claude {
         below >= 2 && rule(lines[below - 2]) && lines[below - 1].trim() == "❯" && footer.iter().filter(|l| !l.trim().is_empty()).count() <= 3 && !footer.iter().any(working)
     }
 
-    // Shift+Tab, Claude Code 2.1: manual → accept edits → plan → bypass (when started with it
-    // allowed) → auto (when the account and model have it) → manual.
-    fn mode_cycle(&self, args: &[String]) -> Option<(&'static str, Vec<&'static str>)> {
-        let bypass = args.iter().enumerate().any(|(i, a)| {
-            matches!(a.as_str(), "--dangerously-skip-permissions" | "--allow-dangerously-skip-permissions" | "--permission-mode=bypassPermissions")
-                || (a == "--permission-mode" && args.get(i + 1).is_some_and(|v| v == "bypassPermissions"))
-        });
-        let mut order = vec!["ask", "edits", "plan"];
-        if bypass {
-            order.push("bypass");
-        }
-        order.push("auto");
-        Some(("\x1b[Z", order))
-    }
-
     // Bypass in Shift+Tab's cycle from the start, so switching into it is a keypress. Only once
     // Claude's warning about bypass is out of the way: until the user accepts it, the flag puts
     // that warning up as every session starts, and declining it quits (seen with 2.1.291).
@@ -446,6 +431,12 @@ impl Agent for Claude {
         Some(session_file(pid)?["status"].as_str()? == "busy")
     }
 
+    /// There too: `waiting` for as long as a permission prompt (a subagent's as well) or a question
+    /// is up, whatever its hooks say meanwhile (2.1.358).
+    fn waits_on_user(&self, pid: u32) -> Option<String> {
+        (session_file(pid)?["status"] == "waiting").then(|| "Claude asks".into())
+    }
+
     // `agents` (the list of its background sessions, one of them opened from it) and `attach <id>`:
     // the conversation runs in Claude Code's own background service and goes on when this process
     // ends, which writes no session file (2.1.352). `agents --json` prints and exits.
@@ -529,8 +520,28 @@ impl Agent for Claude {
         out
     }
 
-    /// Its native binary is named after its version (`…/claude/versions/2.1.288`); the installer's
-    /// link is `claude`.
+    // `-p`, and the options that only work with it (Claude Code 2.1.357's help says which): Claude
+    // leaves at once given some of them without it. (Its prompt is taken out of its arguments as
+    // it starts: see `launch_prompt`.)
+    fn reopened(&self, args: &[String]) -> Option<Vec<String>> {
+        super::runs_with(args, &["-p", "--print"], &[]).then(|| {
+            let mut out = vec![];
+            let mut args = args.iter();
+            while let Some(a) = args.next() {
+                match a.split('=').next().unwrap_or(a) {
+                    "-p" | "--print" | "--forward-subagent-text" | "--include-hook-events" | "--include-partial-messages" | "--no-session-persistence" | "--replay-user-messages" => {}
+                    "--output-format" | "--input-format" | "--json-schema" | "--max-budget-usd" => {
+                        if !a.contains('=') {
+                            args.next();
+                        }
+                    }
+                    _ => out.push(a.clone()),
+                }
+            }
+            out
+        })
+    }
+
     // `-p` and its formats (the Agent SDK's way in), and its commands that aren't a conversation.
     fn headless(&self, args: &[String]) -> bool {
         super::runs_with(
@@ -562,6 +573,8 @@ impl Agent for Claude {
         )
     }
 
+    /// Its native binary is named after its version (`…/claude/versions/2.1.288`); the installer's
+    /// link is `claude`.
     fn may_be(&self, comm: &str) -> bool {
         !self.free && (comm.contains("/claude/versions/") || comm.rsplit('/').next() == Some("claude"))
     }
@@ -640,7 +653,7 @@ impl Agent for Claude {
     }
 
     fn turns(&self, text: &str, path: &Path, start: u64) -> Vec<Turn> {
-        history::claude_turns(text, history::is_subagent(path).then_some(start == 0))
+        history::claude_turns_at(text, history::is_subagent(path).then_some(start == 0), Some(start))
     }
 
     /// As `recent` lists them, each in the file a page of it is read from (`transcript`: the
@@ -725,7 +738,9 @@ mod tests {
         let usage = history::claude_usage_files();
         assert!(usage.contains(&transcript) && usage.contains(&subagent));
         assert_eq!(claude.conversation_of(pid).as_deref(), Some(uuid.as_str()));
-        assert_eq!(claude.busy(pid), Some(true));
+        assert_eq!((claude.busy(pid), claude.waits_on_user(pid)), (Some(true), None));
+        std::fs::write(config.join(format!("sessions/{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"{uuid}","status":"waiting","waitingFor":"permission prompt"}}"#)).unwrap();
+        assert_eq!((claude.busy(pid), claude.waits_on_user(pid)), (Some(false), Some("Claude asks".into())));
         std::fs::remove_dir_all(&config).unwrap();
     }
 

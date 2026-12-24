@@ -9,7 +9,12 @@ import AppKit
 @MainActor
 enum FolderPanel {
     /// The folder chosen; nil when cancelled. `verb`: the button, before the folder's name.
+    /// Never while dino is connected to another Mac: the panel shows this one's folders.
     static func choose(in directory: URL?, verb: String = "Open", message: String? = nil, canCreate: Bool = true) -> URL? {
+        guard Folders.here else {
+            NSSound.beep()
+            return nil
+        }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
