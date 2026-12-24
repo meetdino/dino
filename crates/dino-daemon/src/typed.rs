@@ -314,6 +314,8 @@ pub(crate) fn left(d: &Daemon, s: &Session) {
     *s.rollout.lock().unwrap() = Default::default();
     *s.log.lock().unwrap() = Default::default();
     *s.asked.lock().unwrap() = None;
+    // What was half typed in it went with it.
+    *s.draft.lock().unwrap() = Default::default();
     *s.moving_to.lock().unwrap() = None;
     *s.forked_from.lock().unwrap() = None;
     s.fork_pending.store(false, Ordering::Relaxed);

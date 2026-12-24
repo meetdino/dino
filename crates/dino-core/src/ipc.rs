@@ -1272,7 +1272,7 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
     /// Its agent died with nobody asking it to, and dino started it again: how and when it died
-    /// ("was killed by a signal (SIGTERM) at 16:34; resumed"), until the user types in it.
+    /// ("was killed by signal 15 at 16:34; resumed"), until the user types in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub came_back: Option<String>,
     /// Another process runs its conversation: the user's, in another terminal or another of

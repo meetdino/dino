@@ -2020,10 +2020,10 @@ struct Launch {
     /// It's WhatsApp's receiver (see `peers::receiver`): registered as its id is chosen, so it's
     /// wired as one from the start.
     receiver: bool,
-    /// Why it starts again, said in its terminal; dinod's restart is, when nothing else.
+    /// What its agent did that has it start again ("was killed by signal 15 at 16:34; resumed"):
+    /// said in its terminal, and on its row (`SessionInfo::came_back`). Without, its terminal says
+    /// dinod's restart.
     why: Option<String>,
-    /// How its agent died, when that's why (see `SessionInfo::came_back`).
-    back: Option<String>,
 }
 
 impl Launch {
@@ -2033,7 +2033,7 @@ impl Launch {
 }
 
 fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
-    let Launch { launcher, mut args, cwd, cols, rows, restore, name, mut prompt, mut controls, scheduled, started_by, host, route, stay, receiver, why, back } = launch;
+    let Launch { launcher, mut args, cwd, cols, rows, restore, name, mut prompt, mut controls, scheduled, started_by, host, route, stay, receiver, why } = launch;
     // A prompt typed among the agent's arguments (`dino new claude … "fix it"`) is given once, as
     // the session starts, and kept apart from them: a session resuming its conversation (dinod
     // restarted, unarchived, taken over) would otherwise be asked it again. One saved with it in
@@ -2253,7 +2253,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         // Back on the normal screen (it may have been saved with a full-screen program up),
         // and a line between then and now.
         pane.feed(NEW_PROGRAM);
-        pane.feed(&said_line(why.as_deref().unwrap_or(RESTARTED)));
+        pane.feed(&said_line(&why.as_ref().map_or(RESTARTED.into(), |w| format!("{} {w}", l.label))));
     }
     // A shell's `cd` shows at once rather than at the next look (the sidebar files it by folder).
     let asked = d.asked.clone();
@@ -2327,7 +2327,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         typed_next: Mutex::default(),
         since: Instant::now(),
         died: Mutex::default(),
-        came_back: Mutex::new(back.map(|w| (w, Instant::now()))),
+        came_back: Mutex::new(why.map(|w| (w, Instant::now()))),
         typed_gone: Mutex::default(),
         typed_last: Mutex::default(),
         elsewhere: Mutex::new(elsewhere),
@@ -3842,12 +3842,11 @@ fn restart(d: &Daemon, id: &str, controls: Controls) -> anyhow::Result<()> {
 
 /// Stop session `id`'s agent and start it again as `change` makes what it was started with.
 fn restart_with(d: &Daemon, id: &str, change: impl FnOnce(&mut SavedSession)) -> anyhow::Result<()> {
-    restart_saying(d, id, None, None, change)
+    restart_saying(d, id, None, change)
 }
 
-/// The same, `why` said in its terminal between what it showed and what it shows next. `back`: see
-/// `Launch::back`.
-fn restart_saying(d: &Daemon, id: &str, why: Option<String>, back: Option<String>, change: impl FnOnce(&mut SavedSession)) -> anyhow::Result<()> {
+/// The same, saying `why` (see `Launch::why`).
+fn restart_saying(d: &Daemon, id: &str, why: Option<String>, change: impl FnOnce(&mut SavedSession)) -> anyhow::Result<()> {
     let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
     // Two at once (Resume, just as dino starts it again) would start two agents.
     anyhow::ensure!(!s.replaced.swap(true, Ordering::SeqCst), "{} is starting again already", s.name);
@@ -3869,7 +3868,7 @@ fn restart_saying(d: &Daemon, id: &str, why: Option<String>, back: Option<String
     saved.ended = false;
     saved.exit_code = None;
     let (cols, rows) = s.pane.size();
-    let launch = Launch { cols, rows, why, back, restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) };
+    let launch = Launch { cols, rows, why, restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) };
     let spawned = spawn(d, launch);
     // The new one takes the old one's place, so the session never drops out of the list.
     take_place(d, &s);
@@ -8106,6 +8105,34 @@ while (1) {
         assert_eq!(runs().lines().count(), 2);
         kill(&d3, &id);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What was half typed in an agent goes with it, however it ends: a message for the one that
+    /// comes back would wait for good for someone at the Mac to send it.
+    #[test]
+    fn whats_half_typed_in_a_shells_agent_goes_with_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("typed-claude-draft");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        std::fs::write(&program, "#!/bin/bash\nexec -a claude /usr/bin/perl -e 'sleep 600' -- \"$@\"\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let d = shell_daemon();
+        let id = own_shell(&d, "9622", &dir);
+        let s = session(&d, &id);
+        s.pane.write(format!("'{}'\r", program.display()).into_bytes());
+        wait_for("it as the shell's agent", || {
+            watch_shells(&d);
+            s.typed().is_some_and(|f| f.pid.is_some())
+        });
+        s.draft.lock().unwrap().pasted("half a sent", 0);
+        s.pane.write(b"\x03".to_vec());
+        wait_for("a plain shell", || {
+            watch_shells(&d);
+            s.typed().is_none()
+        });
+        assert!(!s.draft.lock().unwrap().is_pending());
+        kill(&d, &id);
     }
 
     /// Claude typed through the shell's `claude` (its hooks to this session among its flags) reports

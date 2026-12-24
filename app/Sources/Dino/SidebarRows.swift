@@ -72,7 +72,7 @@ struct SessionPlace: Equatable {
 }
 
 extension SessionInfo {
-    /// What the row says of an agent that died and is back: "Was killed by a signal …; resumed".
+    /// What the row says of an agent that died and is back: "Was killed by signal 15 …; resumed".
     var cameBackLine: String? { came_back.map { $0.prefix(1).uppercased() + $0.dropFirst() } }
 }
 
@@ -90,7 +90,7 @@ struct RowFacts: Equatable {
         /// "sonnet-5-5", or "tier → model".
         var model: String?
         var needs: String?
-        /// "Was killed by a signal (SIGTERM) at 16:34; resumed".
+        /// "Was killed by signal 15 at 16:34; resumed".
         var cameBack: String?
         /// Where its conversation runs instead of here.
         var elsewhere: String?

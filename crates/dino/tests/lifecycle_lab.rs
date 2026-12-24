@@ -1047,7 +1047,7 @@ fn agents_killed_all_at_once_come_back_each_on_its_conversation() {
         assert_eq!(&now, conversation);
         assert_ne!(new, *pid);
         let said = lab.session(id)["came_back"].as_str().unwrap_or_default().to_string();
-        assert!(said.starts_with("was killed by a signal (SIGTERM) at ") && said.ends_with("; resumed"), "session {id}: {said:?}");
+        assert!(said.starts_with("was killed by signal 15 at ") && said.ends_with("; resumed"), "session {id}: {said:?}");
         assert_eq!(lab.turn(id, &format!("still {n}")), 2, "on what it had said");
     }
     assert_eq!(lab.claudes().len(), ids.len());

@@ -113,7 +113,7 @@ pub(crate) fn watch(d: &Daemon) {
         } else if s.waits {
             eprintln!("{} dinod: session {}: its conversation ended elsewhere; it goes on here", stamp(), s.id);
             keep_screen(d, &s);
-            if let Err(e) = restart_saying(d, &s.id, Some("this conversation ran elsewhere; it goes on here".into()), None, |_| {}) {
+            if let Err(e) = restart_saying(d, &s.id, Some("ran elsewhere; goes on here".into()), |_| {}) {
                 eprintln!("{} dinod: session {}: {e}", stamp(), s.id);
             }
         }

@@ -36,7 +36,7 @@ const TYPED: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 pub(crate) struct Died {
     at: Instant,
-    /// When, on the clock, and how: "was killed by a signal (SIGTERM) at 16:34".
+    /// When, on the clock, and how: "was killed by signal 15 at 16:34".
     how: String,
     /// Left ended: it died too often, or couldn't be started again.
     given_up: bool,
@@ -44,28 +44,16 @@ pub(crate) struct Died {
 
 /// The signal exit code `code` says ended a program, as a shell gives it (128 and its number). Not
 /// those the user's own keys send (⌃C, ⌃\), nor ⌃Z's, whose program is only suspended.
-fn signal(code: u32) -> Option<String> {
-    let name = match code.checked_sub(128)? as i32 {
-        libc::SIGHUP => "SIGHUP",
-        libc::SIGILL => "SIGILL",
-        libc::SIGTRAP => "SIGTRAP",
-        libc::SIGABRT => "SIGABRT",
-        libc::SIGBUS => "SIGBUS",
-        libc::SIGFPE => "SIGFPE",
-        libc::SIGKILL => "SIGKILL",
-        libc::SIGSEGV => "SIGSEGV",
-        libc::SIGPIPE => "SIGPIPE",
-        libc::SIGTERM => "SIGTERM",
-        _ => return None,
-    };
-    Some(name.into())
+fn signal(code: u32) -> Option<i32> {
+    let n = i32::try_from(code).ok()? - 128;
+    ((1..32).contains(&n) && ![libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP].contains(&n)).then_some(n)
 }
 
 /// What `agent` died of, by its exit `code`, having run for `ran`, the user last typing to it
 /// `typed` ago; `None` when it was ended on purpose, as far as dino can tell.
 fn died_of(agent: &str, code: u32, ran: Duration, typed: Option<Duration>) -> Option<String> {
     if let Some(s) = signal(code) {
-        return Some(format!("was killed by a signal ({s})"));
+        return Some(format!("was killed by signal {s}"));
     }
     // Codex ends with 1 on SIGTERM, as it does on a failure of its own. Other agents' codes for a
     // plain quit aren't known: only a signal counts for them.
@@ -221,10 +209,7 @@ pub(crate) fn watch(d: &Daemon) {
         }
         eprintln!("{} dinod: session {}: {} {}; starting it again on its conversation", stamp(), s.id, s.agent_id, x.how);
         keep_screen(d, &s);
-        let label = d.launcher(&s.launcher).map_or_else(|| s.launcher.clone(), |l| l.label);
-        // In its terminal, and with the session: a full-screen agent's own screen covers the first.
-        let back = format!("{}; resumed", x.how);
-        if let Err(e) = restart_saying(d, &s.id, Some(format!("{label} {back}")), Some(back), |_| {}) {
+        if let Err(e) = restart_saying(d, &s.id, Some(format!("{}; resumed", x.how)), |_| {}) {
             eprintln!("{} dinod: session {}: {e}", stamp(), s.id);
             // Kept as ended, with what it said.
             if let Some(x) = s.died.lock().unwrap().as_mut() {
@@ -243,8 +228,8 @@ mod tests {
     fn only_an_agent_nobody_ended_died() {
         let (long, ago) = (Duration::from_secs(600), Some(Duration::from_secs(60)));
         let of = |agent, code| died_of(agent, code, long, ago);
-        assert_eq!(of("claude", 143).as_deref(), Some("was killed by a signal (SIGTERM)"));
-        assert_eq!(of("pi", 137).as_deref(), Some("was killed by a signal (SIGKILL)"));
+        assert_eq!(of("claude", 143).as_deref(), Some("was killed by signal 15"));
+        assert_eq!(of("pi", 137).as_deref(), Some("was killed by signal 9"));
         assert_eq!(of("codex", 1).as_deref(), Some("stopped with an error (code 1)"), "Codex's way out on SIGTERM");
         // The user quit it (/exit, ⌃C) or suspended it (⌃Z), or it's an agent whose codes aren't known.
         for (agent, code) in [("claude", 0), ("codex", 0), ("claude", 130), ("claude", 128 + libc::SIGTSTP as u32), ("pi", 1)] {
