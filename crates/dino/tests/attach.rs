@@ -244,6 +244,8 @@ fn input_that_ends_leaves_the_terminal_as_it_was() {
     let said = String::from_utf8_lossy(&seen);
     assert!(said.contains("attach ended: 0"), "{said:?}");
     let after = &said[said.find("attach ended").unwrap()..];
-    assert!(after.contains(" icanon") && after.contains(" echo ") && !after.contains("-icanon"), "left in raw mode: {after:?}");
+    // Whole words: some `stty`s print a line for each on a terminal with no width.
+    let on = |mode: &str| after.split_whitespace().any(|w| w.trim_end_matches(';') == mode);
+    assert!(on("icanon") && on("echo"), "left in raw mode: {after:?}");
     assert!(said.contains("\x1b[?1004l"), "its focus reports left on: {said:?}");
 }
