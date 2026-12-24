@@ -1345,11 +1345,6 @@ fn serve() -> anyhow::Result<()> {
                 },
             };
             let now = Instant::now();
-            // Stopped and gone, its output still open: what it didn't say went is sent again.
-            if bot.run_over(now) {
-                bot.on_failed_all("whatspipe stopped", now, &mut dino);
-                break;
-            }
             let outs = match event {
                 None => bot.on_tick(now, &mut dino),
                 Some(Event::State(sessions)) => bot.on_state(sessions, now, now_ms(), &mut dino),
@@ -1362,12 +1357,12 @@ fn serve() -> anyhow::Result<()> {
                     bot.on_failed_all("whatspipe stopped", now, &mut dino);
                     break;
                 }
-                Some(Event::Line(n, line)) if n == run => {
-                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                Some(Event::Line(n, line)) if n == run => match serde_json::from_str::<Value>(&line) {
+                    Err(_) => {
                         eprintln!("dino whatsapp: whatspipe said something that isn't JSON: {line}");
-                        continue;
-                    };
-                    match v["type"].as_str().unwrap_or_default() {
+                        vec![]
+                    }
+                    Ok(v) => match v["type"].as_str().unwrap_or_default() {
                         "ready" => {
                             println!("Linked as {}. Answering the allowed numbers; Ctrl-C stops.", v["me"].as_str().unwrap_or("?"));
                             bot.on_ready(now)
@@ -1411,8 +1406,8 @@ fn serve() -> anyhow::Result<()> {
                         }
                         // What a newer whatspipe says that this doesn't know.
                         _ => vec![],
-                    }
-                }
+                    },
+                },
                 // From a run that's over.
                 Some(_) => vec![],
             };
@@ -1444,6 +1439,12 @@ fn serve() -> anyhow::Result<()> {
                 }
                 bot.stopped(Instant::now());
                 stdin = Box::new(std::io::sink());
+            }
+            // Stopped and gone, its output still open: once what came is handled (dinod's state
+            // included, which can hold an answer), what it didn't say went is sent again.
+            if bot.run_over(Instant::now()) {
+                bot.on_failed_all("whatspipe stopped", Instant::now(), &mut dino);
+                break;
             }
         }
         drop(stdin);
