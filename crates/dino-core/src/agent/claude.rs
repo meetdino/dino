@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{Agent, ControlKind, StatusSource, Wiring, strings};
+use super::{Agent, ControlKind, Says, StatusSource, Wiring, strings};
 use crate::claude_config;
 use crate::found::{self, FoundSession, Source};
 use crate::history::{self, Turn};
@@ -34,6 +34,17 @@ fn interactive(v: Value, pid: u32) -> Option<Value> {
 /// The live session file of an interactive Claude, if `pid` is one.
 fn live(pid: u32) -> Option<Value> {
     interactive(session_file(pid)?, pid)
+}
+
+/// What session file `v` says its Claude is doing, as `FoundSession::status` has it (Claude Code
+/// 2.1.357): "busy" on a turn; "needs" (`waiting`) at a permission prompt, a plan to approve or a
+/// question; "idle"; "shell", idle with a background command running.
+fn status_in(v: &Value) -> Option<String> {
+    v["status"].as_str().map(|s| if s == "waiting" { "needs" } else { s }.into())
+}
+
+fn status(pid: u32) -> Option<String> {
+    status_in(&session_file(pid)?)
 }
 
 /// Whether Claude Code would take bypass in its cycle without asking first, for a session in
@@ -270,20 +281,17 @@ impl Agent for Claude {
         None
     }
 
-    /// Its input box, empty, between its two rules, and below them its footer not saying "esc to
-    /// interrupt", which it says while it works (Claude Code 2.1.357); a dialog takes the box's place.
-    /// In a narrow pane it cuts its footer short ("⏵⏵ auto mode on · esc t…") or wraps it, so a
-    /// footer cut short, or with any part of those words, may be saying it and isn't taken as ready.
-    fn at_prompt(&self, screen: &str) -> bool {
-        let working = |l: &&str| {
-            let l = l.trim_end().to_lowercase();
-            l.ends_with('…') || l.ends_with("...") || l.contains("esc") || l.contains("interrupt")
-        };
-        let rule = |l: &str| l.trim().chars().count() >= 3 && l.trim().chars().all(|c| c == '─');
-        let lines: Vec<&str> = screen.lines().collect();
-        let Some(below) = lines.iter().rposition(|l| rule(l)) else { return false };
-        let footer = &lines[below + 1..];
-        below >= 2 && rule(lines[below - 2]) && lines[below - 1].trim() == "❯" && footer.iter().filter(|l| !l.trim().is_empty()).count() <= 3 && !footer.iter().any(working)
+    /// `waiting` for as long as a permission prompt (a subagent's as well), a question or a menu is
+    /// up, whatever its hooks say meanwhile (2.1.358).
+    fn says(&self, pid: u32) -> Option<Says> {
+        let file = session_file(pid)?;
+        Some(match status_in(&file)?.as_str() {
+            "busy" => Says::Works,
+            // One the user opened: `/model`, `/config`.
+            "needs" if file["waitingFor"] == "dialog open" => Says::Asks("A menu is open in Claude".into()),
+            "needs" => Says::Asks("Claude asks".into()),
+            _ => Says::Rests,
+        })
     }
 
     // Bypass in Shift+Tab's cycle from the start, so switching into it is a keypress. Only once
@@ -405,9 +413,21 @@ impl Agent for Claude {
         true
     }
 
-    /// Its permission and trust dialogs each end in "Esc to cancel".
+    /// Its dialogs before it writes a session file (the folder's trust, its warning about bypass)
+    /// each end in "esc to cancel".
     fn asking(&self, screen: &str) -> Option<String> {
-        screen.contains("Esc to cancel").then(|| "Claude asks".into())
+        screen.to_lowercase().contains("esc to cancel").then(|| "Claude asks".into())
+    }
+
+    fn asks(&self, pid: Option<u32>, screen: &str) -> Option<String> {
+        match pid.filter(|p| !self.starting(*p)) {
+            None => self.asking(screen),
+            Some(p) => self.says(p).and_then(|now| if let Says::Asks(what) = now { Some(what) } else { None }),
+        }
+    }
+
+    fn starting(&self, pid: u32) -> bool {
+        session_file(pid).is_none()
     }
 
     fn asks_trust(&self) -> bool {
@@ -428,13 +448,7 @@ impl Agent for Claude {
 
     /// Claude reports `busy`/`idle` in `~/.claude/sessions/<pid>.json`.
     fn busy(&self, pid: u32) -> Option<bool> {
-        Some(session_file(pid)?["status"].as_str()? == "busy")
-    }
-
-    /// There too: `waiting` for as long as a permission prompt (a subagent's as well) or a question
-    /// is up, whatever its hooks say meanwhile (2.1.358).
-    fn waits_on_user(&self, pid: u32) -> Option<String> {
-        (session_file(pid)?["status"] == "waiting").then(|| "Claude asks".into())
+        Some(status(pid)? == "busy")
     }
 
     // `agents` (the list of its background sessions, one of them opened from it) and `attach <id>`:
@@ -514,7 +528,7 @@ impl Agent for Claude {
                 cwd: v["cwd"].as_str().map(String::from),
                 updated_at: v["updatedAt"].as_u64().map_or(0, |ms| ms / 1000),
                 pid: Some(pid),
-                status: v["status"].as_str().map(String::from),
+                status: status_in(&v),
                 terminal,
                 args,
                 url: None,
@@ -602,7 +616,7 @@ impl Agent for Claude {
             .unwrap_or_else(|| "Claude Code".into());
         s.cwd = v["cwd"].as_str().map(String::from);
         s.updated_at = v["updatedAt"].as_u64().map_or(0, |ms| ms / 1000);
-        s.status = v["status"].as_str().map(String::from);
+        s.status = status_in(&v);
         s.args = self.portable_flags(&found::args_of(pid));
         Some(s)
     }
@@ -743,9 +757,11 @@ mod tests {
         let usage = history::claude_usage_files();
         assert!(usage.contains(&transcript) && usage.contains(&subagent));
         assert_eq!(claude.conversation_of(pid).as_deref(), Some(uuid.as_str()));
-        assert_eq!((claude.busy(pid), claude.waits_on_user(pid)), (Some(true), None));
+        assert_eq!((claude.busy(pid), claude.says(pid)), (Some(true), Some(Says::Works)));
         std::fs::write(config.join(format!("sessions/{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"{uuid}","status":"waiting","waitingFor":"permission prompt"}}"#)).unwrap();
-        assert_eq!((claude.busy(pid), claude.waits_on_user(pid)), (Some(false), Some("Claude asks".into())));
+        assert_eq!((claude.busy(pid), claude.says(pid)), (Some(false), Some(Says::Asks("Claude asks".into()))));
+        std::fs::write(config.join(format!("sessions/{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"{uuid}","status":"waiting","waitingFor":"dialog open"}}"#)).unwrap();
+        assert_eq!(claude.says(pid), Some(Says::Asks("A menu is open in Claude".into())));
         std::fs::remove_dir_all(&config).unwrap();
     }
 

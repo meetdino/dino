@@ -129,6 +129,8 @@ pub struct SessionStats {
     /// Counts the questions its hooks asked (a permission prompt), so the same words asked again
     /// are told apart from the last time.
     pub questions: u64,
+    /// What its last permission request asks, until it's seen answered (see `Stats::answered`).
+    pub asking: Option<String>,
     pub requests: u64,
     pub in_flight: u32,
     pub errors: u64,
@@ -485,6 +487,10 @@ impl Stats {
                 s.activity = Some(Activity::Done);
             }
         });
+    }
+    /// Session `id`'s agent asks nothing now, as its own record says.
+    pub fn answered(&self, id: &str) {
+        self.update(id, |s| s.asking = None);
     }
 
     /// The question `asked` was answered and the agent went on (an approved tool runs), although
@@ -2286,8 +2292,12 @@ fn on_hook(st: &AppState, session: &str, body: &[u8]) -> StatusCode {
         // A notification about the same prompt shouldn't clobber the more specific tool name.
         st.stats.update(session, |s| {
             if !(event == "Notification" && matches!(s.activity, Some(Activity::NeedsPermission(_)))) {
-                if matches!(a, Activity::NeedsPermission(_)) {
+                if let Activity::NeedsPermission(what) = &a {
                     s.questions += 1;
+                    // A notification's words are of any question.
+                    if event == "PermissionRequest" {
+                        s.asking = Some(what.clone());
+                    }
                 }
                 s.activity = Some(a);
             }

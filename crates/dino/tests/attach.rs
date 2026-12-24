@@ -107,11 +107,18 @@ fn a_pane_whose_terminal_closes_ends_quietly() {
     let mut buf = [0u8; 4096];
     assert!(master.read(&mut buf).unwrap() > 0);
     // The session writing all the while.
-    let mut s = std::os::unix::net::UnixStream::connect(dir.0.join("dino").join(ipc::SOCKET_NAME)).unwrap();
-    ipc::write_json(&mut s, &Request::SendInput { id: id.clone(), text: "while :; do echo tick; sleep 0.05; done".into(), submit: true }).unwrap();
-    let (_, body) = ipc::read_frame(&mut s).unwrap();
-    assert!(matches!(serde_json::from_slice(&body).unwrap(), Response::Ok));
     let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut s = std::os::unix::net::UnixStream::connect(dir.0.join("dino").join(ipc::SOCKET_NAME)).unwrap();
+        ipc::write_json(&mut s, &Request::SendKeys { id: id.clone(), text: "while :; do echo tick; sleep 0.05; done\r".into() }).unwrap();
+        let (_, body) = ipc::read_frame(&mut s).unwrap();
+        match serde_json::from_slice(&body).unwrap() {
+            Response::Ok => break,
+            // Not at its prompt yet.
+            r => assert!(Instant::now() < until, "{r:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let mut seen = Vec::new();
     while !String::from_utf8_lossy(&seen).contains("tick\r\ntick") {
         assert!(Instant::now() < until, "the session's output never came: {:?}", String::from_utf8_lossy(&seen));

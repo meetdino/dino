@@ -42,9 +42,6 @@ pub(crate) struct Typed {
     /// Where it runs.
     #[serde(default)]
     pub cwd: Option<String>,
-    /// What it calls its conversation, shown until it's back.
-    #[serde(default)]
-    pub title: String,
 }
 
 /// How long a shell's agent that dino is starting again stays its agent before it's back: its
@@ -132,8 +129,10 @@ pub(crate) fn saved(d: &Daemon, s: &Session) -> Option<Typed> {
     }
     let known = s.agent_session.lock().unwrap().clone();
     let conversation = known.or_else(|| Some(f.session_id.clone()).filter(|c| !c.is_empty())).or_else(|| conversation_of(s));
-    let t = Typed { conversation, controls: mode::current(d, s), cwd: f.cwd.clone(), title: f.title.clone(), args: f.args, agent: f.agent };
-    *s.typed_last.lock().unwrap() = Some(t.clone());
+    let t = Typed { conversation, controls: mode::current(d, s), cwd: f.cwd.clone(), args: f.args, agent: f.agent };
+    if t.conversation.is_some() {
+        *s.was.lock().unwrap() = Some(t.clone());
+    }
     Some(t)
 }
 
@@ -175,7 +174,7 @@ fn hold(d: &Daemon, s: &Session, t: &Typed, quitting: Option<u32>) {
         source: Source::Running,
         agent: t.agent.clone(),
         session_id: t.conversation.clone().unwrap_or_default(),
-        title: t.title.clone(),
+        title: String::new(),
         cwd: t.cwd.clone(),
         updated_at: 0,
         pid: None,
@@ -219,16 +218,16 @@ pub(crate) fn restart(d: &Daemon, s: &Arc<Session>, controls: Controls) -> anyho
 }
 
 /// Start `t` again in shell `s`: `at_prompt`, or just started on dinod's restart or an unarchive,
-/// its line then typed at the shell's first prompt (the screen from before shows ones of the shell
+/// its line then typed at the shell's next prompt (the screen from before shows ones of the shell
 /// before it).
-pub(crate) fn resume(d: &Daemon, s: &Arc<Session>, t: Typed, at_prompt: bool) {
+pub(crate) fn resume(d: &Daemon, s: &Arc<Session>, t: Typed, at_prompt: bool) -> Option<dino_core::ipc::RunningElsewhere> {
     if lost(&t) {
         // Said in its terminal, under what it showed; its shell stays a shell.
         s.pane.feed(format!("\x1b[2m-- {} was running here; dino didn't start it again: it found no conversation of its to resume --\x1b[0m\r\n", t.agent).as_bytes());
         eprintln!("{} dinod: session {}: {} isn't started again in its shell: dino found no conversation of its to resume", super::stamp(), s.id, t.agent);
-        return;
+        return None;
     }
-    let Some(line) = command_line(d, &t) else { return };
+    let line = command_line(d, &t)?;
     if let Some(e) = t.conversation.as_deref().and_then(|c| runner::elsewhere(d, &t.agent, c, &s.id)) {
         // One of dino's sessions has it: it's that one's. Else it's typed here once it's free.
         let ours = e.session.is_some();
@@ -239,7 +238,7 @@ pub(crate) fn resume(d: &Daemon, s: &Arc<Session>, t: Typed, at_prompt: bool) {
             *s.agent_session.lock().unwrap() = t.conversation.clone();
             *s.typed_next.lock().unwrap() = Some(t);
         }
-        return;
+        return Some(e);
     }
     *s.agent_session.lock().unwrap() = t.conversation.clone();
     if followed(&Settings::load(), &s.id) {
@@ -250,6 +249,7 @@ pub(crate) fn resume(d: &Daemon, s: &Arc<Session>, t: Typed, at_prompt: bool) {
     let prompts = if at_prompt { drawn.saturating_sub(1) } else { drawn };
     let s = s.clone();
     std::thread::spawn(move || type_back(&s, &line, prompts));
+    None
 }
 
 /// Quit agent `pid` in `s`'s terminal with its own `keys` (again, for a draft the first ones
@@ -317,12 +317,37 @@ fn type_command(s: &Session, line: &str) {
     s.pane.write(b"\r".to_vec());
 }
 
+/// The agent of `s` is there to read what's typed: one typed into its shell, its process alive and
+/// in front at this moment, not when dinod last looked.
+pub(crate) fn reads(s: &Session) -> bool {
+    if s.agent_id != "shell" {
+        return !s.pane.is_exited();
+    }
+    let (fg, pid) = {
+        let i = s.inside.lock().unwrap();
+        (i.fg, i.found.as_ref().and_then(|f| f.pid))
+    };
+    let alive = |pid: u32| dino_core::procinfo::process(pid).is_some_and(|p| dino_core::procinfo::alive(pid, p.started_us));
+    fg.is_some() && s.pane.foreground() == fg && pid.is_some_and(alive)
+}
+
 /// What to say of agent `t` of shell `s` when it's there still, though not in front (Ctrl-Z, or a
 /// signal that stops a program); it may not be the only one there. (Disowned, it can't be had back.)
 pub(crate) fn suspended(s: &Session, t: &Typed) -> Option<String> {
     let there = |f: &FoundSession| f.agent == t.agent && (f.session_id.is_empty() || Some(&f.session_id) == t.conversation.as_ref());
     let pid = dino_core::procinfo::tree(s.pane.pid()?).into_iter().skip(1).filter_map(|(p, _)| found::inside(p)).find(there)?.pid?;
     Some(format!("is suspended in its shell (process {pid}): type fg there to go on with it, or end it and choose Resume Agent"))
+}
+
+/// `s`'s typed agent is on its way back to its shell, or may be: how it left isn't known yet, or
+/// a dinod that has just taken over hasn't looked at its shell yet.
+pub(crate) fn may_come_back(s: &Session) -> bool {
+    let looked = {
+        let i = s.inside.lock().unwrap();
+        i.fg.is_some() || i.before.is_some()
+    };
+    let resuming = s.inside.lock().unwrap().resuming.is_some_and(|(until, _)| Instant::now() < until);
+    !looked || resuming || s.typed_gone.lock().unwrap().is_some() || s.typed_next.lock().unwrap().is_some()
 }
 
 /// `s`'s typed agent has gone: what dino followed of it goes too, and the shell is a plain shell.

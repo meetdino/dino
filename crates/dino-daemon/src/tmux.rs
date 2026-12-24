@@ -248,7 +248,7 @@ pub fn place(found: &mut [dino_core::found::FoundSession]) {
             Some(dino_core::found::TmuxPlace { socket: socket.display().to_string(), pane: p.id.clone(), target: p.target.clone(), label: named(&p.label, &found[i].agent), attached: p.attached });
         found[i].terminal = Some(format!("tmux {}", named(&p.label, &found[i].agent)));
         // An agent's own status says busy, not that it's asking: its dialog on screen does.
-        if capture(&bin, &socket, &p.id).is_some_and(|t| dino_core::found::asking(&found[i].agent, &t)) {
+        if capture(&bin, &socket, &p.id).is_some_and(|t| dino_core::found::asking(&found[i].agent, found[i].pid, &t)) {
             found[i].status = Some("needs".into());
         }
     }

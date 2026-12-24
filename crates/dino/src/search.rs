@@ -77,9 +77,9 @@ fn sessions() -> (Vec<Item>, Vec<Item>) {
     let Ok(mut c) = crate::client::Control::open_existing() else { return (vec![], vec![]) };
     let (mut live, mut past) = (vec![], vec![]);
     if let Ok(Response::State { sessions, .. }) = c.request(&Request::State) {
-        for s in sessions.into_iter().filter(|s| !s.exited && s.agent_id != "shell") {
+        for s in sessions.into_iter().filter(|s| !s.exited && s.agent() != "shell") {
             let text = s.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| s.name.clone());
-            live.push(Item { kind: "session", text, detail: format!("{} · {}", s.agent_id, tilde(&s.cwd)), command: format!("dino attach {}", s.id) });
+            live.push(Item { kind: "session", text, detail: format!("{} · {}", s.agent(), tilde(&s.cwd)), command: format!("dino attach {}", s.id) });
         }
     }
     let newest = Request::Found { cloud: false, running_only: false, limit: Some(200), query: None, hidden: false, said: false };

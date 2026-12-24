@@ -304,7 +304,8 @@ pub enum Request {
     Changes {
         id: String,
     },
-    /// Type `text` into a session, as a paste; `submit` presses Return after it.
+    /// Give `text` to a session's agent, as a paste; `submit` presses Return after it. An error,
+    /// and nothing typed, when no agent is there to read it: a shell's command goes by `SendKeys`.
     SendInput {
         id: String,
         text: String,
@@ -1396,6 +1397,13 @@ pub struct ForkedFrom {
     pub name: String,
     /// Its conversation, the one forked.
     pub conversation: String,
+}
+
+impl SessionInfo {
+    /// The agent it runs: its own, or the one typed into its shell; "shell" for a plain one.
+    pub fn agent(&self) -> &str {
+        self.inside.as_ref().map_or(&self.agent_id, |f| &f.agent)
+    }
 }
 
 /// What runs a session's conversation when the session itself doesn't, or besides it.

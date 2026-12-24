@@ -97,40 +97,9 @@ pub(crate) fn archive(d: &Daemon, id: &str) -> anyhow::Result<()> {
 /// Archive it; `put_away` false keeps its worktree on disk whatever state it's in.
 fn archive_as(d: &Daemon, id: &str, put_away: bool) -> anyhow::Result<()> {
     let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
-    // A shell's agent typed there comes back in it, on its conversation (see `typed`).
-    let typed = super::typed::saved(d, &s);
-    let agent_session = if s.agent_id == "shell" { None } else { s.agent_session.lock().unwrap().clone().or_else(|| super::conversation_of(&s)) };
-    // The mode it's in, which it may have switched to since it started. Read before any of its
-    // locks is taken below: the pane's reader takes them holding its screen.
-    let controls = if s.agent_id == "shell" { s.controls.clone() } else { super::mode::current(d, &s) };
     let title = super::shown_name(&s);
-    let saved = SavedSession {
-        id: s.id.clone(),
-        name: s.name.clone(),
-        label: s.label.lock().unwrap().clone(),
-        pinned: s.pinned.load(Ordering::Relaxed),
-        launcher: s.launcher.clone(),
-        args: s.args.clone(),
-        cwd: if typed.is_some() { super::resume_folder(&s) } else { s.cwd.display().to_string() },
-        started_at: s.started_at,
-        agent_session,
-        auto: s.auto.lock().unwrap().clone(),
-        controls,
-        scheduled: s.scheduled.clone(),
-        started_by: s.started_by.clone(),
-        messaged_by: s.messaged_by.lock().unwrap().clone(),
-        host: s.host.clone(),
-        // How it ended, if it had: one that didn't finish is listed (see `headless`).
-        ended: s.pane.is_exited(),
-        exit_code: s.pane.exit_code(),
-        route: s.route.clone(),
-        instead_of: s.instead_of.clone(),
-        account: s.account.clone(),
-        forked_from: s.forked_from.lock().unwrap().clone(),
-        fork_pending: s.fork_pending.load(Ordering::Relaxed),
-        typed,
-        takes: false,
-    };
+    // How it ended, if it had: one that didn't finish is listed (see `headless`).
+    let saved = SavedSession { ended: s.pane.is_exited(), ..super::snapshot(d, &s) };
     let w = if s.host.is_some() { None } else { session_worktree(d, &s.cwd) };
     kill(d, id);
     d.closing.lock().unwrap().remove(id);
@@ -242,7 +211,7 @@ fn unarchive(d: &Daemon, id: &str) -> anyhow::Result<String> {
     };
     // Its usage so far, under the id it had: before it starts, so the start finds it metered.
     crate::stats::seed(d, &saved.id, Some(id), saved.started_at, saved.agent_session.as_deref());
-    let new = spawn(d, Launch { restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) })?;
+    let new = spawn(d, Launch::of(saved))?;
     let mut archived = d.archived.lock().unwrap();
     archived.retain(|o| o.saved.id != id);
     save_archived(&d.home, &archived);

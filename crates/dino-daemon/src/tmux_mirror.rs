@@ -227,7 +227,7 @@ fn wanted(d: &Daemon) -> Vec<Want> {
         .lock()
         .unwrap()
         .iter()
-        .filter(|s| s.agent_id != "shell")
+        .filter(|s| s.agent_now() != "shell")
         .map(|s| {
             let label = s.label.lock().unwrap().clone();
             let dir = Some(s.cwd.clone()).filter(|c| s.host.is_none() && c.is_dir());

@@ -85,7 +85,7 @@ pub fn needs(s: &SessionInfo) -> Option<&str> {
 
 /// An agent rather than a plain shell: one dino started, or one run by hand in a dino shell.
 pub fn is_agent(s: &SessionInfo) -> bool {
-    s.agent_id != "shell" || s.inside.is_some()
+    s.agent() != "shell"
 }
 
 #[cfg(test)]

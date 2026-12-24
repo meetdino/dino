@@ -73,7 +73,7 @@ pub(crate) fn fork(d: &Daemon, id: &str, name: Option<String>, worktree: bool, p
         ..Default::default()
     };
     let (cols, rows) = s.pane.size();
-    let launch = Launch { cols, rows, prompt, restore: Some(restore.clone()), ..Launch::new(&restore.launcher, restore.args.clone(), Some(restore.cwd.clone())) };
+    let launch = Launch { cols, rows, prompt, ..Launch::of(restore) };
     let id = if worktree { spawn_in_worktree(d, launch)? } else { spawn(d, launch)? };
     save(d);
     Ok(id)
@@ -163,7 +163,7 @@ pub(crate) fn moved(d: &Daemon, s: &Arc<Session>, known: Option<String>, now: St
         ..Default::default()
     };
     let (cols, rows) = s.pane.size();
-    match spawn(d, Launch { cols, rows, restore: Some(restore.clone()), ..Launch::new(&restore.launcher, restore.args.clone(), Some(restore.cwd.clone())) }) {
+    match spawn(d, Launch { cols, rows, ..Launch::of(restore) }) {
         Ok(_) => {
             eprintln!("{} dinod: session {} forked its conversation {old} into {now}; the original is session {parent}", super::stamp(), s.id);
             *s.forked_from.lock().unwrap() = Some(ForkedFrom { session: parent, name: title, conversation: old });

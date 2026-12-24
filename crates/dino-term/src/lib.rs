@@ -470,6 +470,20 @@ impl PtyTransport {
         }
         Some(t.c_lflag)
     }
+    /// How much of what was typed the program hasn't read yet. Only macOS says, of a pty's own side.
+    fn unread(&self) -> usize {
+        let mut n: libc::c_int = 0;
+        // SAFETY: as in `lflag`; FIONREAD writes one int.
+        let asked = cfg!(target_os = "macos") && self.fd.is_some_and(|fd| unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } == 0);
+        if asked { n.max(0) as usize } else { 0 }
+    }
+    /// Throw that away.
+    fn drop_unread(&self) {
+        if let Some(fd) = self.fd {
+            // SAFETY: as in `lflag`.
+            unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
+        }
+    }
     /// Whether the program reads a password (see [`Shared::password`]).
     fn password(&self) -> Option<bool> {
         self.lflag().map(|l| l & libc::ICANON != 0 && l & libc::ECHO == 0)
@@ -919,6 +933,18 @@ impl Pane {
     /// (and a program starting up may throw it away). False when that can't be told (no PTY here).
     pub fn reads_keys(&self) -> bool {
         self.shared.transport.get().and_then(|t| t.lflag()).is_some_and(|l| l & libc::ICANON == 0)
+    }
+
+    /// The program hasn't read all of what was typed yet, as far as the system says.
+    pub fn unread(&self) -> bool {
+        self.shared.transport.get().is_some_and(|t| t.unread() > 0)
+    }
+
+    /// Throw away what was typed and not read yet, before another program reads it.
+    pub fn drop_unread(&self) {
+        if let Some(t) = self.shared.transport.get() {
+            t.drop_unread();
+        }
     }
 
     pub fn size(&self) -> (u16, u16) {

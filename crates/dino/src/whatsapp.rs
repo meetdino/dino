@@ -23,7 +23,7 @@ use dino_core::status::{self, Status};
 use serde_json::{Value, json};
 
 use crate::client::Control;
-use crate::mcp::{self, Match};
+use crate::mcp;
 use dino_core::whatsapp as wa;
 
 pub const USAGE: &str = "Usage: dino whatsapp [status] | on | off | link | allow <number> | disallow <number> | allowed | unlink | run
@@ -1003,7 +1003,7 @@ fn about(s: &SessionInfo, dino: &mut dyn Dino) -> String {
 /// The session `key` names in full (by name or id), or what to say instead: never another whose
 /// name starts the same (the one meant may be gone).
 fn which<'a>(sessions: &'a [SessionInfo], key: &str) -> Result<&'a SessionInfo, String> {
-    mcp::pick(sessions, key, Match { labels: true, prefixes: false }).map_err(|many| {
+    mcp::pick(sessions, key).map_err(|many| {
         if !many.is_empty() {
             let names: Vec<String> = many.iter().map(|s| if many.iter().filter(|o| shown(o) == shown(s)).count() > 1 { format!("{} ({})", shown(s), s.id) } else { shown(s).to_string() }).collect();
             return format!("{key:?} could be {}. Which one?", names.join(", "));
@@ -1182,7 +1182,7 @@ impl Dino for Dinod {
 impl Dinod {
     /// Its agent's latest reply, from its conversation, when dinod can read it on this Mac.
     fn said(&mut self, s: &SessionInfo) -> Option<String> {
-        let agent = s.inside.as_ref().map_or(s.agent_id.clone(), |f| f.agent.clone());
+        let agent = s.agent().to_string();
         let conversation = s.conversation.clone().filter(|c| !c.is_empty() && s.host.is_none())?;
         let Ok(Response::Conversation { page }) = self.ask(&Request::Conversation { agent, session_id: conversation, before: None }) else { return None };
         page.turns.iter().rev().find(|t| t.role == "assistant" && !t.text.trim().is_empty()).map(|t| t.text.trim().to_string())
@@ -1192,7 +1192,7 @@ impl Dinod {
     /// where it is in the file. `None` when dinod has none to read: not written yet, or its file
     /// couldn't be read.
     fn conversation(&mut self, s: &SessionInfo, id: Option<&str>) -> Result<Option<Vec<dino_core::history::Turn>>, Error> {
-        let agent = s.inside.as_ref().map_or(s.agent_id.clone(), |f| f.agent.clone());
+        let agent = s.agent().to_string();
         let Some(conversation) = id.map(str::to_string).or_else(|| s.conversation.clone()).filter(|c| !c.is_empty() && s.host.is_none()) else { return Ok(None) };
         match self.ask(&Request::Conversation { agent, session_id: conversation, before: None }) {
             Ok(Response::Conversation { page }) => Ok(Some(page.turns)),

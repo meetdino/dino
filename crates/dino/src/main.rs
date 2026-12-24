@@ -730,7 +730,7 @@ fn cmd_ls(args: &[String]) -> anyhow::Result<()> {
                 serde_json::json!({
                     "id": s.id,
                     "name": name(s),
-                    "agent": s.inside.as_ref().map_or(&s.agent_id, |f| &f.agent),
+                    "agent": s.agent(),
                     "status": SessionStatus::of(s).key(),
                     "needs": status::needs(s),
                     "folder": s.shell_cwd.as_deref().unwrap_or(&s.cwd),
@@ -778,7 +778,7 @@ fn ls_table(sessions: &[SessionInfo], usage: bool) -> (Vec<Column>, Vec<Vec<Cell
         .iter()
         .map(|s| {
             let st = SessionStatus::of(s);
-            let agent = printable(s.inside.as_ref().map_or(&s.agent_id, |f| &f.agent));
+            let agent = printable(s.agent());
             let when = last_active(s).map_or_else(|| Cell::new("-").raw(""), |t| Cell::new(out::ago(out::now().saturating_sub(t))).raw(out::iso(t)));
             let mut row = vec![
                 Cell::new(printable(&s.id)),
@@ -865,7 +865,7 @@ fn cmd_power(action: &str) -> anyhow::Result<()> {
 
 /// A session as the staying-awake line names it: "Claude Code: Fix the build", a shell by its name.
 fn awake_session_name(s: &SessionInfo) -> String {
-    let agent = s.inside.as_ref().map_or(s.agent_id.as_str(), |f| f.agent.as_str());
+    let agent = s.agent();
     if agent == "shell" { name(s) } else { format!("{}: {}", agent_name(agent), name(s)) }
 }
 

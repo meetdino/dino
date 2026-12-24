@@ -22,7 +22,7 @@ use dino_core::settings::{AgentSwitch, Settings};
 use dino_core::worktree;
 use dino_proxy::Activity;
 
-use crate::{Daemon, Launch, fallbacks, finished, idle, new_uuid, now_secs, save, send_input, spawn, spawn_in_worktree, triggers, work_dir};
+use crate::{Daemon, Launch, fallbacks, finished, idle, new_uuid, now_secs, save, send_input, spawn, spawn_in_worktree, triggers, type_line, work_dir};
 
 /// Later than this after its time, a run counts as a catch-up.
 const LATE: u64 = 120;
@@ -301,7 +301,7 @@ fn check(d: &Daemon, t: &mut ScheduledTask) -> anyhow::Result<()> {
             let sessions = d.sessions.lock().unwrap();
             let s = sessions.iter().find(|s| s.id == t.action.session || s.name == t.action.session.trim());
             let s = s.ok_or_else(|| anyhow::anyhow!("no session {} to continue", t.action.session))?;
-            anyhow::ensure!(s.agent_id != "shell", "{} is a shell: continue an agent's session", s.name);
+            anyhow::ensure!(s.agent_now() != "shell", "{} is a shell: continue an agent's session", s.name);
             t.action.session = s.id.clone();
             false
         }
@@ -892,7 +892,7 @@ pub(crate) fn type_when_ready(d: &Daemon, id: &str, text: &str) {
     std::thread::spawn(move || {
         let start = Instant::now();
         let shell = s.agent_id == "shell";
-        let asks = |screen: &str| s.adapter().is_some_and(|a| a.asking(screen).is_some());
+        let asks = |screen: &str| s.adapter().is_some_and(|a| a.asks(s.agent_pid(), screen).is_some());
         // Since when the agent has read keys, shown something and asked nothing.
         let mut steady: Option<Instant> = None;
         loop {
@@ -915,7 +915,11 @@ pub(crate) fn type_when_ready(d: &Daemon, id: &str, text: &str) {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        send_input(&s, &text, true);
+        if shell {
+            type_line(&s, &text);
+        } else if let Err(e) = send_input(&s, &text, true) {
+            eprintln!("{} dinod: session {}: its first message: {e}", crate::stamp(), s.id);
+        }
     });
 }
 
@@ -954,7 +958,7 @@ fn session_done(d: &Daemon, id: &str, baseline: u64, live: &Live) -> Option<bool
         return Some(s.pane.exit_code().unwrap_or(0) == 0);
     }
     // A shell's command calls no model: done once it has been quiet a while.
-    if s.agent_id == "shell" {
+    if s.agent_now() == "shell" {
         let quiet = s.last_write.lock().unwrap().is_none_or(|w| w.elapsed() > Duration::from_secs(5));
         return (quiet && live.since.elapsed() > Duration::from_secs(10)).then_some(true);
     }
@@ -994,8 +998,13 @@ fn follow(d: &Daemon) {
         if let Some((prompt, Some(sid))) = deliver {
             let s = d.sessions.lock().unwrap().iter().find(|s| s.id == sid).cloned();
             match s {
-                Some(s) if !s.pane.is_exited() && idle(d, &s) && s.last_write.lock().unwrap().is_some_and(|w| w.elapsed() > Duration::from_secs(2)) => {
-                    send_input(&s, &prompt, true);
+                // Quit since, in a shell it was typed into.
+                Some(s) if s.agent_now() == "shell" && !crate::killed::comes_back(d, &s) => finish(d, &t, &run_id, false, Some("the agent it continues has quit; Resume it first".into())),
+                Some(s) if !s.pane.is_exited() && s.agent_pid().is_some() && idle(d, &s) && s.last_write.lock().unwrap().is_some_and(|w| w.elapsed() > Duration::from_secs(2)) => {
+                    // Its agent has just gone: seen at the next look, as above.
+                    if send_input(&s, &prompt, true).is_err() {
+                        continue;
+                    }
                     let mut live = d.schedule.live.lock().unwrap();
                     if let Some(l) = live.get_mut(&run_id) {
                         l.deliver = None;
@@ -1296,7 +1305,7 @@ fn screen_tail(s: &crate::Session, command: &str) -> Option<String> {
 /// What the agent of `s` said last, from its own record of the conversation.
 fn last_message(s: &crate::Session) -> Option<String> {
     let id = s.agent_session.lock().unwrap().clone().or_else(|| crate::conversation_of(s))?;
-    let page = dino_core::history::conversation(&s.agent_id, &id, None)?;
+    let page = dino_core::history::conversation(&s.agent_now(), &id, None)?;
     page.turns.iter().rev().find(|t| t.role == "assistant" && !t.text.trim().is_empty()).map(|t| shorten(&t.text, COMMENT_KEEP))
 }
 

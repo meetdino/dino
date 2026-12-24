@@ -102,6 +102,15 @@ pub type Wiring = (Vec<(String, String)>, Vec<String>);
 pub const KEY_HEADER: &str = "x-dino-key";
 pub const KEY_ENV: &str = "DINO_PROXY_KEY";
 
+/// What an agent's own record says it's doing (see `Agent::says`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Says {
+    Works,
+    /// A dialog is open, whose answer a message's Enter would be: what it is, in a few words.
+    Asks(String),
+    Rests,
+}
+
 pub trait Agent: Sync {
     /// The launcher's agent id: "claude", "codex", "qwen".
     fn id(&self) -> &'static str;
@@ -143,11 +152,10 @@ pub trait Agent: Sync {
     fn screen_mode(&self, _screen: &str) -> Option<String> {
         None
     }
-    /// Its screen shows it waiting at an empty input, nothing on and no dialog over it: ready for
-    /// a message however much else on the screen still moves (Claude's seasonal snow). `false`
-    /// when the screen can't say, and then only its output going quiet does.
-    fn at_prompt(&self, _screen: &str) -> bool {
-        false
+    /// What its own record says process `pid` is doing now, for an agent that keeps one (Claude's
+    /// session file).
+    fn says(&self, _pid: u32) -> Option<Says> {
+        None
     }
     /// Arguments that put `mode` in its own mode key's cycle (Claude's Shift+Tab) without starting
     /// in it (Claude's `--allow-dangerously-skip-permissions` for bypass), for a session in `cwd`
@@ -306,10 +314,6 @@ pub trait Agent: Sync {
     fn busy(&self, _pid: u32) -> Option<bool> {
         None
     }
-    /// What process `pid` of it says itself that it waits on from the user, in a few words.
-    fn waits_on_user(&self, _pid: u32) -> Option<String> {
-        None
-    }
     /// The conversation process `pid` of it is on, for agents that name it themselves.
     fn conversation_of(&self, _pid: u32) -> Option<String> {
         None
@@ -333,6 +337,15 @@ pub trait Agent: Sync {
     /// a turn (reported as waiting on the user).
     fn asking(&self, _screen: &str) -> Option<String> {
         None
+    }
+    /// Process `pid` hasn't written its record yet, for an agent that does so once it's at its
+    /// input: it may be asking something it starts with.
+    fn starting(&self, _pid: u32) -> bool {
+        false
+    }
+    /// `asking`, of its process `pid`: by its own record where it has one, else by its screen.
+    fn asks(&self, _pid: Option<u32>, screen: &str) -> Option<String> {
+        self.asking(screen)
     }
     /// Its screen can ask what `asking` reads, so it's worth reading.
     fn asks_on_screen(&self) -> bool {
@@ -1028,27 +1041,6 @@ mod tests {
         // A dialog over the prompt: no footer, nothing said; nor in what it wrote higher up.
         assert_eq!(claude.screen_mode("⏵⏵ accept edits on\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"), None);
         assert_eq!(agent("codex").unwrap().screen_mode(&screen("⏵⏵ accept edits on")), None);
-    }
-
-    /// Claude waiting at its empty input, as Claude Code 2.1.357 draws it (from a real session's
-    /// screen, trimmed), and not while it works, with something typed, or a dialog in its place.
-    #[test]
-    fn claude_at_its_empty_input_is_read_off_its_screen() {
-        let claude = agent("claude").unwrap();
-        let rule = "─".repeat(40);
-        let screen = |input: &str, footer: &str| format!(" ▐▛███▛█   Claude Code v2.1.357\n\n❯ hi\n⏺ Hello.\n✻ Worked for 0s · done 10:55 AM\n{rule}\n{input}\n{rule}\n  {footer}\n\n");
-        assert!(claude.at_prompt(&screen("❯\u{a0}", "⏵⏵ auto mode on (shift+tab to cycle)")));
-        assert!(claude.at_prompt(&screen("❯ ", "⏸ manual mode on · ? for shortcuts")));
-        assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt")), "working");
-        // Working in a narrow pane, its footer cut short or wrapped.
-        assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on · esc t…")), "cut short");
-        assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ accept edits on (shift…")), "cut short before it");
-        assert!(!claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on · esc to\n  interrupt")), "wrapped");
-        assert!(claude.at_prompt(&screen("❯ ", "⏵⏵ auto mode on")), "narrow, between turns");
-        assert!(!claude.at_prompt(&screen("❯ half a thought", "⏸ manual mode on · ? for shortcuts")), "typed into");
-        assert!(!claude.at_prompt(&format!("{rule}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel")), "a dialog");
-        assert!(!claude.at_prompt(" Claude in Chrome extension detected\n\n ❯ No, keep browser tools off\n   Yes, use my browser"));
-        assert!(!agent("codex").unwrap().at_prompt(&screen("❯ ", "? for shortcuts")));
     }
 
     /// The model Codex says it's on, as Codex 0.160 wrote its rollout (from a real one, trimmed):

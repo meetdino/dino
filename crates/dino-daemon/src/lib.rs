@@ -13,7 +13,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use dino_core::agent::{StatusSource, agent};
+use dino_core::agent::{Says, StatusSource, agent};
 use dino_core::controls::{self, Controls, Knobs};
 use dino_core::found::{self, FoundSession, Source};
 use dino_core::ipc::{self, LauncherInfo, QuotaInfo, Request, Response, SessionInfo, WindowInfo};
@@ -204,8 +204,8 @@ struct Session {
     came_back: Mutex<Option<(String, Instant)>>,
     /// The agent that was typed into this shell and has gone, until it's known how.
     typed_gone: Mutex<Option<killed::Gone>>,
-    /// That agent as last saved, for when it's gone.
-    typed_last: Mutex<Option<typed::Typed>>,
+    /// The agent last typed into this shell, as last saved: what Resume goes on with once it's gone.
+    was: Mutex<Option<typed::Typed>>,
     /// What else runs its conversation, as last looked at (see `runner`).
     elsewhere: Mutex<Option<ipc::RunningElsewhere>>,
     /// Its agent has moved to another conversation, seen then, whose record isn't written yet:
@@ -503,7 +503,7 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
     // Closed in the dinod before with time left to undo it: closed here for as long, where it was.
     for c in handover::closed() {
         let id = c.session.id.clone();
-        if spawn(&daemon, Launch { restore: Some(c.session.clone()), ..Launch::new(&c.session.launcher, c.session.args.clone(), Some(c.session.cwd.clone())) }).is_ok()
+        if spawn(&daemon, Launch::of(c.session.clone())).is_ok()
             && close(&daemon, &id, c.left_ms.max(1))
             && let Some(closed) = daemon.closed.lock().unwrap().iter_mut().find(|k| k.session.id == id)
         {
@@ -1237,7 +1237,7 @@ fn type_at_prompt(s: Arc<Session>, line: String) {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
-        send_input(&s, &line, true);
+        type_line(&s, &line);
     });
 }
 
@@ -1258,7 +1258,7 @@ fn tmux_tab(s: Arc<Session>, name: String) {
         if s.pane.is_exited() || s.pane.foreground().is_some_and(tmux::is_tmux_process) {
             return;
         }
-        send_input(&s, &format!("tmux new -A -s {name}"), true);
+        type_line(&s, &format!("tmux new -A -s {name}"));
         // Until the client is attached, back at the prompt, or given up on.
         let typed = Instant::now();
         let mut client = None;
@@ -1804,10 +1804,10 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             Request::SendInput { id, text, submit } => {
                 let session = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned();
                 match session {
-                    Some(s) if !s.pane.is_exited() => {
-                        peers::pasted(d, &s, &text, submit);
-                        Response::Ok
-                    }
+                    Some(s) if !s.pane.is_exited() => match peers::pasted(d, &s, &text, submit) {
+                        Ok(()) => Response::Ok,
+                        Err(e) => Response::Error { message: e.to_string() },
+                    },
                     Some(_) => Response::Error { message: format!("{id} has exited") },
                     None => Response::Error { message: format!("no session {id}") },
                 }
@@ -2028,6 +2028,11 @@ struct Launch {
 impl Launch {
     fn new(launcher: &str, args: Vec<String>, cwd: Option<String>) -> Self {
         Self { launcher: launcher.into(), args, cwd, cols: 120, rows: 40, ..Default::default() }
+    }
+
+    /// To start a saved session again.
+    fn of(s: SavedSession) -> Self {
+        Self { restore: Some(s.clone()), ..Self::new(&s.launcher, s.args, Some(s.cwd)) }
     }
 }
 
@@ -2328,7 +2333,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         died: Mutex::default(),
         came_back: Mutex::new(why.map(|w| (w, Instant::now()))),
         typed_gone: Mutex::default(),
-        typed_last: Mutex::default(),
+        was: Mutex::new(restore.as_ref().and_then(|r| r.was.clone())),
         elsewhere: Mutex::new(elsewhere),
         takes: AtomicBool::new(waits && restore.as_ref().is_some_and(|r| r.takes)),
         moving_to: Mutex::default(),
@@ -3012,15 +3017,39 @@ fn attach(d: &Arc<Daemon>, s: &Arc<Session>, mut stream: UnixStream, cols: u16, 
     Ok(())
 }
 
+/// What the own record of `s`'s agent says it's doing (see `Agent::says`), while it runs here.
+fn says(s: &Session) -> Option<Says> {
+    let pid = s.agent_pid().filter(|_| s.host.is_none() && !s.pane.is_exited())?;
+    s.adapter()?.says(pid)
+}
+
 /// The session's usage and activity.
 fn stats(d: &Daemon, s: &Session) -> SessionStats {
-    let st = d.proxy.stats.session(&s.id);
+    let mut st = d.proxy.stats.session(&s.id);
     // Mid-turn, Claude's spinner redraws many times a second, focused or not, even
     // while a tool runs. Gone quiet with no model call out: the turn was interrupted.
     let quiet = s.last_write.lock().unwrap().is_none_or(|t| t.elapsed() > TURN_OVER_QUIET);
     if st.activity == Some(Activity::Working) && st.in_flight == 0 && quiet && !st.tracked {
         d.proxy.stats.end_turn(&s.id);
         return d.proxy.stats.session(&s.id);
+    }
+    // Claude's own record says whether it asks, at each look: its hooks say so late (a question
+    // that a hook of the user's answers too, a dialog they don't tell of), and not when it's over.
+    // In the words of its last request for as long as it does, whatever it does beside.
+    if let Some(now) = says(s) {
+        *s.asked.lock().unwrap() = None;
+        let asks = matches!(st.activity, Some(Activity::NeedsPermission(_)));
+        if st.asking.is_some() && !matches!(now, Says::Asks(_)) {
+            d.proxy.stats.answered(&s.id);
+        }
+        match (now, st.asking.take()) {
+            (Says::Asks(_), Some(first)) => st.activity = Some(Activity::NeedsPermission(first)),
+            (Says::Asks(what), None) if !asks => st.activity = Some(Activity::NeedsPermission(what)),
+            (Says::Works, _) if asks => st.activity = Some(Activity::Working),
+            (Says::Rests, _) if asks => st.activity = Some(Activity::Done),
+            _ => {}
+        }
+        return st;
     }
     if let Some(Activity::NeedsPermission(msg)) = &st.activity {
         // Claude: a session of its own, or typed into a shell whose hooks report here (only
@@ -3108,14 +3137,6 @@ fn claude_setup(s: &Session, st: &SessionStats) -> Option<&'static str> {
 /// notices), so its screen does. And Codex on its shared server, which dino can't ask for its
 /// notices (see `Agent::in_shared_server`): it has no rollout open of its own.
 fn on_screen(s: &Session, activity: Option<String>, hooked: bool) -> Option<String> {
-    // Its own record first: a question left standing outlasts what its hooks said of it.
-    if !activity.as_deref().is_some_and(|a| a.starts_with("needs:"))
-        && s.host.is_none()
-        && !s.pane.is_exited()
-        && let Some(what) = s.adapter().zip(s.agent_pid()).and_then(|(a, p)| a.waits_on_user(p))
-    {
-        return Some(format!("needs:{what}"));
-    }
     if activity.as_deref().is_some_and(|a| a != "working") {
         return activity;
     }
@@ -3124,7 +3145,7 @@ fn on_screen(s: &Session, activity: Option<String>, hooked: bool) -> Option<Stri
     let asked = s
         .adapter()
         .filter(|a| (a.asks_on_screen() || typed || unheard(*a)) && a.status_source() != StatusSource::Polled && s.host.is_none() && !s.pane.is_exited())
-        .and_then(|a| a.asking(&s.pane.text(0)));
+        .and_then(|a| a.asks(s.agent_pid(), &s.pane.text(0)));
     asked.map(|what| format!("needs:{what}")).or(activity)
 }
 
@@ -3183,7 +3204,7 @@ pub(crate) fn question_answered(s: &Session, agent: &str, what: &str, nth: u64, 
             return Answer::Waiting;
         }
     };
-    if found::asking(agent, &s.pane.text(0)) {
+    if found::asking(agent, s.agent_pid(), &s.pane.text(0)) {
         a.shown = true;
         a.gone = None;
         return Answer::Waiting;
@@ -3230,14 +3251,14 @@ fn waiting_words(agents: usize, commands: usize) -> String {
     [n(agents, "agent"), n(commands, "command")].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
-/// Between turns: not working, not waiting on the user, and quiet, or its screen showing it
-/// waiting at its empty input (see `Agent::at_prompt`): an animation (Claude's seasonal snow on its
-/// welcome screen) never goes quiet, and would hold a message back for good.
+/// Between turns: not working, not waiting on the user, and quiet, or its own record saying it rests
+/// (see `Agent::says`): an animation (Claude's seasonal snow on its welcome screen) never goes
+/// quiet, and would hold a message back for good.
 fn idle(d: &Daemon, s: &Session) -> bool {
     let st = stats(d, s);
     let quiet = || s.last_output.lock().unwrap().is_none_or(|t| t.elapsed() > TURN_OVER_QUIET);
-    let at_prompt = || s.adapter().is_some_and(|a| a.at_prompt(&s.pane.text(0)));
-    !s.pane.is_exited() && st.in_flight == 0 && !matches!(st.activity, Some(Activity::Working | Activity::NeedsPermission(_))) && (quiet() || at_prompt())
+    let rests = || says(s) == Some(Says::Rests);
+    !s.pane.is_exited() && st.in_flight == 0 && !matches!(st.activity, Some(Activity::Working | Activity::NeedsPermission(_))) && (quiet() || rests())
 }
 
 /// Idle, and not waiting on subagents or background commands its last turn left running.
@@ -3373,7 +3394,9 @@ fn state(d: &Daemon) -> Response {
             let auto = s.auto.lock().unwrap().pr.clone();
             let local_url = s.local_url.lock().unwrap().clone();
             let messaged_by = s.messaged_by.lock().unwrap().clone();
-            let conversation = s.agent_session.lock().unwrap().clone();
+            // A shell whose agent ended has the conversation still: Resume goes on with it there.
+            let was = s.was.lock().unwrap().clone().filter(|_| s.agent_now() == "shell").and_then(|t| t.conversation);
+            let conversation = s.agent_session.lock().unwrap().clone().or(was);
             let typed_at = *s.typed.lock().unwrap();
             let came_back = s.came_back.lock().unwrap().as_ref().filter(|(_, at)| typed_at.is_none_or(|t| t < *at)).map(|(why, _)| why.clone());
             let running_elsewhere = s.elsewhere.lock().unwrap().clone().map(|e| ipc::RunningElsewhere { then_here: s.waits || s.typed_next.lock().unwrap().is_some(), ..e });
@@ -3619,6 +3642,9 @@ struct SavedSession {
     /// See `Session::takes`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     takes: bool,
+    /// A shell's: the agent last typed into it, which has ended (see `Session::was`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    was: Option<typed::Typed>,
 }
 
 fn saved_path(home: &Path) -> PathBuf {
@@ -3629,7 +3655,7 @@ fn load_saved(home: &Path) -> Vec<SavedSession> {
     std::fs::read(saved_path(home)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// Where an ended session's last screen is kept, to show it again after dinod restarts.
+/// Where an ended session's last screen is to show it again after dinod restarts.
 fn screens_dir(home: &Path) -> PathBuf {
     home.join("screens")
 }
@@ -3802,6 +3828,7 @@ fn snapshot(d: &Daemon, s: &Session) -> SavedSession {
         account: s.account.clone(),
         forked_from: s.forked_from.lock().unwrap().clone(),
         fork_pending: s.fork_pending.load(Ordering::Relaxed),
+        was: s.was.lock().unwrap().clone().filter(|_| typed.is_none()),
         typed,
         takes: s.takes.load(Ordering::Relaxed),
     }
@@ -3867,7 +3894,7 @@ fn restart_saying(d: &Daemon, id: &str, why: Option<String>, change: impl FnOnce
     saved.ended = false;
     saved.exit_code = None;
     let (cols, rows) = s.pane.size();
-    let launch = Launch { cols, rows, why, restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) };
+    let launch = Launch { cols, rows, why, ..Launch::of(saved) };
     let spawned = spawn(d, launch);
     // The new one takes the old one's place, so the session never drops out of the list.
     take_place(d, &s);
@@ -3897,15 +3924,27 @@ fn resume(d: &Daemon, id: &str) -> anyhow::Result<()> {
     if s.replaced.load(Ordering::SeqCst) {
         return Ok(());
     }
-    anyhow::ensure!(s.pane.is_exited(), "{} is still running", s.name);
+    // A shell at its prompt, its agent gone: that one, on its conversation.
+    anyhow::ensure!(s.pane.is_exited() || agent_left(&s).is_some(), "{} is still running", s.name);
     if let Some(e) = start_again(d, &s)? {
         anyhow::bail!("its conversation runs {}. It goes on here when that ends; Continue Here Now, in its menu, ends that one first", e.place);
     }
     Ok(())
 }
 
+/// The agent that was typed into shell `s`, back at its prompt since.
+fn agent_left(s: &Session) -> Option<typed::Typed> {
+    let at_prompt = s.agent_now() == "shell" && s.pane.foreground().is_none_or(|fg| Some(fg) == s.pane.pid());
+    s.was.lock().unwrap().clone().filter(|_| at_prompt)
+}
+
 /// Start `s`'s ended agent again; what runs its conversation elsewhere, which it then waits for.
-fn start_again(d: &Daemon, s: &Session) -> anyhow::Result<Option<ipc::RunningElsewhere>> {
+fn start_again(d: &Daemon, s: &Arc<Session>) -> anyhow::Result<Option<ipc::RunningElsewhere>> {
+    if let Some(was) = agent_left(s) {
+        // Whatever stands half typed at its prompt goes, and a new prompt is drawn.
+        s.pane.write(b"\x03".to_vec());
+        return Ok(typed::resume(d, s, was, false));
+    }
     if !s.waits {
         // In the mode it was last in, which it may have switched to since it started.
         restart(d, &s.id, mode::current(d, s))?;
@@ -3931,7 +3970,7 @@ fn restore(d: &Daemon, saved: Vec<SavedSession>) {
         // cut short, it comes back ended, to open on its conversation.
         let one_shot = d.launcher(&s.launcher).and_then(|l| agent(&l.agent_id)).is_some_and(|a| a.is_one_shot(&s.args));
         s.ended |= one_shot && !handover::has(&s.id);
-        if let Err(e) = spawn(d, Launch { restore: Some(s.clone()), ..Launch::new(&s.launcher, s.args.clone(), Some(s.cwd.clone())) }) {
+        if let Err(e) = spawn(d, Launch::of(s.clone())) {
             eprintln!("restore {} ({}): {e}", s.id, s.name);
         }
     }
@@ -4112,7 +4151,7 @@ fn adopt(d: &Daemon, f: FoundSession, cwd: Option<String>) -> anyhow::Result<Str
         takes: true,
         ..Default::default()
     };
-    let id = spawn(d, Launch { restore: Some(restore.clone()), ..Launch::new(&launcher, restore.args.clone(), Some(restore.cwd.clone())) })?;
+    let id = spawn(d, Launch::of(restore))?;
     if let Some(tty) = tty {
         moved_note(&tty, &f.title, &id);
     }
@@ -4239,7 +4278,7 @@ fn watch_shells(d: &Daemon) {
         let mut found = if typed::followed(&settings, &s.id) { found::inside(fg) } else { None };
         // Asking the user (a permission or trust dialog): its own status only says busy.
         if let Some(f) = found.as_mut().filter(|f| ["claude", "codex"].contains(&f.agent.as_str()) || agent(&f.agent).is_some_and(|a| a.asks_on_screen()))
-            && found::asking(&f.agent, &s.pane.text(0))
+            && found::asking(&f.agent, f.pid, &s.pane.text(0))
         {
             f.status = Some("needs".into());
         }
@@ -5037,7 +5076,7 @@ fn pr_fix(d: &Daemon, id: &str) -> anyhow::Result<()> {
     anyhow::ensure!(!s.pane.is_exited(), "{id} has exited");
     let branch = pr::branch(&s.cwd).ok_or_else(|| anyhow::anyhow!("Not on a branch"))?;
     let msg = pr::fix_message(&s.cwd, &branch)?;
-    send_input(&s, &msg, true);
+    send_input(&s, &msg, true)?;
     // Asked by hand: no automatic fix for the same push.
     if let Some(pr) = d.prs.lock().unwrap().get(id) {
         s.auto.lock().unwrap().fixed = Some((pr.number, pr.head.clone()));
@@ -5160,7 +5199,7 @@ fn auto_pr(d: &Daemon, s: &Session, root: &Path, branch: &str, pr: &ipc::PrInfo)
     }
     // A shell has no one to read the logs.
     let this_push = Some((pr.number, pr.head.clone()));
-    if !a.pr.fix || !pr.failing() || s.agent_id == "shell" || a.fixed == this_push {
+    if !a.pr.fix || !pr.failing() || s.agent_now() == "shell" || a.fixed == this_push {
         return false;
     }
     let fixes = match &a.fixed {
@@ -5176,10 +5215,7 @@ fn auto_pr(d: &Daemon, s: &Session, root: &Path, branch: &str, pr: &ipc::PrInfo)
     if typing || !idle(d, s) {
         return false;
     }
-    let msg = pr::fix_message(root, branch);
-    if let Ok(msg) = &msg {
-        send_input(s, msg, true);
-    }
+    let msg = pr::fix_message(root, branch).and_then(|msg| send_input(s, &msg, true));
     let mut a = s.auto.lock().unwrap();
     a.fixed = this_push;
     match msg {
@@ -5253,13 +5289,34 @@ fn refresh_prs_soon(d: &Arc<Daemon>) {
     std::thread::spawn(move || refresh_prs(&d));
 }
 
-/// A paste, then Return a moment later: sent together, some agents take the Return as part of it.
-fn send_input(s: &Session, text: &str, submit: bool) {
+/// Give the agent of session `s` `text`, submitted with `submit`: the one way anything meant for an
+/// agent gets into a terminal. In a shell it was typed into, only while it's there to read it (see
+/// `typed::reads`): the shell would run it. Return is pressed once it has read the text, so that
+/// one that ends in between leaves its shell neither.
+fn send_input(s: &Session, text: &str, submit: bool) -> anyhow::Result<()> {
+    let gone = || anyhow::anyhow!("no agent is running in {} any more: nothing was typed", s.name);
+    anyhow::ensure!(typed::reads(s), gone());
     s.pane.paste(text);
+    let since = Instant::now();
+    // Return a moment later: sent together, some agents take it as part of the paste.
+    while since.elapsed() < std::time::Duration::from_millis(150) || (s.pane.unread() && since.elapsed() < std::time::Duration::from_secs(5)) {
+        if !typed::reads(s) {
+            s.pane.drop_unread();
+            return Err(gone());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     if submit {
-        std::thread::sleep(std::time::Duration::from_millis(150));
         s.pane.write(b"\r".to_vec());
     }
+    Ok(())
+}
+
+/// Type `line` for whatever is in front in `s`'s terminal, its shell for one, and press Return.
+fn type_line(s: &Session, line: &str) {
+    s.pane.paste(line);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    s.pane.write(b"\r".to_vec());
 }
 
 /// Where a worktree is made from, symlinks resolved like git's paths (`/tmp` is `/private/tmp`),
@@ -5615,27 +5672,10 @@ mod tests {
             id: id.into(),
             name: format!("s{id}"),
             launcher: "shell".into(),
-            args: vec![],
             cwd: test_home().display().to_string(),
             started_at,
             agent_session: Some(conversation.into()),
-            auto: AutoState::default(),
-            controls: Controls::default(),
-            scheduled: None,
-            started_by: None,
-            messaged_by: None,
-            label: None,
-            pinned: false,
-            host: None,
-            ended: false,
-            exit_code: None,
-            route: None,
-            instead_of: None,
-            account: vec![],
-            forked_from: None,
-            fork_pending: false,
-            typed: None,
-            takes: false,
+            ..Default::default()
         }
     }
 
@@ -6071,6 +6111,8 @@ while (sysread(STDIN, my $c, 1)) {
         assert!(agent(&d).contains("bypass mode"));
 
         // Ready: typed in at once.
+        // At its input, as its SessionStart says.
+        d.proxy.stats.report(&id, Activity::Done);
         assert!(user(&d, "first").is_none());
         assert!(s.messaged_by.lock().unwrap().is_none());
         // Not started on it yet: the next waits, and the one after.
@@ -6188,7 +6230,10 @@ while (sysread(STDIN, my $c, 1)) {
         assert_eq!(peers::receiver(&d, false).unwrap(), r, "kept");
 
         // The receiver's: typed in now, then queued (not refused) while it hasn't started on it.
-        assert!(matches!(send(&d, &r, "first"), Response::Ok));
+        // At its input, as its SessionStart says.
+        d.proxy.stats.report(&id, Activity::Done);
+        let first = send(&d, &r, "first");
+        assert!(matches!(first, Response::Ok), "{first:?}");
         let Response::Queued { queued, why } = send(&d, &r, "second") else { panic!("not queued") };
         assert_eq!((queued.text.as_str(), queued.from.as_deref()), ("second", Some(r.as_str())));
         assert!(why.contains("hasn't started on the last"), "{why}");
@@ -6315,7 +6360,7 @@ while (sysread(STDIN, my $c, 1)) { open(my $f, ">>", "GOT"); print $f $c; close 
         let s = session(&d, &id);
         wait_for("it reading keys", || s.pane.reads_keys());
         d.proxy.stats.report(&id, Activity::Done);
-        peers::pasted(&d, &s, "half ", false);
+        peers::pasted(&d, &s, "half ", false).unwrap();
         assert!(peers::user_message(&d, &id, "three", None).unwrap().is_some(), "queued");
         // dinod looks for what to deliver all along.
         let looking = Arc::new(AtomicBool::new(true));
@@ -6328,7 +6373,7 @@ while (sysread(STDIN, my $c, 1)) { open(my $f, ">>", "GOT"); print $f $c; close 
                 }
             })
         };
-        peers::pasted(&d, &s, "typed", true);
+        peers::pasted(&d, &s, "typed", true).unwrap();
         let read = || std::fs::read_to_string(&got).unwrap_or_default();
         wait_for("both", || read().matches('\r').count() == 2);
         looking.store(false, Ordering::Relaxed);
@@ -6403,6 +6448,8 @@ while (sysread(STDIN, my $c, 1)) {{
         s.pane.write(b"1".to_vec());
         assert!(!unsent());
         wait("answered", &|| asking(&d, &s).is_none());
+        // At its input, as its SessionStart says.
+        d.proxy.stats.report(&id, Activity::Done);
         wait("quiet", &|| idle(&d, &s));
         peers::deliver(&d);
         wait("typed in", &|| typed().contains("fix the login\r"));
@@ -6493,7 +6540,10 @@ while (1) {
         let (_, why) = peers::user_message(&d, &id, "hello", None).unwrap().expect("queued, not typed in");
         assert!(why.contains("waiting on you at the Mac"), "{why}");
 
-        // Answered at the Mac: at its input, snowing.
+        // Answered at the Mac: at its input, snowing, as its session file says.
+        let file = dino_core::claude_config::home().join(format!("sessions/{}.json", s.pane.pid().unwrap()));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!(r#"{{"pid":{},"sessionId":"snow","status":"idle"}}"#, s.pane.pid().unwrap())).unwrap();
         s.pane.write(b"\x1b".to_vec());
         wait("answered", &|| asking(&d, &s).is_none() && s.pane.text(0).contains("manual mode on"));
         std::thread::sleep(TURN_OVER_QUIET + std::time::Duration::from_millis(200));
@@ -6502,6 +6552,7 @@ while (1) {
         peers::deliver(&d);
         wait("typed in", &|| typed().contains("hello\r"));
         s.pane.kill();
+        let _ = std::fs::remove_file(file);
     }
 
     /// A mode chosen for Claude is switched to in place with its Shift+Tab, read off its footer,
@@ -7133,7 +7184,7 @@ while (1) {
         let mut saved = snapshot(&d, &old);
         saved.ended = false;
         saved.exit_code = None;
-        spawn(&d, Launch { restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) }).unwrap();
+        spawn(&d, Launch::of(saved.clone())).unwrap();
         take_place(&d, &old);
         let new = session(&d, &id);
         assert!(!Arc::ptr_eq(&new, &old) && !new.replaced.load(Ordering::Relaxed));
@@ -7850,7 +7901,7 @@ while (1) {
         // dinod gone without stopping it (a crash): a new one starts the session again.
         let saved = snapshot(&d, &s);
         let d2 = restarted(&d);
-        let again = spawn(&d2, Launch { restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) }).unwrap();
+        let again = spawn(&d2, Launch::of(saved.clone())).unwrap();
         assert_eq!(again, id);
         let back = session(&d2, &id);
         let text = back.pane.text(LIVE_HISTORY);
@@ -7883,7 +7934,7 @@ while (1) {
         let saved = snapshot(&d, &s);
         kill(&d, &id);
         let d2 = restarted(&d);
-        spawn(&d2, Launch { restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) }).unwrap();
+        spawn(&d2, Launch::of(saved.clone())).unwrap();
         let back = session(&d2, &id);
         let replay = String::from_utf8_lossy(&back.pane.replay(50)).into_owned();
         assert!(replay.contains("kept-42") && replay.contains("dino restarted"), "{replay:?}");
@@ -8033,7 +8084,7 @@ while (1) {
         kill(&d, &id);
         wait_for("it gone with its shell", || !dino_core::procinfo::alive(first, first_started));
         let d2 = restarted(&d);
-        spawn(&d2, Launch { restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) }).unwrap();
+        spawn(&d2, Launch::of(saved.clone())).unwrap();
         let back = session(&d2, &id);
         // Its PATH again (a new shell), before the line is typed at its prompt.
         back.pane.write(path.into_bytes());
@@ -8049,14 +8100,15 @@ while (1) {
             codex::watch(&d2);
             back.agent_session.lock().unwrap().as_deref() == Some(conversation)
         });
-        // It exits: a plain shell again.
+        // It exits: a plain shell again, with its conversation.
         back.pane.write(b"\x03".to_vec());
         wait_for("a plain shell", || {
             watch_shells(&d2);
             back.typed().is_none() && back.agent_session.lock().unwrap().is_none()
         });
         let x = shown(&d2);
-        assert!(x.inside.is_none() && x.conversation.is_none() && x.activity.is_none() && x.controls == Controls::default(), "{x:?}");
+        assert!(x.inside.is_none() && x.activity.is_none() && x.controls == Controls::default(), "{x:?}");
+        assert_eq!(x.conversation.as_deref(), Some(conversation), "it can be gone on with");
         kill(&d2, &id);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8119,7 +8171,7 @@ while (1) {
         kill(&d, &id);
         wait_for("it gone with its shell", || !dino_core::procinfo::alive(first, first_started));
         let d2 = restarted(&d);
-        spawn(&d2, Launch { restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) }).unwrap();
+        spawn(&d2, Launch::of(saved.clone())).unwrap();
         let back = session(&d2, &id);
         back.pane.write(path.into_bytes());
         wait_for("it typed again after the restart", || {
@@ -8137,7 +8189,7 @@ while (1) {
         wait_for("it gone with its shell", || !dino_core::procinfo::alive(second, second_started));
         let d3 = restarted(&d2);
         let saved = SavedSession { typed: Some(lost), ..saved };
-        spawn(&d3, Launch { restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) }).unwrap();
+        spawn(&d3, Launch::of(saved.clone())).unwrap();
         let back = session(&d3, &id);
         assert!(back.typed().is_none(), "a plain shell: no agent on its way");
         assert!(back.pane.text(0).contains("claude was running here; dino didn't start it again: it found no conversation of its to resume"), "{}", back.pane.text(0));
@@ -8183,7 +8235,7 @@ while (1) {
         let dir = test_home().join("typed-claude");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        // Goes by `claude`, its flags kept, until ⌃C.
+        // Goes by `claude`, its flags until ⌃C.
         std::fs::write(dir.join("bin/claude"), "#!/bin/bash\nexec -a claude /usr/bin/perl -e 'sleep 600' -- \"$@\"\n").unwrap();
         std::fs::set_permissions(dir.join("bin/claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let d = shell_daemon();
@@ -8248,6 +8300,23 @@ while (1) {
         assert_eq!(on_screen(&s, Some("done".into()), false).as_deref(), Some("done"));
         assert_eq!(on_screen(&s, Some("working".into()), true).as_deref(), Some("working"), "its hooks say when it asks");
         s.inside.lock().unwrap().found = None;
+        kill(&d, &id);
+    }
+
+    /// A message waiting for an agent typed in a shell isn't dropped by a dinod that has just taken
+    /// over and hasn't looked at that shell yet; one for an agent that has gone from it is.
+    #[test]
+    fn a_message_for_a_typed_agent_waits_for_the_first_look_at_its_shell() {
+        let d = shell_daemon();
+        let id = own_shell(&d, "9621", test_home());
+        let queued = ipc::Queued { n: 1, text: "go on".into(), from: None, at: 0 };
+        d.queues.lock().unwrap().entry(id.clone()).or_default().items.push_back(queued);
+        let waiting = || d.queues.lock().unwrap()[&id].items.len();
+        peers::deliver(&d);
+        assert_eq!(waiting(), 1);
+        watch_shells(&d);
+        peers::deliver(&d);
+        assert_eq!(waiting(), 0, "a plain shell takes none");
         kill(&d, &id);
     }
 

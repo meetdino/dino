@@ -481,6 +481,9 @@ struct SessionMenu: View {
                 .help(e.headless ? "Stops that run now, and goes on here" : "Stops it there once its turn is over, and goes on here")
         } else if session.exited, session.running_elsewhere?.then_here != true {
             Button(session.agent_id == "shell" ? "Restart" : "Resume") { model.resume(session.id) }
+        } else if session.plainShell, session.conversation != nil, session.running != true {
+            Button("Resume Agent") { model.resume(session.id) }
+                .help("Goes on here with the conversation of the agent that last ran in this shell")
         }
         // The sessions it's linked to (the row's tooltip says how): the one it was forked from,
         // and the ones that started or messaged it, or it them.

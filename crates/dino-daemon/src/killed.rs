@@ -102,7 +102,7 @@ fn died(d: &Daemon, s: &Session) -> Option<Died> {
 
 /// `s`'s agent died, and dino is about to start it again.
 pub(crate) fn comes_back(d: &Daemon, s: &Session) -> bool {
-    died(d, s).is_some_and(|x| !x.given_up)
+    if s.agent_id == "shell" { !s.pane.is_exited() && typed::may_come_back(s) } else { died(d, s).is_some_and(|x| !x.given_up) }
 }
 
 /// What a client is told of `s`'s agent, which died and is left ended.
@@ -128,18 +128,18 @@ const SAYS_WITHIN: Duration = Duration::from_secs(5);
 /// Agent `f` typed into shell `s`, there since `since` with `prompts` prompts drawn before it, has
 /// gone. Asked before what dino followed of it is let go.
 pub(crate) fn left_shell(d: &Daemon, s: &Session, f: &FoundSession, since: Instant, prompts: u64) {
+    // Ended for its conversation to go on in another session: that one's from now on.
+    if runner::ended_by_dino(d, f.pid) {
+        *s.was.lock().unwrap() = None;
+        return;
+    }
     let conversation = s.agent_session.lock().unwrap().clone().or_else(|| Some(f.session_id.clone()).filter(|c| !c.is_empty()));
-    let Some(conversation) = conversation.filter(|_| !runner::ended_by_dino(d, f.pid) && agent(&f.agent).is_some_and(|a| a.view(&f.args).is_none())) else { return };
+    let Some(conversation) = conversation.filter(|_| agent(&f.agent).is_some_and(|a| a.view(&f.args).is_none())) else { return };
     // As it was last saved, its mode and model with it; else as it was typed.
-    let last = s.typed_last.lock().unwrap().take().filter(|t| t.conversation.as_deref() == Some(&conversation));
-    let typed = last.unwrap_or_else(|| typed::Typed {
-        agent: f.agent.clone(),
-        conversation: Some(conversation),
-        args: f.args.clone(),
-        controls: controls::from_args(&f.agent, &f.args),
-        cwd: f.cwd.clone(),
-        title: f.title.clone(),
-    });
+    let last = s.was.lock().unwrap().clone().filter(|t| t.conversation.as_deref() == Some(&conversation));
+    let typed =
+        last.unwrap_or_else(|| typed::Typed { agent: f.agent.clone(), conversation: Some(conversation), args: f.args.clone(), controls: controls::from_args(&f.agent, &f.args), cwd: f.cwd.clone() });
+    *s.was.lock().unwrap() = Some(typed.clone());
     *s.typed_gone.lock().unwrap() = Some(Gone { typed, ran: since.elapsed(), prompts, at: Instant::now(), died: None });
 }
 

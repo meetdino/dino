@@ -65,11 +65,22 @@ impl Dir {
         String::from_utf8_lossy(&new.stdout).trim().to_string()
     }
 
+    /// `keys` typed in session `id`'s shell, once it's at its prompt.
+    fn type_in(&self, id: &str, keys: &str) {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            match self.ask(&Request::SendKeys { id: id.into(), text: keys.into() }) {
+                Response::Ok => return,
+                r => assert!(Instant::now() < until, "{r:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// The shell in session `id` and the dinod it runs under, by pid, as the shell says them.
     fn pids(&self, id: &str, name: &str) -> (u32, u32) {
         let file = self.0.join(name);
-        let typed = self.ask(&Request::SendInput { id: id.into(), text: format!("echo $$ $PPID > {}.part; mv {0}.part {0}", file.display()), submit: true });
-        assert!(matches!(typed, Response::Ok), "{typed:?}");
+        self.type_in(id, &format!("echo $$ $PPID > {}.part; mv {0}.part {0}\r", file.display()));
         let until = Instant::now() + Duration::from_secs(20);
         loop {
             if let Ok(said) = std::fs::read_to_string(&file) {
@@ -135,10 +146,10 @@ fn sessions_go_on_in_their_terminals_when_dinod_becomes_another_dino() {
     let dir = Dir::new("keeps", None);
     let (open, closed) = (dir.shell(), dir.shell());
     // Its shell says something that only its screen keeps.
-    assert!(matches!(dir.ask(&Request::SendInput { id: open.clone(), text: "echo before-$((6 * 7))".into(), submit: true }), Response::Ok));
+    dir.type_in(&open, "echo before-$((6 * 7))\r");
     // And where it is, as a shell with dino's integration does at each prompt.
     let says = r"cd /usr && printf '\033]7;file://localhost/usr\007'";
-    assert!(matches!(dir.ask(&Request::SendInput { id: open.clone(), text: says.into(), submit: true }), Response::Ok));
+    dir.type_in(&open, &format!("{says}\r"));
     let (open_before, closed_before) = (dir.pids(&open, "open-1"), dir.pids(&closed, "closed-1"));
     assert_eq!(open_before.1, closed_before.1, "one dinod");
     assert_eq!(dir.shell_cwd(&open).as_deref(), Some("/usr"));
@@ -179,7 +190,7 @@ fn a_turn_under_way_is_still_one_after_dinod_becomes_another_dino() {
     };
     // What it draws while it works, a line every two seconds; and its hook says a turn began.
     let draws = "while :; do printf .; sleep 2; done";
-    assert!(matches!(dir.ask(&Request::SendInput { id: id.clone(), text: draws.into(), submit: true }), Response::Ok));
+    dir.type_in(&id, &format!("{draws}\r"));
     let hooks = std::fs::read_to_string(dir.0.join(format!("dino/run/{id}/claude-hooks.json"))).unwrap();
     let url = hooks.split('"').find(|part| part.starts_with("http://127.0.0.1:")).expect("its hook's address");
     let (at, path) = url.trim_start_matches("http://").split_once('/').unwrap();
@@ -214,12 +225,12 @@ fn unsent_text_is_still_unsent_after_dinod_becomes_another_dino() {
         sessions.into_iter().find(|s| s.id == id).unwrap().unsent
     };
     assert!(!unsent());
-    assert!(matches!(dir.ask(&Request::SendInput { id: id.clone(), text: "echo half".into(), submit: false }), Response::Ok));
+    dir.type_in(&id, "echo half");
     assert!(unsent());
     assert!(dir.restart().contains("kept running"));
     assert!(unsent(), "the dino that took over knows of it");
     // Sent.
-    assert!(matches!(dir.ask(&Request::SendInput { id: id.clone(), text: String::new(), submit: true }), Response::Ok));
+    dir.type_in(&id, "\r");
     assert!(!unsent());
 }
 

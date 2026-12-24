@@ -13,7 +13,7 @@ use dino_core::ipc::{self, LauncherInfo};
 use dino_proxy::Activity;
 
 use crate::schedule::check_trust;
-use crate::{Daemon, Launch, Session, idle, killed, save, send_input, spawn, spawn_in_worktree, stats, work_dir};
+use crate::{Daemon, Launch, Session, idle, killed, save, send_input, spawn, spawn_in_worktree, stats, typed, work_dir};
 
 /// Screen lines `read_session` gives by default, and at most.
 const SCREEN_LINES: u32 = 60;
@@ -65,7 +65,7 @@ pub(crate) fn start(d: &Daemon, launcher: &str, cwd: Option<String>, prompt: Opt
 /// What session `id` has been doing: its conversation when dino can read it, then its screen.
 pub(crate) fn read(d: &Daemon, id: &str, lines: Option<u32>) -> anyhow::Result<String> {
     let s = find(d, id)?;
-    let mut out = format!("{} ({}), {} in {}\n", s.name, s.agent_id, status(d, &s), s.cwd.display());
+    let mut out = format!("{} ({}), {} in {}\n", s.name, s.agent_now(), status(d, &s), s.cwd.display());
     let name_of = |id: &str| find(d, id).map_or_else(|_| format!("session {id} (gone)"), |o| o.name.clone());
     if let Some(by) = &s.started_by {
         out.push_str(&format!("Started by {}'s agent\n", name_of(by)));
@@ -110,8 +110,8 @@ pub(crate) fn message(d: &Daemon, id: &str, text: &str, by: Option<String>) -> a
         Some(NotReady::Draft) => anyhow::bail!("{} has unsent text at the Mac; message it once that's sent", called(&s)),
         None => {}
     }
+    send_input(&s, text.trim(), true)?;
     *s.messaged_by.lock().unwrap() = by;
-    send_input(&s, text.trim(), true);
     Ok(())
 }
 
@@ -126,7 +126,7 @@ fn check(d: &Daemon, s: &Session, text: &str, user: bool) -> anyhow::Result<()> 
     anyhow::ensure!(!s.pane.is_exited() || s.waits || killed::comes_back(d, s), "{} has exited", called(s));
     // Its mode as dino started it, and as the agent says it is now (Claude's Shift+Tab).
     let now = super::mode::now(s, d.proxy.stats.session(&s.id).agent_mode.as_deref());
-    check_messageable(&called(s), &s.agent_id, &[s.controls.mode.as_deref(), now.as_deref()], user)
+    check_messageable(&called(s), &s.agent_now(), &[s.launched_controls().mode.as_deref(), now.as_deref()], user)
 }
 
 /// Why session `s` can't take a message this moment, if it can't: typed into a permission prompt
@@ -137,7 +137,7 @@ fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     if let Some(e) = s.elsewhere.lock().unwrap().as_ref().filter(|_| s.waits) {
         return busy(format!("{}'s conversation runs {}", called(s), e.place));
     }
-    if s.pane.is_exited() {
+    if s.pane.is_exited() || s.agent_pid().is_none() {
         return busy(format!("{} is starting again", called(s)));
     }
     // Quiet as it starts, too: what's typed before it reads keys is lost.
@@ -148,6 +148,10 @@ fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     // approvals): Enter would answer it with its default.
     if let Some(what) = super::asking(d, s) {
         return busy(format!("{} is waiting on you at the Mac ({})", called(s), what.trim_end_matches(['.', '?', ':'])));
+    }
+    // It may be asking something that isn't read here, about the folder or an MCP server.
+    if s.adapter().zip(s.agent_pid()).is_some_and(|(a, pid)| s.host.is_none() && a.starting(pid)) && d.proxy.stats.session(&s.id).activity.is_none() {
+        return busy(format!("{} hasn't got to its input yet", called(s)));
     }
     if !idle(d, s) {
         return busy(format!("{} is {}", called(s), status(d, s)));
@@ -240,8 +244,9 @@ fn save_queues(home: &Path, queues: &HashMap<String, Queue>) {
 
 /// Type `text` into `s` and submit it, for the user, and wait for it to be taken. Into WhatsApp's
 /// receiver for someone (`from`), its answer is owed to them: its prompt comes after where its
-/// conversation ends now.
-fn hand(d: &Daemon, s: &Session, q: &mut Queue, text: &str, from: Option<String>) {
+/// conversation ends now. An error, and nothing of it done, when its agent isn't there to take it.
+fn hand(d: &Daemon, s: &Session, q: &mut Queue, text: &str, from: Option<String>) -> anyhow::Result<()> {
+    anyhow::ensure!(typed::reads(s), "{} isn't at its input", called(s));
     *s.messaged_by.lock().unwrap() = None;
     forget(d, s, q);
     if let Some(from) = from.filter(|_| is_receiver(d, &s.id)) {
@@ -255,9 +260,10 @@ fn hand(d: &Daemon, s: &Session, q: &mut Queue, text: &str, from: Option<String>
             eprintln!("{} dinod: the answer to message {} to WhatsApp's receiver isn't sent: {OWED_KEPT} came after it", super::stamp(), gone.n);
         }
     }
-    send_input(s, text, true);
+    send_input(s, text, true)?;
     let st = d.proxy.stats.session(&s.id);
     q.handed = Some(Handed { at: Instant::now(), requests: st.requests, turns: st.turns });
+    Ok(())
 }
 
 /// The agent has started on what was typed in at `h`: a turn began since (its hooks or its record
@@ -287,10 +293,15 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
         1 => Some("a message before it waits too".to_string()),
         n => Some(format!("{n} messages before it wait too")),
     };
-    let Some(why) = why else {
-        hand(d, &s, q, text, from);
-        save_queues(&d.home, &queues);
-        return Ok(None);
+    let why = match why {
+        Some(why) => why,
+        None => match hand(d, &s, q, text, from.clone()) {
+            Ok(()) => {
+                save_queues(&d.home, &queues);
+                return Ok(None);
+            }
+            Err(e) => e.to_string(),
+        },
     };
     let n = q.last.max(q.sent) + 1;
     q.last = n;
@@ -312,12 +323,16 @@ pub(crate) fn deliver(d: &Daemon) {
     let sessions = d.sessions.lock().unwrap().clone();
     let mut changed = false;
     for (id, q) in queues.iter_mut().filter(|(_, q)| !q.items.is_empty()) {
-        let Some(s) = sessions.iter().find(|s| &s.id == id).filter(|s| !s.pane.is_exited() || s.waits || s.replaced.load(Ordering::Relaxed) || killed::comes_back(d, s)) else {
+        let Some(s) = sessions
+            .iter()
+            .find(|s| &s.id == id)
+            .filter(|s| (!s.pane.is_exited() && s.agent_now() != "shell") || s.waits || s.replaced.load(Ordering::Relaxed) || killed::comes_back(d, s))
+        else {
             q.items.clear();
             changed = true;
             continue;
         };
-        if s.pane.is_exited() {
+        if s.agent_pid().is_none() || s.pane.is_exited() {
             continue;
         }
         if let Some(h) = &q.handed {
@@ -329,8 +344,12 @@ pub(crate) fn deliver(d: &Daemon) {
         if not_ready(d, s).is_some() {
             continue;
         }
-        let m = q.items.pop_front().unwrap();
-        hand(d, s, q, &m.text, m.from);
+        let m = q.items.front().cloned().unwrap();
+        // Its agent has just gone: seen at the next look, as above.
+        if hand(d, s, q, &m.text, m.from).is_err() {
+            continue;
+        }
+        q.items.pop_front();
         q.sent = m.n;
         changed = true;
     }
@@ -775,13 +794,14 @@ pub(crate) fn keys(d: &Daemon, s: &Session, keys: &[u8]) {
 }
 
 /// Type `text` into `s` for a client (`SendInput`), and submit it if `submit`.
-pub(crate) fn pasted(d: &Daemon, s: &Session, text: &str, submit: bool) {
+pub(crate) fn pasted(d: &Daemon, s: &Session, text: &str, submit: bool) -> anyhow::Result<()> {
     // In its input until its Return has gone in: a message typed in meanwhile would join it.
     s.draft.lock().unwrap().pasted(text, d.proxy.stats.session(&s.id).turns);
-    send_input(s, text, submit);
+    send_input(s, text, submit)?;
     if submit {
         s.draft.lock().unwrap().submitted();
     }
+    Ok(())
 }
 
 /// Side chat: answer `question` about session `id`.
@@ -789,7 +809,7 @@ pub(crate) fn ask(d: &Daemon, id: &str, question: &str) -> anyhow::Result<String
     anyhow::ensure!(!question.trim().is_empty(), "ask a question");
     let s = find(d, id)?;
     let dino = std::env::current_exe()?;
-    let about = dino_core::ask::About { id: &s.id, name: &s.name, agent: &s.agent_id, cwd: &s.cwd };
+    let about = dino_core::ask::About { id: &s.id, name: &s.name, agent: &s.agent_now(), cwd: &s.agent_cwd() };
     dino_core::ask::run(&ask_key(id), &about, question.trim(), &dino)
 }
 
