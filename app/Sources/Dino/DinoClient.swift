@@ -106,6 +106,9 @@ struct SessionInfo: Codable, Identifiable, Equatable {
     /// The session its conversation was forked from: by dino (Fork Session), or in the agent
     /// (Claude's /branch, Codex's /fork).
     var forked_from: ForkedFrom?
+    /// Started to answer one prompt and leave, with no screen to open (Claude's `-p`): not in the
+    /// sidebar. Nil from an older dinod.
+    var headless: Bool?
 
     /// All its turn left running is a server: the ports it listens on ("3000, 8080").
     var serving: String? {

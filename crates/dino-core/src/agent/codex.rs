@@ -623,6 +623,11 @@ impl Agent for Codex {
         out
     }
 
+    // `codex exec`, whose own options (`--json`, `--skip-git-repo-check`…) `codex resume` refuses.
+    fn reopened(&self, args: &[String]) -> Option<Vec<String>> {
+        super::runs_with(args, &[], &["exec", "e"]).then(|| super::known_options(args, &CLI))
+    }
+
     // Every command but `resume` and `fork` (its TUI on a past session) runs headless or isn't a
     // conversation: `exec`, `review`, the app server, the sandbox…
     fn headless(&self, args: &[String]) -> bool {

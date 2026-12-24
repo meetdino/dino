@@ -513,8 +513,28 @@ impl Agent for Claude {
         out
     }
 
-    /// Its native binary is named after its version (`…/claude/versions/2.1.288`); the installer's
-    /// link is `claude`.
+    // `-p`, and the options that only work with it (Claude Code 2.1.357's help says which): Claude
+    // leaves at once given some of them without it. (Its prompt is taken out of its arguments as
+    // it starts: see `launch_prompt`.)
+    fn reopened(&self, args: &[String]) -> Option<Vec<String>> {
+        super::runs_with(args, &["-p", "--print"], &[]).then(|| {
+            let mut out = vec![];
+            let mut args = args.iter();
+            while let Some(a) = args.next() {
+                match a.split('=').next().unwrap_or(a) {
+                    "-p" | "--print" | "--forward-subagent-text" | "--include-hook-events" | "--include-partial-messages" | "--no-session-persistence" | "--replay-user-messages" => {}
+                    "--output-format" | "--input-format" | "--json-schema" | "--max-budget-usd" => {
+                        if !a.contains('=') {
+                            args.next();
+                        }
+                    }
+                    _ => out.push(a.clone()),
+                }
+            }
+            out
+        })
+    }
+
     // `-p` and its formats (the Agent SDK's way in), and its commands that aren't a conversation.
     fn headless(&self, args: &[String]) -> bool {
         super::runs_with(
@@ -546,6 +566,8 @@ impl Agent for Claude {
         )
     }
 
+    /// Its native binary is named after its version (`…/claude/versions/2.1.288`); the installer's
+    /// link is `claude`.
     fn may_be(&self, comm: &str) -> bool {
         !self.free && (comm.contains("/claude/versions/") || comm.rsplit('/').next() == Some("claude"))
     }

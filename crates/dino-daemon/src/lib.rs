@@ -3153,6 +3153,19 @@ fn shown_name(s: &Session) -> Option<String> {
     })
 }
 
+/// Whether a session of `agent_id` started with `args` answers one prompt and leaves, with no
+/// screen to open (`SessionInfo::headless`). Not one that ended without finishing (it failed, or
+/// dinod stopped and it has no exit code): nobody would know, so it's listed as any session is.
+fn headless(agent_id: &str, args: &[String], ended: bool, exit_code: Option<u32>) -> bool {
+    (!ended || exit_code == Some(0)) && agent(agent_id).is_some_and(|a| a.is_one_shot(args))
+}
+
+/// `args` to open a session of `launcher`'s conversation with, to talk to: a run that answered one
+/// prompt and left would only do so again.
+fn reopened(d: &Daemon, launcher: &str, args: Vec<String>) -> Vec<String> {
+    d.launcher(launcher).and_then(|l| agent(&l.agent_id)).and_then(|a| a.reopened(&args)).unwrap_or(args)
+}
+
 fn state(d: &Daemon) -> Response {
     let prs = d.prs.lock().unwrap().clone();
     let previews = d.previews.lock().unwrap().clone();
@@ -3282,6 +3295,7 @@ fn state(d: &Daemon) -> Response {
                 usage_by_route,
                 instead_of: s.instead_of.clone(),
                 forked_from: s.forked_from.lock().unwrap().clone(),
+                headless: headless(&s.agent_id, &s.args, s.pane.is_exited(), s.pane.exit_code()),
             }
         })
         .collect();
@@ -3646,6 +3660,9 @@ fn restart(d: &Daemon, id: &str, controls: Controls) -> anyhow::Result<()> {
             d.proxy.stats.reset_context(id);
         }
         saved.controls = controls;
+        if saved.ended {
+            saved.args = reopened(d, &saved.launcher, std::mem::take(&mut saved.args));
+        }
     })
 }
 
@@ -3745,7 +3762,11 @@ fn restore(d: &Daemon, saved: Vec<SavedSession>) {
     // (Not of those handed over by the dinod before: the proxy's count of them came along.)
     let resumed = saved.iter().filter(|s| !handover::has(&s.id));
     stats::read_ahead(&resumed.map(|s| (s.id.clone(), s.started_at, s.typed.as_ref().and_then(|t| t.conversation.clone()).or_else(|| s.agent_session.clone()))).collect::<Vec<_>>());
-    for s in saved {
+    for mut s in saved {
+        // A run that answers one prompt was given it as it started, and would only fail without:
+        // cut short, it comes back ended, to open on its conversation.
+        let one_shot = d.launcher(&s.launcher).and_then(|l| agent(&l.agent_id)).is_some_and(|a| a.is_one_shot(&s.args));
+        s.ended |= one_shot && !handover::has(&s.id);
         if let Err(e) = spawn(d, Launch { restore: Some(s.clone()), ..Launch::new(&s.launcher, s.args.clone(), Some(s.cwd.clone())) }) {
             eprintln!("restore {} ({}): {e}", s.id, s.name);
         }
@@ -6276,6 +6297,143 @@ while (sysread(STDIN, my $c, 1)) {
         assert_eq!(sessions.iter().find(|a| a.id == id).and_then(|a| a.title.as_deref()), Some("Bio rewrite"));
         let older: ipc::ArchivedInfo = serde_json::from_str(r#"{"id":"1","name":"claude-3","label":null,"launcher":"claude","cwd":"/","branch":null,"archived_at":0,"resumable":false,"worktree_removed":false,"agent":"claude","agent_session":null,"pinned":false}"#).unwrap();
         assert_eq!(older.title, None);
+    }
+
+    /// A run that answers one prompt and leaves (`dino new claude -p …`) says so while it's there
+    /// and once archived, also over a restart; nothing else about it is different: it's listed like
+    /// any session. One started to talk to isn't one, whatever its prompt says.
+    #[test]
+    fn a_print_run_is_listed_as_headless() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-headless");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude, shell()]);
+        let start = |launcher: &str, args: &[&str]| spawn(&d, Launch::new(launcher, args.iter().map(|a| a.to_string()).collect(), Some(dir.display().to_string()))).unwrap();
+        let run = start("claude", &["-p", "Fix it", "-n", "lin-1", "--output-format", "text"]);
+        let talk = start("claude", &["what does claude -p do?"]);
+        let sh = start("shell", &[]);
+        let Response::State { sessions, .. } = state(&d) else { panic!("no state") };
+        let said: Vec<_> = sessions.iter().map(|s| (s.id.clone(), s.headless)).collect();
+        assert_eq!(said, [(run.clone(), true), (talk.clone(), false), (sh.clone(), false)]);
+
+        for id in [&run, &talk] {
+            assert!(matches!(lifecycle::serve(&d, Request::Archive { id: id.clone() }), Response::Ok));
+        }
+        let Response::Archived { sessions } = lifecycle::serve(&restarted(&d), Request::Archived) else { panic!("not listed") };
+        let said = |id: &str| sessions.iter().find(|a| a.id == id).map(|a| a.headless);
+        assert_eq!((said(&run), said(&talk)), (Some(true), Some(false)));
+        session(&d, &sh).pane.kill();
+    }
+
+    /// Opened again (resumed, unarchived, forked), a run that answered one prompt and left is a
+    /// session to talk to on its conversation, with what it was denied; one that failed at it is
+    /// listed as any session is, archived too, or nobody would know.
+    #[test]
+    fn a_print_run_opens_as_a_session_to_talk_to_and_is_listed_when_it_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-reopened");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        // Leaves with the code in `code` when it's asked to print, and stays otherwise.
+        let script = "#!/bin/sh\necho \"$@\" >> 'DIR/args'\ncase \" $* \" in *' -p '*) exit $(cat 'DIR/code');; esac\nexec sleep 600\n";
+        std::fs::write(&program, script.replace("DIR", &dir.display().to_string())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: program.display().to_string(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude]);
+        let ended = |code: u32| {
+            std::fs::write(dir.join("code"), code.to_string()).unwrap();
+            let args = ["-p", "Fix it", "--output-format", "text", "--disallowed-tools", "Bash(rm:*)", "WebFetch"];
+            let id = spawn(&d, Launch::new("claude", args.map(String::from).to_vec(), Some(dir.display().to_string()))).unwrap();
+            let s = session(&d, &id);
+            wait_for("the run to end", || s.pane.is_exited() && s.pane.exit_code() == Some(code));
+            let conversation = s.agent_session.lock().unwrap().clone().unwrap();
+            let projects = test_home().join("projects/reopened");
+            std::fs::create_dir_all(&projects).unwrap();
+            std::fs::write(projects.join(format!("{conversation}.jsonl")), "{}\n").unwrap();
+            (id, conversation)
+        };
+        let listed = |d: &Daemon, id: &str| match state(d) {
+            Response::State { sessions, .. } => sessions.iter().find(|s| s.id == id).map(|s| s.headless),
+            _ => None,
+        };
+        let starts = || std::fs::read_to_string(dir.join("args")).unwrap().lines().map(String::from).collect::<Vec<_>>();
+        // `open` starts one session, to talk to, on `conversation`.
+        let opens = |conversation: &str, open: &dyn Fn() -> String| {
+            let before = starts().len();
+            let id = open();
+            wait_for("it to start", || starts().len() > before);
+            let args = starts().pop().unwrap();
+            assert!(args.contains(&format!("--resume {conversation}")) && args.contains("--disallowed-tools Bash(rm:*) WebFetch"), "{args}");
+            assert!(!args.contains("-p ") && !args.contains("Fix it") && !args.contains("--output-format"), "{args}");
+            assert_eq!(listed(&d, &id), Some(false));
+            session(&d, &id).pane.kill();
+        };
+
+        let (id, c) = ended(0);
+        assert_eq!(listed(&d, &id), Some(true), "done, it has nothing to show");
+        opens(&c, &|| fork::fork(&d, &id, None, false, None).unwrap());
+        opens(&c, &|| {
+            resume(&d, &id).unwrap();
+            id.clone()
+        });
+
+        let (id, c) = ended(1);
+        assert_eq!(listed(&d, &id), Some(false), "it failed");
+        lifecycle::archive(&d, &id).unwrap();
+        let archived = |d: &Daemon, id: &str| match lifecycle::serve(&restarted(d), Request::Archived) {
+            Response::Archived { sessions } => sessions.iter().find(|a| a.id == id).map(|a| a.headless),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(archived(&d, &id), Some(false));
+        opens(&c, &|| match lifecycle::serve(&d, Request::Unarchive { id: id.clone() }) {
+            Response::Created { id } => id,
+            other => panic!("{other:?}"),
+        });
+
+        // Cut short by dinod stopping: the next one doesn't start it again, which could only fail
+        // without its prompt. It's there, ended and listed, and opens on its conversation.
+        std::fs::write(&program, script.replace("DIR", &dir.display().to_string()).replace("exit $(cat", "exec sleep 600 $(cat")).unwrap();
+        let id = spawn(&d, Launch::new("claude", vec!["-p".into(), "Fix it".into(), "--disallowed-tools".into(), "Bash(rm:*)".into(), "WebFetch".into()], Some(dir.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        let c = s.agent_session.lock().unwrap().clone().unwrap();
+        std::fs::write(test_home().join(format!("projects/reopened/{c}.jsonl")), "{}\n").unwrap();
+        assert_eq!(listed(&d, &id), Some(true), "while it runs");
+        let saved = snapshot(&d, &s);
+        s.pane.kill();
+        let before = starts();
+        let next = test_daemon(vec![d.launcher("claude").unwrap()]);
+        restore(&next, vec![saved]);
+        let s = session(&next, &id);
+        assert!(s.pane.is_exited() && s.pane.exit_code().is_none());
+        assert_eq!(listed(&next, &id), Some(false), "it didn't finish");
+        resume(&next, &id).unwrap();
+        wait_for("it to start", || starts().len() > before.len());
+        assert_eq!(starts().len(), before.len() + 1, "only as it was opened");
+        assert!(starts().last().unwrap().ends_with(&format!("--resume {c} --disallowed-tools Bash(rm:*) WebFetch")), "{:?}", starts().last());
+        assert_eq!(listed(&next, &id), Some(false));
+        session(&next, &id).pane.kill();
     }
 
     /// With bypass allowed and Claude's warning about it accepted in its config folder, Claude

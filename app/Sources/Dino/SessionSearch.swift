@@ -185,7 +185,8 @@ struct SessionSearchList: View {
 
     /// What a search for `words` lists, best first:
     /// 1. dino's sessions with the words in what they're called (`searched`), as the sidebar
-    ///    orders them (`order`). With no words: every one, the one shown now (`selected`) last.
+    ///    orders them (`order`). With no words: every one with a screen, the one shown now
+    ///    (`selected`) last.
     /// 2. dino's sessions the words were said in.
     /// 3. Archived sessions, by name or by what was said.
     /// 4. Conversations outside dino: running in another terminal, then finished ones.
@@ -195,7 +196,7 @@ struct SessionSearchList: View {
         let place = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
         let sorted = sessions.enumerated().sorted { a, b in (place[a.element.id] ?? order.count + a.offset) < (place[b.element.id] ?? order.count + b.offset) }.map(\.element)
         guard !words.isEmpty else {
-            let all = ContinueSheet.ours(words: [], sessions: sorted, archived: [], said: [:], searched: searched, all: true)
+            let all = ContinueSheet.ours(words: [], sessions: sorted.filter { $0.headless != true }, archived: [], said: [:], searched: searched, all: true)
             return all.filter { $0.ours != selected } + all.filter { $0.ours == selected }
         }
         let said = valid(answer, words)?.said ?? [:]

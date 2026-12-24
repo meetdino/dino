@@ -313,7 +313,7 @@ final class DinoModel: ObservableObject {
     private var treePolled = false
     private var elsewherePolled = false
 
-    private func notePolled(sessions: Bool = false, schedule: Bool = false, tree: Bool = false, elsewhere: Bool = false) {
+    func notePolled(sessions: Bool = false, schedule: Bool = false, tree: Bool = false, elsewhere: Bool = false) {
         sessionsPolled = sessionsPolled || sessions
         schedulePolled = schedulePolled || schedule
         treePolled = treePolled || tree
@@ -445,7 +445,7 @@ final class DinoModel: ObservableObject {
         PowerState.shared.info = next
     }
 
-    private func apply(_ next: [SessionInfo], _ quotas: [QuotaInfo]) {
+    func apply(_ next: [SessionInfo], _ quotas: [QuotaInfo]) {
         // The quick terminal's shell is its own, not a session in the sidebar.
         let quick = next.first { $0.id == QuickTerminal.shared.sessionID }
         QuickTerminal.shared.sessionAlive = quick.map { !$0.exited } ?? false
@@ -507,7 +507,8 @@ final class DinoModel: ObservableObject {
                 // ends (Claude Code does): its Needs you and Done already say what it means.
                 if s.bells > prev.bells, !s.reportsStatus, !attention.contains(s.id) { attention.insert(s.id) }
                 let wasBusy = prev.activity == "working" || prev.needs != nil || prev.waitingOn != nil
-                if s.activity == "done", wasBusy {
+                // A run with no screen has nothing to look at when it's done.
+                if s.activity == "done", wasBusy, s.headless != true {
                     unseenDone.insert(s.id)
                     if s.scheduled == nil {
                         Notifier.post(session: s, title: "\(s.display) finished", body: s.title ?? "Ready for your review")
@@ -581,6 +582,8 @@ final class DinoModel: ObservableObject {
             pendingSelect = nil
             select(want)
         }
+        // The ones dino shows by itself: not a run with no screen.
+        let shown = next.filter { $0.headless != true }
         // Opening dino opens a terminal: a shell when there's nothing to come back to, or always if
         // Settings says so.
         if !launched {
@@ -589,7 +592,7 @@ final class DinoModel: ObservableObject {
             if !Opening.pending.isEmpty {
                 open(Opening.pending)
                 Opening.pending = []
-            } else if revealed == nil, next.isEmpty || StartWith.current == .shell {
+            } else if revealed == nil, shown.isEmpty || StartWith.current == .shell {
                 startingShell = newShell()
             }
         }
@@ -600,10 +603,10 @@ final class DinoModel: ObservableObject {
             // The one selected when the app last quit, else the one that last did something; once
             // running, only among the tabs: with the last one closed, nothing is.
             // Through select(), so the terminal also takes keyboard focus on launch.
-            let last = UserDefaults.standard.string(forKey: Self.lastSelectedKey).flatMap { live.contains($0) ? $0 : nil }
-            let recent = raw.filter { !$0.exited }.min { ($0.output_ms_ago ?? .max) < ($1.output_ms_ago ?? .max) }
+            let last = UserDefaults.standard.string(forKey: Self.lastSelectedKey).flatMap { id in shown.contains { $0.id == id } ? id : nil }
+            let recent = raw.filter { !$0.exited && $0.headless != true }.min { ($0.output_ms_ago ?? .max) < ($1.output_ms_ago ?? .max) }
             let open = tabs.first { live.contains($0) }
-            select(shownOne ? open : last ?? recent?.id ?? next.first?.id)
+            select(shownOne ? open : last ?? recent?.id ?? shown.first?.id)
         }
         // An update waiting for quiet installs now, restarting dino and dinod both (Updates.swift).
         if Updates.shared.pending?.whenIdle == true {
