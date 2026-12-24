@@ -1345,7 +1345,7 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub receiver: bool,
     /// Started to answer one prompt and leave, with no screen to open (`Agent::is_one_shot`: Claude's
-    /// `-p`), and not failed at it. The app leaves it out of the sidebar; everything else counts it
+    /// `-p`), unless it ended without finishing: it failed, or was cut short. The app leaves it out of the sidebar; everything else counts it
     /// as any session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
