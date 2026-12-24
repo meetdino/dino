@@ -1,6 +1,3 @@
-#[cfg(test)]
-include!("../../../scripts/test_home.rs");
-
 mod account;
 mod ai;
 mod automations;
@@ -1839,6 +1836,8 @@ fn cmd_continue(prefix: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    include!("../../../scripts/test_home.rs");
+
     use super::*;
 
     fn found_session(id: &str, agent: &str, title: &str, cwd: &str) -> dino_core::found::FoundSession {

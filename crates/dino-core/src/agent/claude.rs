@@ -473,12 +473,19 @@ impl Agent for Claude {
         true
     }
 
+    // A settings file of the user's with them, for the rules in it (Claude goes by the last one
+    // given), not dino's. Settings given in place may hold keys: only that there were some.
     fn portable_flags(&self, args: &[String]) -> Vec<String> {
-        found::drop_flags(
-            args,
-            &["--resume", "-r", "--session-id", "--settings", "--teleport", "--from-pr", "--output-format", "--input-format"],
-            &["--continue", "-c", "--fork-session", "--print", "-p"],
-        )
+        let dinos = |v: &str| Path::new(v).starts_with(crate::config_dir().join("run"));
+        let mut kept: Vec<String> = vec![];
+        for a in args.iter().flat_map(|a| a.strip_prefix("--settings=").map_or(vec![a.as_str()], |v| vec!["--settings", v])) {
+            match kept.last().map(String::as_str) {
+                Some("--settings") if dinos(a) => drop(kept.pop()),
+                Some("--settings") if a.trim_start().starts_with('{') => kept.push(super::SETTINGS_IN_PLACE.into()),
+                _ => kept.push(a.into()),
+            }
+        }
+        found::drop_flags(&kept, &["--resume", "-r", "--session-id", "--teleport", "--from-pr", "--output-format", "--input-format"], &["--continue", "-c", "--fork-session", "--print", "-p"])
     }
 
     /// Claude Code writes `~/.claude/sessions/<pid>.json` for every live process, in the config

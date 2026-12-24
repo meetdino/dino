@@ -2,9 +2,6 @@
 //! `dino attach` inside a Ghostty surface, the `dino` command line) talk to it over a Unix socket;
 //! agents keep running when every client goes away.
 
-#[cfg(test)]
-include!("../../../scripts/test_home.rs");
-
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -198,13 +195,10 @@ struct Session {
     takes: AtomicBool,
     /// When its program was started, or taken over from the dinod before.
     since: Instant,
-    /// What its hooks last said it asks was answered, as its own record says (see `stats`).
-    answered: AtomicBool,
+    /// The turn it was on when its own record last said it rests or asks (see `killed::on_a_turn`).
+    rested: AtomicU64,
     /// How its agent died, once it has with nobody asking (see `killed`).
     died: Mutex<Option<killed::Died>>,
-    /// What became of the agent typed into it, which ended by itself and isn't on its way back (see
-    /// `killed::stays_gone`).
-    left: Mutex<Option<String>>,
     /// What it was started again after, and when (see `SessionInfo::came_back`).
     came_back: Mutex<Option<(String, Instant)>>,
     /// The agent last typed into this shell, as last saved: what Resume goes on with once it's gone.
@@ -577,8 +571,10 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
+                let looking = killed::LOOKING.lock().unwrap();
                 watch_shells(&d);
-                killed::watch(&d);
+                killed::watch(&d, false);
+                drop(looking);
                 typed::watch(&d);
             }
         });
@@ -1222,7 +1218,7 @@ fn interrupt(d: &Daemon, s: &Session) -> anyhow::Result<()> {
     let a = agent(&id).ok_or_else(|| anyhow::anyhow!("dino can't interrupt {id}"))?;
     let keys = a.interrupt_keys();
     // Ctrl+C at its prompt would quit it: only mid-turn.
-    if keys == b"\x03" && matches!(d.proxy.stats.session(&s.id).activity, None | Some(Activity::Done)) {
+    if keys == b"\x03" && matches!(stats(d, s).activity, None | Some(Activity::Done)) {
         return Ok(());
     }
     s.pane.write(keys.to_vec());
@@ -2054,17 +2050,19 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         }
     }
     // A new session told which conversation to go on with (`dino claude --resume <id>`) is that
-    // conversation's. One dino has already is its session, but for a run that answers and exits.
+    // conversation's. One dino has already is its session. A run that answers and exits (`-p`) is
+    // one of its own only where nothing of dino's has it open: else its prompt goes there.
     let mut named = None;
     if restore.is_none()
         && host.is_none()
         && let Some(l) = d.launcher(launcher.as_str())
         && let Some((rest, c)) = names_a_conversation(&l.agent_id, &args)
     {
-        if !headless(&l.agent_id, &args, false, None)
-            && let Some(h) = holder(d, &c)
-        {
-            if h.pane.is_exited() {
+        let once = headless(&l.agent_id, &args, false, None);
+        let open = |h: &Session| !h.pane.is_exited() || h.waits || killed::comes_back(d, h);
+        if let Some(h) = holder(d, &c, true).filter(|h| !once || open(h)) {
+            anyhow::ensure!(!once || prompt.is_some(), "{} has that conversation open, and there's no prompt here to give it", h.name);
+            if !open(&h) {
                 start_again(d, &h)?;
             }
             // As any message of the user's: not into what's half typed there, nor a question.
@@ -2073,7 +2071,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
             }
             return Ok(h.id.clone());
         }
-        if let Some(e) = runner::elsewhere(d, &l.agent_id, &c, "").filter(|e| e.session.is_none()) {
+        if let Some(e) = runner::elsewhere(d, &l.agent_id, &c, "").filter(|e| once || e.session.is_none()) {
             anyhow::bail!("that conversation runs {}", e.place);
         }
         args = rest;
@@ -2240,6 +2238,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     // An agent of its shell's that has gone or is on its way back, and whether the prompt it was
     // to be typed at has been drawn: the dinod before saw that one.
     let (mut back, mut seen_prompt) = (None, false);
+    let was = restore.as_ref().and_then(|r| r.was.clone().or_else(|| r.typed.clone()));
     let pane = match (handed, spec) {
         (Some((mut t, master, pane)), _) => {
             if let Some((b, seen)) = t.back.take() {
@@ -2305,7 +2304,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         args,
         cwd,
         started_at: restore.as_ref().map_or_else(now_secs, |r| r.started_at),
-        agent_session: Mutex::new(back.as_ref().filter(|b| b.ran.is_none()).and_then(|b| b.agent.conversation.clone()).or(agent_session)),
+        agent_session: Mutex::new(back.as_ref().filter(|b| b.ran.is_none()).and(was.as_ref()).and_then(|t| t.conversation.clone()).or(agent_session)),
         pane,
         subscribers,
         last_output,
@@ -2342,11 +2341,10 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         fork_pending: AtomicBool::new(restore.as_ref().is_some_and(|r| r.fork_pending)),
         waits,
         since: Instant::now(),
-        answered: AtomicBool::new(false),
+        rested: AtomicU64::new(0),
         died: Mutex::default(),
-        came_back: Mutex::new(why.or_else(|| restore.as_ref()?.left.clone()).map(|w| (w, Instant::now()))),
-        left: Mutex::new(restore.as_ref().and_then(|r| r.left.clone())),
-        was: Mutex::new(restore.as_ref().and_then(|r| r.was.clone().or_else(|| r.typed.clone()))),
+        came_back: Mutex::new(why.map(|w| (w, Instant::now()))),
+        was: Mutex::new(was),
         back: Mutex::new(back),
         elsewhere: Mutex::new(elsewhere),
         takes: AtomicBool::new(waits && restore.as_ref().is_some_and(|r| r.takes)),
@@ -2877,17 +2875,13 @@ fn ended_note(d: &Daemon, s: &Arc<Session>) -> Vec<u8> {
     if !d.sessions.lock().unwrap().iter().any(|o| Arc::ptr_eq(o, s)) {
         return vec![];
     }
-    // The output ends a moment before the process is reaped.
-    let since = Instant::now();
-    while s.pane.exit_code().is_none() && since.elapsed() < std::time::Duration::from_secs(1) {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
     let label = d.launcher(&s.launcher).map_or_else(|| s.launcher.clone(), |l| l.label);
     if let Some(e) = s.elsewhere.lock().unwrap().as_ref().filter(|_| s.waits) {
         return format!("{label} runs this conversation {} · it goes on here when that ends, or with Continue Here Now", e.place).into_bytes();
     }
+    let died = s.died.lock().unwrap().as_ref().map(|x| x.how.clone());
     let what = match s.pane.exit_code() {
-        Some(_) if s.died.lock().unwrap().is_some() => format!("{label} {}", killed::left(s)),
+        _ if died.is_some() => format!("{label} {}", died.unwrap_or_default()),
         Some(c) if c != 0 => format!("{label} exited with code {c}"),
         _ => format!("{label} ended"),
     };
@@ -3048,55 +3042,45 @@ fn stats(d: &Daemon, s: &Session) -> SessionStats {
         killed::died(d, s);
     }
     let mut st = d.proxy.stats.session(&s.id);
-    if typed::just_gone(s) {
+    // Claude says itself what it does, at each look; its hooks say in which words it asks, and that a
+    // turn is over whose subagents go on in the background, which its record has as busy.
+    if let Some(now) = says(s) {
+        let over = st.activity == Some(Activity::Done) && st.waiting().0 > 0;
+        if st.asking.is_some() && !matches!(now, Says::Asks(_)) {
+            d.proxy.stats.answered(&s.id);
+        }
+        if now == Says::Rests {
+            d.proxy.stats.tools_done(&s.id);
+        }
+        st.activity = match (now, st.activity) {
+            (Says::Asks(what), hooks) => {
+                let hooks = hooks.and_then(|a| if let Activity::NeedsPermission(w) = a { Some(w) } else { None });
+                Some(Activity::NeedsPermission(st.asking.take().or(hooks).unwrap_or(what)))
+            }
+            (Says::Works, _) if !over => Some(Activity::Working),
+            (_, hooks) => hooks.map(|_| Activity::Done),
+        };
+        s.rested.store(if st.activity == Some(Activity::Working) { u64::MAX } else { st.turns }, Ordering::Relaxed);
         return st;
     }
-    // Mid-turn, Claude's spinner redraws many times a second, focused or not, even
-    // while a tool runs. Gone quiet with no model call out: the turn was interrupted.
+    // Starting, or on its way out.
+    if s.no_word() {
+        return st;
+    }
+    // One whose record can't be read here (Claude on another machine), or that keeps none (Qwen).
+    // Its spinner redraws many times a second, focused or not, even while a tool runs. Gone quiet
+    // with no model call out: the turn was interrupted.
     let quiet = s.last_write.lock().unwrap().is_none_or(|t| t.elapsed() > TURN_OVER_QUIET);
     if st.activity == Some(Activity::Working) && st.in_flight == 0 && quiet && !st.tracked {
         d.proxy.stats.end_turn(&s.id);
         return d.proxy.stats.session(&s.id);
     }
-    // Claude's own record says whether it asks, at each look: its hooks say so late (a question
-    // that a hook of the user's answers too, a dialog they don't tell of), and not when it's over.
-    // In the words of its last request for as long as it does, whatever it does beside.
-    if let Some(now) = says(s) {
-        *s.asked.lock().unwrap() = None;
-        let asks = matches!(st.activity, Some(Activity::NeedsPermission(_)));
-        s.answered.store(asks && now == Says::Works, Ordering::Relaxed);
-        if st.asking.is_some() && !matches!(now, Says::Asks(_)) {
-            d.proxy.stats.answered(&s.id);
-        }
-        match (now, st.asking.take()) {
-            (Says::Asks(_), Some(first)) => st.activity = Some(Activity::NeedsPermission(first)),
-            (Says::Asks(what), None) if !asks => st.activity = Some(Activity::NeedsPermission(what)),
-            (Says::Works, _) if asks => st.activity = Some(Activity::Working),
-            (Says::Rests, _) if asks => st.activity = Some(Activity::Done),
-            _ => {}
-        }
-        return st;
-    }
-    if let Some(Activity::NeedsPermission(msg)) = &st.activity {
-        // Claude: a session of its own, or typed into a shell whose hooks report here (only
-        // Claude's do, see dino-agents.zsh).
-        let claude = s.agent_id == "claude" || (s.agent_id == "shell" && st.hooked);
-        if !st.tracked && claude {
-            match question_answered(s, "claude", msg, st.questions, quiet) {
-                Answer::Waiting => {}
-                // Approved: the tool runs, and Claude says nothing until it's done.
-                Answer::Approved => {
-                    d.proxy.stats.question_answered(&s.id, msg);
-                    return d.proxy.stats.session(&s.id);
-                }
-                Answer::Dismissed => {
-                    d.proxy.stats.end_question(&s.id, msg);
-                    return d.proxy.stats.session(&s.id);
-                }
-            }
-        }
-    } else {
-        *s.asked.lock().unwrap() = None;
+    if let Some(Activity::NeedsPermission(what)) = st.activity.clone().filter(|_| !st.tracked && s.agent_now() == "claude")
+        && question_answered(s, "claude", &what, st.questions)
+    {
+        // At work, for as long as it draws (above).
+        d.proxy.stats.question_over(&s.id, &what);
+        return d.proxy.stats.session(&s.id);
     }
     st
 }
@@ -3104,55 +3088,30 @@ fn stats(d: &Daemon, s: &Session) -> SessionStats {
 /// What Claude Code's own screen asks of you before its hooks can say anything: trusting the
 /// folder, signing in, or its first-run setup. Its words, as it shows them.
 fn setup_prompt(screen: &str) -> Option<&'static str> {
+    let line = |choice: &str| screen.lines().any(|l| l.trim_start_matches(['❯', ' ']).trim_end() == choice);
     if screen.contains("Yes, I trust this folder") {
         Some("Trust this folder?")
     } else if screen.contains("Select login method") || screen.contains("Paste code here") {
         Some("Sign in to Claude Code")
     } else if screen.contains("Choose the text style") {
         Some("Finish setting up Claude Code")
-    } else if bypass_prompt(screen) {
-        Some(BYPASS_PROMPT)
-    } else if chrome_prompt(screen) {
-        Some(CHROME_PROMPT)
+    } else if screen.contains("Claude Code running in Bypass Permissions mode") && line("Yes, I accept") {
+        // "No, exit" is the default.
+        Some("Accept Bypass Permissions mode?")
+    } else if screen.to_lowercase().contains("esc to keep browser tools off") && line("Yes, use my browser") {
+        // It found its extension, and was started without `--chrome` or `--no-chrome` (2.1.357).
+        Some("Let Claude use your browser?")
     } else {
         None
     }
 }
 
-const CHROME_PROMPT: &str = "Let Claude use your browser?";
-
-/// Claude's question when it finds the Claude in Chrome extension and hasn't been told yet whether
-/// to use it, a session started without `--chrome` or `--no-chrome` (Claude Code 2.1.357): until
-/// it's answered, Claude does nothing.
-fn chrome_prompt(screen: &str) -> bool {
-    screen.to_lowercase().contains("esc to keep browser tools off") && screen.lines().any(|l| l.trim_start_matches(['❯', ' ']).trim_end() == "Yes, use my browser")
-}
-
-const BYPASS_PROMPT: &str = "Accept Bypass Permissions mode?";
-
-/// Claude's warning the first time it starts in bypass, a session switched to it included:
-/// until it's accepted, Claude does nothing ("No, exit" is the default).
-fn bypass_prompt(screen: &str) -> bool {
-    screen.contains("Claude Code running in Bypass Permissions mode") && screen.lines().any(|l| l.trim_end().ends_with("Yes, I accept"))
-}
-
-/// What Claude's own screen asks before it can go on (see `setup_prompt`): before its first
-/// hook, after its SessionStart before any turn (Claude in Chrome), or after a finished turn when
-/// it was restarted into bypass.
+/// What Claude's own screen asks before it can go on (see `setup_prompt`): until its first turn.
 fn claude_setup(s: &Session, st: &SessionStats) -> Option<&'static str> {
     if s.agent_now() != "claude" || s.pane.is_exited() {
         return None;
     }
-    let bypass = s.launched_controls().mode.as_deref() == Some("bypass");
-    match st.activity {
-        None => setup_prompt(&s.pane.text(0)),
-        // Its question about Claude in Chrome may come after its SessionStart hook, before any turn.
-        Some(Activity::Done) if bypass || st.turns == 0 => {
-            let screen = s.pane.text(0);
-            if bypass && bypass_prompt(&screen) { Some(BYPASS_PROMPT) } else { (st.turns == 0 && chrome_prompt(&screen)).then_some(CHROME_PROMPT) }
-        }
-        Some(_) => None,
-    }
+    st.activity.is_none().then(|| setup_prompt(&s.pane.text(0))).flatten()
 }
 
 /// What an agent whose questions are only on its screen (see `Agent::asking`) asks there:
@@ -3204,51 +3163,25 @@ pub(crate) struct Asked {
     gone: Option<Instant>,
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) enum Answer {
-    Waiting,
-    /// Answered, and the agent went on: it's working again.
-    Approved,
-    /// Answered or dismissed, and the agent stopped: the turn is over.
-    Dismissed,
-}
-
-/// The agent drawing for this long after its dialog went means it went on with the work.
-const GOES_ON: std::time::Duration = std::time::Duration::from_millis(300);
-
-/// Neither Claude Code nor Codex says when you answer one of its dialogs by typing: Claude sends
-/// nothing until the approved tool is done (its PostToolUse), Esc sends nothing at all, and Codex
-/// writes nothing to its rollout. So dinod watches the dialog (see [`found::asking`]): once it has
-/// been on the screen and is gone, the agent still drawing (Claude's spinner, Codex's) means the
-/// answer let it go on; the screen gone quiet, that the turn ended there.
-pub(crate) fn question_answered(s: &Session, agent: &str, what: &str, nth: u64, quiet: bool) -> Answer {
+/// Neither Codex nor a Claude on another machine says when you answer one of its dialogs by typing
+/// (Claude's hooks, once the approved tool is done). So dinod watches the dialog (see
+/// [`found::asking`]): it's answered once it has been on the screen, or missed, and is gone for a
+/// moment, not just between two redraws.
+pub(crate) fn question_answered(s: &Session, agent: &str, what: &str, nth: u64) -> bool {
     let mut asked = s.asked.lock().unwrap();
-    let a = match &mut *asked {
-        Some(a) if a.what == what && a.nth == nth => a,
-        _ => {
-            *asked = Some(Asked { what: what.to_string(), nth, at: Instant::now(), shown: false, gone: None });
-            return Answer::Waiting;
-        }
-    };
+    if asked.as_ref().is_none_or(|a| a.what != what || a.nth != nth) {
+        *asked = Some(Asked { what: what.to_string(), nth, at: Instant::now(), shown: false, gone: None });
+    }
+    let Some(a) = asked.as_mut() else { return false };
     if found::asking(agent, s.agent_pid(), &s.pane.text(0)) {
-        a.shown = true;
-        a.gone = None;
-        return Answer::Waiting;
+        (a.shown, a.gone) = (true, None);
+        return false;
     }
-    let last = *s.last_write.lock().unwrap();
-    // Not drawn yet (the hook comes just before the dialog), unless it was missed: answered
-    // between two looks.
-    if !a.shown && (a.at.elapsed() < std::time::Duration::from_secs(1) || last.is_none_or(|t| t <= a.at)) {
-        return Answer::Waiting;
+    // Not drawn yet: its hook comes just before it.
+    if !a.shown && a.at.elapsed() < std::time::Duration::from_secs(1) {
+        return false;
     }
-    let gone = *a.gone.get_or_insert_with(Instant::now);
-    if quiet {
-        Answer::Dismissed
-    } else if last.is_some_and(|t| t > gone + GOES_ON) {
-        Answer::Approved
-    } else {
-        Answer::Waiting
-    }
+    a.gone.get_or_insert_with(Instant::now).elapsed() > std::time::Duration::from_millis(300)
 }
 
 /// Tokens in the context window, and its size as the agent reports it: Claude to its statusline,
@@ -3425,9 +3358,7 @@ fn state(d: &Daemon) -> Response {
             let plain = s.agent_now() == "shell";
             let was = s.was.lock().unwrap().clone().filter(|_| plain).and_then(|t| t.conversation);
             let conversation = s.agent_session.lock().unwrap().clone().or(was);
-            let typed_at = *s.typed.lock().unwrap();
-            let came_back = s.came_back.lock().unwrap().as_ref().filter(|(_, at)| typed_at.is_none_or(|t| t < *at)).map(|(why, _)| why.clone());
-            let came_back = came_back.map(|why| if to_tell { why + ", and will be told to go on" } else { why });
+            let came_back = killed::became(s).map(|why| if to_tell { why + ", and will be told to go on" } else { why });
             let running_elsewhere = s.elsewhere.lock().unwrap().clone().map(|e| ipc::RunningElsewhere { then_here: s.waits || s.back.lock().unwrap().is_some(), ..e });
             let peer_name = peer_name_of(s);
             let network_address = network::conversation(s).and_then(|c| d.network.of(&s.id, &c));
@@ -3674,9 +3605,6 @@ struct SavedSession {
     /// A shell's: the agent last typed into it, which has ended (see `Session::was`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     was: Option<typed::Typed>,
-    /// See `Session::left`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    left: Option<String>,
 }
 
 fn saved_path(home: &Path) -> PathBuf {
@@ -3863,7 +3791,6 @@ fn snapshot(d: &Daemon, s: &Session) -> SavedSession {
         was: s.was.lock().unwrap().clone().filter(|_| typed.is_none()),
         typed,
         takes: s.takes.load(Ordering::Relaxed),
-        left: s.left.lock().unwrap().clone(),
     }
 }
 
@@ -4144,7 +4071,9 @@ fn adopt(d: &Daemon, f: FoundSession, cwd: Option<String>) -> anyhow::Result<Str
     if let Some(u) = f.unsure.clone().or_else(|| running.filter(|_| f.session_id.is_empty()).and_then(|pid| found::unsure(&f.agent, pid))) {
         anyhow::bail!("{} It keeps running in {}.", u.why, f.terminal.as_deref().unwrap_or("its terminal"));
     }
-    let held = holder(d, &f.session_id);
+    let in_place = f.args.iter().any(|a| a == dino_core::agent::SETTINGS_IN_PLACE);
+    anyhow::ensure!(!in_place, "it runs with settings given on its command line, which dino doesn't keep (they may hold keys): it's left where it is");
+    let held = holder(d, &f.session_id, false);
     // It's that session's already, whose agent goes on.
     if let Some(h) = held.as_ref().filter(|h| !h.pane.is_exited()) {
         return Ok(h.id.clone());
@@ -4214,11 +4143,13 @@ fn continue_here(d: &Daemon, s: &Session) -> anyhow::Result<()> {
 }
 
 /// The session of dino's whose conversation `conversation` is: one running it first, else one that
-/// ended on it. Not a run that answers one prompt and leaves, nor a shell it was typed into.
-fn holder(d: &Daemon, conversation: &str) -> Option<Arc<Session>> {
+/// ended on it. Not a run that answers one prompt and leaves; a shell it runs in, or is on its way
+/// back to, only with `shells`.
+fn holder(d: &Daemon, conversation: &str, shells: bool) -> Option<Arc<Session>> {
     let sessions = d.sessions.lock().unwrap();
-    let is = |s: &&Arc<Session>| !s.replaced.load(Ordering::Relaxed) && s.agent_session.lock().unwrap().as_deref() == Some(conversation);
-    let held = sessions.iter().filter(is).filter(|s| s.agent_id != "shell" && !headless(&s.agent_id, &s.args, false, None));
+    let on = |s: &Session| s.agent_session.lock().unwrap().clone().or_else(|| s.leaving()?.conversation);
+    let is = |s: &&Arc<Session>| !s.replaced.load(Ordering::Relaxed) && on(s).as_deref() == Some(conversation);
+    let held = sessions.iter().filter(is).filter(|s| (shells || s.agent_id != "shell") && !headless(&s.agent_id, &s.args, false, None));
     held.min_by_key(|s| s.pane.is_exited()).cloned()
 }
 
@@ -5517,6 +5448,8 @@ fn remove_worktree(d: &Daemon, path: &str, apply: bool) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    include!("../../../scripts/test_home.rs");
+
     use super::*;
 
     #[test]
@@ -6168,18 +6101,18 @@ while (sysread(STDIN, my $c, 1)) {
         assert!(s.messaged_by.lock().unwrap().is_none());
         // Not started on it yet: the next waits, and the one after.
         let (q, why) = user(&d, "second").unwrap();
-        assert_eq!((q.n, q.text.as_str(), q.from.as_deref()), (1, "second", Some("+4711111111")));
+        assert_eq!((q.n, q.text.as_str(), q.from.as_deref()), (2, "second", Some("+4711111111")));
         assert!(why.contains("hasn't started on the last"), "{why}");
         assert!(user(&d, "third").unwrap().1.contains("a message before it"));
         peers::deliver(&d);
-        assert_eq!(queue(&d), (vec!["second".to_string(), "third".to_string()], 0));
+        assert_eq!(queue(&d), (vec!["second".to_string(), "third".to_string()], 1));
         // Its turn on the first, over: the second goes, and only it.
         turn(&d);
         wait("idle", &|| idle(&d, &s));
         peers::deliver(&d);
-        assert_eq!(queue(&d), (vec!["third".to_string()], 1));
+        assert_eq!(queue(&d), (vec!["third".to_string()], 2));
         peers::deliver(&d);
-        assert_eq!(queue(&d).1, 1, "the third waits for the second to be taken");
+        assert_eq!(queue(&d).1, 2, "the third waits for the second to be taken");
 
         // Mid-turn: the agent's refused, the user's waits for it.
         d.proxy.stats.report(&id, Activity::Working);
@@ -6187,7 +6120,7 @@ while (sysread(STDIN, my $c, 1)) {
         shift_tab_to(&s, "ask");
         assert!(agent(&d).contains("working"));
         peers::deliver(&d);
-        assert_eq!(queue(&d).1, 1);
+        assert_eq!(queue(&d).1, 2);
         d.proxy.stats.end_turn(&id);
         wait("idle", &|| idle(&d, &s));
 
@@ -6196,33 +6129,33 @@ while (sysread(STDIN, my $c, 1)) {
         s.poke();
         assert!(agent(&d).contains("typing"));
         peers::deliver(&d);
-        assert_eq!(queue(&d).1, 1);
+        assert_eq!(queue(&d).1, 2);
         s.attached.fetch_sub(1, Ordering::Relaxed);
         peers::keys(&d, &s, b"please delete the old");
         let refused = agent(&d);
         assert!(refused.ends_with("has unsent text at the Mac; message it once that's sent"), "a refusal, not a queue: {refused}");
         peers::deliver(&d);
-        assert_eq!(queue(&d).1, 1, "not joined to the draft");
+        assert_eq!(queue(&d).1, 2, "not joined to the draft");
         // Sent (its Enter): that turn, then the third.
         peers::keys(&d, &s, b"\r");
         turn(&d);
         wait("idle", &|| idle(&d, &s));
         peers::deliver(&d);
-        assert_eq!(queue(&d), (vec![], 2));
+        assert_eq!(queue(&d), (vec![], 3));
 
         // Queued ones outlive dinod; cancelled, they're gone.
         turn(&d);
         d.proxy.stats.report(&id, Activity::Working);
-        assert_eq!(user(&d, "fourth").unwrap().0.n, 3);
+        assert_eq!(user(&d, "fourth").unwrap().0.n, 4);
         assert_eq!(restarted(&d).queues.lock().unwrap().get(&id).map(|q| q.items.len()), Some(1));
-        assert_eq!(peers::cancel(&d, &id), (1, 3));
-        assert_eq!(queue(&d), (vec![], 2));
+        assert_eq!(peers::cancel(&d, &id), (1, 4));
+        assert_eq!(queue(&d), (vec![], 3));
         // Dropped when it ends; a dropped one's number isn't used again.
-        assert_eq!(user(&d, "fifth").unwrap().0.n, 4);
+        assert_eq!(user(&d, "fifth").unwrap().0.n, 5);
         s.pane.kill();
         wait("it exited", &|| s.pane.is_exited());
         peers::deliver(&d);
-        assert_eq!(queue(&d), (vec![], 2));
+        assert_eq!(queue(&d), (vec![], 3));
         assert!(peers::user_message(&d, &id, "sixth", None).unwrap_err().to_string().contains("exited"));
 
         let sh = spawn(&d, Launch::new("shell", vec![], None)).unwrap();
@@ -6657,10 +6590,7 @@ while (1) {
         };
         let typed = || std::fs::read_to_string(&got).unwrap_or_default();
         wait("its question", &|| asking(&d, &s).as_deref() == Some("Let Claude use your browser?"));
-        // Its SessionStart says it's between turns: the question still stands.
         d.proxy.stats.reports_turns(&id);
-        d.proxy.stats.report(&id, Activity::Done);
-        assert_eq!(asking(&d, &s).as_deref(), Some("Let Claude use your browser?"));
         let (_, why) = peers::user_message(&d, &id, "hello", None).unwrap().expect("queued, not typed in");
         assert!(why.contains("waiting on you at the Mac"), "{why}");
 
@@ -7177,10 +7107,12 @@ while (1) {
         // Cut short by dinod stopping: the next one doesn't start it again, which could only fail
         // without its prompt. It's there, ended and listed, and opens on its conversation.
         std::fs::write(&program, script.replace("DIR", &dir.display().to_string()).replace("exit $(cat", "exec sleep 600 $(cat")).unwrap();
+        let before = starts().len();
         let id = spawn(&d, Launch::new("claude", vec!["-p".into(), "Fix it".into(), "--disallowed-tools".into(), "Bash(rm:*)".into(), "WebFetch".into()], Some(dir.display().to_string()))).unwrap();
         let s = session(&d, &id);
         let c = s.agent_session.lock().unwrap().clone().unwrap();
         std::fs::write(test_home().join(format!("projects/reopened/{c}.jsonl")), "{}\n").unwrap();
+        wait_for("it to start", || starts().len() > before);
         assert_eq!(listed(&d, &id), Some(true), "while it runs");
         let saved = snapshot(&d, &s);
         s.pane.kill();
@@ -7423,7 +7355,8 @@ while (1) {
         for (busy, what) in [("sleep 30", "a command"), ("read line", "the shell reading a line")] {
             wait_for("the prompt", || s.pane.reads_keys());
             s.pane.write(format!("{busy}\r").into_bytes());
-            wait_for(what, || !s.pane.reads_keys());
+            // In front, not on its way there, when the ⌃C would miss it.
+            wait_for(what, || !s.pane.reads_keys() && (busy == "read line" || s.pane.foreground() != s.pane.pid()));
             let answer = send("\x1b[105;9u");
             assert!(matches!(&answer, Response::Error { message } if message.contains("prompt")), "{what}: {answer:?}");
             s.pane.write(b"\x03".to_vec());
@@ -8454,9 +8387,10 @@ while (1) {
         s.pane.write(format!("PATH='{}':\"$PATH\"; export PATH\r", dir.join("bin").display()).into_bytes());
         wait_for("its prompt", || drawn() > 1);
         // Its shell hasn't said how the last one ended: waited for, then left, saying so.
+        *s.was.lock().unwrap() = Some(a_view());
         let gone = |ago: u64| {
             let at = Instant::now() - std::time::Duration::from_secs(ago);
-            *s.back.lock().unwrap() = Some(typed::Back { agent: a_view(), prompts: drawn(), at, ran: Some(std::time::Duration::from_secs(60)), died: None, cut: false, typed: false });
+            *s.back.lock().unwrap() = Some(typed::Back { prompts: drawn(), at, ran: Some(std::time::Duration::from_secs(60)), died: None, cut: false, typed: false });
             killed::in_shell(&d, &s);
             s.back.lock().unwrap().is_some()
         };
@@ -8518,24 +8452,30 @@ while (1) {
         let claude = LauncherInfo { agent_id: "claude".into(), short: "claude".into(), label: "Claude Code".into(), program: program.display().to_string(), ..shell() };
         let d = test_daemon(vec![claude]);
         let asks = || Activity::NeedsPermission("Run: ls?".into());
-        for (what, doing, answered, told) in
-            [("at work", Activity::Working, false, true), ("at rest", Activity::Done, false, false), ("asking", asks(), false, false), ("answered", asks(), true, true)]
-        {
+        // What its hooks said last, what its own record says, and whether that was looked at.
+        for (what, doing, status, looked, told) in [
+            ("at work", Activity::Working, "busy", true, true),
+            ("a turn just begun", Activity::Working, "busy", false, true),
+            ("at rest", Activity::Done, "idle", true, false),
+            ("stopped with Esc", Activity::Working, "idle", true, false),
+            ("asking", asks(), "waiting", true, false),
+            ("answered", asks(), "busy", true, true),
+        ] {
             let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
             let pid = session(&d, &id).pane.pid().unwrap();
-            d.proxy.stats.reports_turns(&id);
             d.proxy.stats.report(&id, doing);
+            d.proxy.stats.reports_turns(&id);
             let file = dino_core::claude_config::home().join(format!("sessions/{pid}.json"));
-            if answered {
-                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                std::fs::write(&file, format!(r#"{{"pid":{pid},"sessionId":"killed","status":"busy"}}"#)).unwrap();
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, format!(r#"{{"pid":{pid},"sessionId":"killed","status":"{status}"}}"#)).unwrap();
+            if looked {
+                killed::watch(&d, false);
             }
-            killed::watch(&d);
             let _ = std::fs::remove_file(&file);
             // SAFETY: a plain kill of the stand-in this test started.
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
             wait_for("it back", || {
-                killed::watch(&d);
+                killed::watch(&d, false);
                 session(&d, &id).pane.pid().is_some_and(|p| p != pid)
             });
             let queued = d.queues.lock().unwrap().get(&id).and_then(|q| q.items.front().map(|m| (m.n, m.text.clone())));
@@ -8712,9 +8652,8 @@ while (1) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A question answered without a hook: once its dialog has been on the screen and is gone, the
-    /// agent still drawing means it went on (an approved tool runs), the screen quiet that it
-    /// stopped (Esc). A dialog still up keeps it a question, however long.
+    /// A dialog answered by typing is told by its screen alone: over once it's gone, and stays so for a
+    /// moment. The same words asked again are another question.
     #[test]
     fn an_answered_question_ends() {
         use std::time::Duration;
@@ -8729,27 +8668,20 @@ while (1) {
             s.pane.write(b"clear; printf 'Do you want to proceed?\\n  Esc to \\143ancel\\n'\r".to_vec());
             wait_for("the dialog", || s.pane.text(0).contains("Esc to cancel"));
         };
-        dialog(&s);
-        // First sight: noted, never over at once.
-        assert_eq!(question_answered(&s, "claude", "Run: ls?", 1, true), Answer::Waiting);
-        s.pane.write(b"printf ''\r".to_vec());
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(question_answered(&s, "claude", "Run: ls?", 1, true), Answer::Waiting, "the dialog is still up");
-        // Approved: the dialog goes and the agent keeps drawing.
-        s.pane.write(b"clear; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do printf .; sleep 0.1; done\r".to_vec());
-        wait_for("the dialog to go", || !s.pane.text(0).contains("Esc to cancel"));
-        assert_eq!(question_answered(&s, "claude", "Run: ls?", 1, false), Answer::Waiting, "just gone");
-        // Once something is drawn a moment after: as late as a busy Mac has it, asked again as dinod does.
-        wait_for("it approved", || question_answered(&s, "claude", "Run: ls?", 1, false) == Answer::Approved);
-        std::thread::sleep(Duration::from_millis(1200));
-        // The same words asked again are another question; Esc'd, it goes quiet.
-        dialog(&s);
-        assert_eq!(question_answered(&s, "claude", "Run: ls?", 2, false), Answer::Waiting);
-        assert_eq!(question_answered(&s, "claude", "Run: ls?", 2, false), Answer::Waiting);
-        s.pane.write(b"clear\r".to_vec());
-        wait_for("the dialog to go", || !s.pane.text(0).contains("Esc to cancel"));
-        assert_eq!(question_answered(&s, "claude", "Run: ls?", 2, false), Answer::Waiting, "still drawing");
-        assert_eq!(question_answered(&s, "claude", "Run: ls?", 2, true), Answer::Dismissed);
+        let over = |nth| question_answered(&s, "claude", "Run: ls?", nth);
+        for nth in [1, 2] {
+            dialog(&s);
+            assert!(!over(nth) && !over(nth), "it's up: {nth}");
+            // Drawn again, as an agent does its screen: not answered for being gone a moment.
+            s.pane.write(b"clear\r".to_vec());
+            wait_for("the dialog to go", || !s.pane.text(0).contains("Esc to cancel"));
+            assert!(!over(nth), "just gone: {nth}");
+            dialog(&s);
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(!over(nth), "there again: {nth}");
+            s.pane.write(b"clear\r".to_vec());
+            wait_for("it answered", || over(nth));
+        }
         kill(&d, &id);
         let _ = std::fs::remove_dir_all(&home);
     }

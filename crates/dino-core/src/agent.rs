@@ -111,6 +111,10 @@ pub enum Says {
     Rests,
 }
 
+/// What stands for settings given on Claude's command line itself (see `portable_flags`): it can't be
+/// started again as it was.
+pub const SETTINGS_IN_PLACE: &str = "(settings given in place)";
+
 pub trait Agent: Sync {
     /// The launcher's agent id: "claude", "codex", "qwen".
     fn id(&self) -> &'static str;
@@ -826,9 +830,10 @@ mod tests {
         let a = |v: &[&str]| strings(v);
         let claude = agent("claude").unwrap();
         let agents = a(&["agents", "--permission-mode", "bypassPermissions"]);
-        assert_eq!(claude.view(&a(&["--settings", "/run/53/claude-hooks.json", "agents", "--permission-mode", "bypassPermissions"])), Some(agents.clone()));
+        let hooks = crate::config_dir().join("run/53/claude-hooks.json").display().to_string();
+        assert_eq!(claude.view(&a(&["--settings", &hooks, "agents", "--permission-mode", "bypassPermissions"])), Some(agents.clone()));
         assert_eq!(claude.view(&agents), Some(agents), "what's kept reads as the same view");
-        assert_eq!(claude.view(&a(&["--model", "opus", "attach", "79c1e57a", "--settings=/x"])), Some(a(&["--model", "opus", "attach", "79c1e57a"])));
+        assert_eq!(claude.view(&a(&["--model", "opus", "attach", "79c1e57a", "--settings=/x"])), Some(a(&["--model", "opus", "attach", "79c1e57a", "--settings", "/x"])));
         for not in [&["--permission-mode", "bypassPermissions"][..], &["fix it"], &["agents", "--json"], &["attach"], &["mcp", "list"], &["--resume", "x"], &["--unknown", "agents"], &[]] {
             assert_eq!(claude.view(&a(not)), None, "{not:?}");
         }

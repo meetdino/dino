@@ -168,12 +168,10 @@ fn track(d: &Daemon, s: &Session, claimed: &[String]) -> Option<(Option<String>,
         r.approval = false;
     } else if r.approval
         && let Some(what) = r.needs.clone()
+        && super::question_answered(s, "codex", &what, r.notices)
     {
-        let quiet = s.last_write.lock().unwrap().is_none_or(|t| t.elapsed() > super::TURN_OVER_QUIET);
-        if super::question_answered(s, "codex", &what, r.notices, quiet) != super::Answer::Waiting {
-            r.needs = None;
-            r.approval = false;
-        }
+        r.needs = None;
+        r.approval = false;
     }
     let now = match (&r.needs, r.turn) {
         (Some(what), _) => Activity::NeedsPermission(what.clone()),

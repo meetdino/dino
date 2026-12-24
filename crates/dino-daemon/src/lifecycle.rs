@@ -172,7 +172,7 @@ fn unarchive(d: &Daemon, id: &str) -> anyhow::Result<String> {
     let a = d.archived.lock().unwrap().iter().find(|a| a.saved.id == id).cloned().ok_or_else(|| anyhow::anyhow!("nothing archived as {id}"))?;
     // Its conversation is a session's again (continued since): that one, not a second.
     let conversation = a.saved.agent_session.as_deref().or_else(|| a.saved.typed.as_ref()?.conversation.as_deref());
-    if let Some(h) = conversation.and_then(|c| super::holder(d, c)) {
+    if let Some(h) = conversation.and_then(|c| super::holder(d, c, false)) {
         if h.pane.is_exited() {
             super::start_again(d, &h)?;
         }

@@ -23,7 +23,7 @@ private func archived(_ id: String, _ name: String, conversation: String) -> Arc
 /// was said in them.
 final class SessionSearchTests: XCTestCase {
     private let sessions = [
-        session("s1", "Fleet rewrite", conversation: "c1"),
+        session("s1", "Harbor rewrite", conversation: "c1"),
         session("s2", "Docs", conversation: "c2", cwd: "/code/handbook"),
         session("s3", "zsh", agent: "shell"),
         session("s4", "zsh", agent: "shell"),
@@ -36,12 +36,12 @@ final class SessionSearchTests: XCTestCase {
     }
 
     func testDinosOwnAreListedByWhatTheyreCalled() {
-        let found = ours("FLEET")
+        let found = ours("HARBOR")
         XCTAssertEqual(found.map(\.ours), ["s1"])
-        XCTAssertEqual(found[0], FoundSession(source: "dino", agent: "claude", session_id: "c1", title: "Fleet rewrite", cwd: "/code/acme-api", updated_at: 0, args: [], ours: "s1"))
+        XCTAssertEqual(found[0], FoundSession(source: "dino", agent: "claude", session_id: "c1", title: "Harbor rewrite", cwd: "/code/acme-api", updated_at: 0, args: [], ours: "s1"))
         // Every word, wherever it is: one in the name, one in the folder.
-        XCTAssertEqual(ours("api fleet").map(\.ours), ["s1"])
-        XCTAssertEqual(ours("handbook fleet").map(\.ours), [])
+        XCTAssertEqual(ours("api harbor").map(\.ours), ["s1"])
+        XCTAssertEqual(ours("handbook harbor").map(\.ours), [])
         // Archived ones after the sessions, as what they are.
         XCTAssertEqual(ours("code").map(\.source), ["dino", "dino", "dino", "dino", "archived"])
         XCTAssertEqual(ours("login").map(\.ours), ["a1"])
@@ -62,8 +62,8 @@ final class SessionSearchTests: XCTestCase {
 
     func testWordsAreLookedForInAnyCaseAndOrder() {
         XCTAssertEqual(ContinueSheet.words("  Fable   LIMIT\t"), ["fable", "limit"])
-        XCTAssertTrue(ContinueSheet.has(["api", "fleet"], in: ["Fleet rewrite", "/code/acme-api"]))
-        XCTAssertFalse(ContinueSheet.has(["api", "heron"], in: ["Fleet rewrite", "/code/acme-api"]))
+        XCTAssertTrue(ContinueSheet.has(["api", "harbor"], in: ["Harbor rewrite", "/code/acme-api"]))
+        XCTAssertFalse(ContinueSheet.has(["api", "heron"], in: ["Harbor rewrite", "/code/acme-api"]))
         XCTAssertTrue(ContinueSheet.has([], in: []))
     }
 

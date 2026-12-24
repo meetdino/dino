@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use dino_core::agent::{Agent, agent};
+use dino_core::agent::{Agent, SETTINGS_IN_PLACE, agent};
 use dino_core::controls::{self, Controls};
 use dino_core::found::{self, FoundSession};
 use dino_core::settings::Settings;
@@ -49,10 +49,10 @@ pub(crate) struct Typed {
 }
 
 /// An agent that was typed into a shell and has gone, until it's there again or the shell is a plain
-/// one: first its shell says how it ended, then, having died or being asked for, its command is typed.
+/// one (which it is: `Session::was`): first its shell says how it ended, then, having died or being
+/// asked for, its command is typed.
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Back {
-    pub agent: Typed,
     /// How many prompts the shell had drawn as it went, or was asked for: at the next one its shell
     /// says how it ended, and its command is typed.
     pub prompts: u64,
@@ -88,7 +88,14 @@ impl Session {
 
     /// The agent on its way back to this shell.
     fn coming(&self) -> Option<Typed> {
-        self.back.lock().unwrap().as_ref().filter(|b| b.ran.is_none()).map(|b| b.agent.clone())
+        let coming = self.back.lock().unwrap().as_ref().is_some_and(|b| b.ran.is_none());
+        self.was.lock().unwrap().clone().filter(|_| coming)
+    }
+
+    /// The same, or gone a moment ago, its shell still to say how.
+    pub(crate) fn leaving(&self) -> Option<Typed> {
+        self.back.lock().unwrap().as_ref()?;
+        self.was.lock().unwrap().clone()
     }
 
     /// The agent this session runs: its own, or the one typed into it.
@@ -113,6 +120,12 @@ impl Session {
             // SAFETY: a plain signal, to the shell's own process group.
             unsafe { libc::kill(-(pid as i32), libc::SIGINT) };
         }
+    }
+
+    /// Its agent keeps a record of what it does (Claude's session file), and hasn't one: it's
+    /// starting, or on its way out.
+    pub(crate) fn no_word(&self) -> bool {
+        self.host.is_none() && self.adapter().zip(self.agent_pid()).is_some_and(|(a, pid)| a.starting(pid))
     }
 
     /// The arguments its agent was started with: dino's, or the flags typed with it.
@@ -219,7 +232,7 @@ pub(crate) fn command_line(d: &Daemon, t: &Typed) -> Option<String> {
     if let Some(view) = a.view(&t.args) {
         return Some(line(view));
     }
-    if lost(t) {
+    if lost(t) || t.args.iter().any(|a| a == SETTINGS_IN_PLACE) {
         return None;
     }
     let args = a.launch_prompt(&t.args).map_or_else(|| t.args.clone(), |(rest, _)| rest);
@@ -234,18 +247,17 @@ pub(crate) fn command_line(d: &Daemon, t: &Typed) -> Option<String> {
 /// One that's `lost` isn't: said in its terminal.
 pub(crate) fn bring_back(d: &Daemon, s: &Session, t: Typed, prompts: u64, died: Option<(String, bool)>) {
     if command_line(d, &t).is_none() {
-        say(s, &format!("{} was running here; dino didn't start it again: it found no conversation of its to resume", t.agent));
-        eprintln!("{} dinod: session {}: {} isn't started again in its shell: dino found no conversation of its to resume", super::stamp(), s.id, t.agent);
-        return;
+        let why = if lost(&t) { "it found no conversation of its to resume" } else { "its settings were on its command line, which dino doesn't keep: they may hold keys" };
+        eprintln!("{} dinod: session {}: {} isn't started again in its shell: {why}", super::stamp(), s.id, t.agent);
+        return killed::gone_for_good(d, s, &t.agent, format!("was running here; dino didn't start it again: {why}"));
     }
     if let Some((_, dir)) = t.config.as_ref().filter(|(k, _)| k == "CLAUDE_CONFIG_DIR") {
         dino_core::claude_config::note(std::path::Path::new(dir));
     }
     *s.agent_session.lock().unwrap() = t.conversation.clone();
-    *s.was.lock().unwrap() = Some(t.clone());
+    *s.was.lock().unwrap() = Some(t);
     let (died, cut) = died.unzip();
-    *s.back.lock().unwrap() = Some(Back { agent: t, prompts, at: Instant::now(), ran: None, died, cut: cut == Some(true), typed: false });
-    *s.left.lock().unwrap() = None;
+    *s.back.lock().unwrap() = Some(Back { prompts, at: Instant::now(), ran: None, died, cut: cut == Some(true), typed: false });
     save(d);
 }
 
@@ -262,7 +274,7 @@ pub(crate) fn marks(d: &Daemon, s: &Session) -> bool {
 pub(crate) fn watch(d: &Daemon) {
     let shells: Vec<Arc<Session>> = d.sessions.lock().unwrap().iter().filter(|s| s.coming().is_some()).cloned().collect();
     for s in shells {
-        let Some(b) = s.back.lock().unwrap().clone() else { continue };
+        let (Some(t), Some(b)) = (s.coming(), s.back.lock().unwrap().clone()) else { continue };
         let drawn = s.pane.shared.prompts.load(Ordering::Relaxed);
         let quiet = |ms| s.last_write.lock().unwrap().is_none_or(|t| t.elapsed() > Duration::from_millis(ms));
         let in_front = s.pane.foreground().is_none_or(|fg| Some(fg) == s.pane.pid());
@@ -271,30 +283,25 @@ pub(crate) fn watch(d: &Daemon) {
         let user = *s.typed.lock().unwrap();
         let over = if b.typed { next } else { user.is_some_and(|t| t > b.at) };
         if over || s.pane.is_exited() {
-            // Its command ran, and it isn't there.
+            let how = b.died.map(|how| how + "; ").unwrap_or_default();
             if b.typed && !s.pane.is_exited() {
-                let how = b.died.map(|how| how + "; ").unwrap_or_default();
-                killed::stays_gone(d, &s, &b.agent.agent, format!("{how}its command didn't start it again: see its shell, then choose Resume Agent"));
+                killed::gone_for_good(d, &s, &t.agent, format!("{how}its command didn't start it again: see its shell, then choose Resume Agent"));
             }
             *s.back.lock().unwrap() = None;
             left(d, &s);
             super::bump(d);
             continue;
         }
-        if !b.typed && !next && in_front && b.at.elapsed() > Duration::from_secs(10) && s.left.lock().unwrap().is_none() {
-            let line = command_line(d, &b.agent).unwrap_or_default();
-            killed::stays_gone(d, &s, &b.agent.agent, format!("waits for its shell, which draws no new prompt: type {line} there"));
-        }
         // Not as dinod ends: the next one types it then (see `handover`).
         let Ok(_on) = super::handover::ENDING.try_lock() else { return };
         if !next || STOPPING.load(Ordering::SeqCst) || (b.died.is_some() && b.at.elapsed() < killed::WAIT) {
             continue;
         }
-        let there = b.agent.conversation.as_deref().and_then(|c| runner::elsewhere(d, &b.agent.agent, c, &s.id));
-        let Some(line) = command_line(d, &b.agent).filter(|_| there.is_none()) else { continue };
-        eprintln!("{} dinod: session {}: {} starts again in its shell: {line}", super::stamp(), s.id, b.agent.agent);
+        let there = t.conversation.as_deref().and_then(|c| runner::elsewhere(d, &t.agent, c, &s.id));
+        let Some(line) = command_line(d, &t).filter(|_| there.is_none()) else { continue };
+        eprintln!("{} dinod: session {}: {} starts again in its shell", super::stamp(), s.id, t.agent);
         if let Some(how) = &b.died {
-            say(&s, &format!("{} {how}; starting it again", b.agent.agent));
+            say(&s, &format!("{} {how}; starting it again", t.agent));
         }
         *s.back.lock().unwrap() = Some(Back { prompts: drawn, typed: true, ..b });
         // What was typed there as it died, before dino saw that, isn't part of it (Ctrl-U).
@@ -326,11 +333,6 @@ pub(crate) fn reads(s: &Session) -> bool {
     };
     let alive = |pid: u32| dino_core::procinfo::process(pid).is_some_and(|p| dino_core::procinfo::alive(pid, p.started_us));
     fg.is_some() && s.pane.foreground() == fg && pid.is_some_and(alive)
-}
-
-/// The agent typed into shell `s` has gone, and dinod hasn't taken note of that yet.
-pub(crate) fn just_gone(s: &Session) -> bool {
-    s.agent_id == "shell" && s.agent_pid().is_some() && !reads(s)
 }
 
 /// What to say of agent `t` of shell `s` when it's there still, though not in front (Ctrl-Z, or a

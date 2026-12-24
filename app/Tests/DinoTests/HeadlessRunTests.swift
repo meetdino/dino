@@ -29,14 +29,14 @@ final class HeadlessRunTests: XCTestCase {
         return try! JSONDecoder().decode(ArchivedInfo.self, from: JSONSerialization.data(withJSONObject: json))
     }
 
-    private var fleet: SessionInfo { session("a1", "Fleet rewrite", ["activity": "working"]) }
+    private var harbor: SessionInfo { session("a1", "Harbor rewrite", ["activity": "working"]) }
     private var docs: SessionInfo { session("a2", "Docs", ["activity": "done"]) }
     /// The one that wrote last, which a fallback would pick first.
     private var run: SessionInfo { session("run", "lin-rea-1", ["headless": true, "activity": "working", "output_ms_ago": 0]) }
 
     func testNotInTheSidebarNorCycledTo() {
         let model = DinoModel()
-        model.sessions = [fleet, run, docs]
+        model.sessions = [harbor, run, docs]
         XCTAssertEqual(model.sidebarSessions.map(\.id), ["a1", "a2"])
         XCTAssertEqual(model.sidebarOrder, ["a1", "a2"])
         model.selected = "a1"
@@ -87,14 +87,14 @@ final class HeadlessRunTests: XCTestCase {
     func testNothingIsSaidWhenItFinishes() {
         let model = DinoModel()
         let said = notified {
-            model.apply([fleet, run], [])
+            model.apply([harbor, run], [])
             model.select("a1")
-            model.apply([fleet, session("run", "lin-rea-1", ["headless": true, "activity": "done"])], [])
+            model.apply([harbor, session("run", "lin-rea-1", ["headless": true, "activity": "done"])], [])
         }
         XCTAssertEqual(said, [])
         model.jumpToAttention()
         XCTAssertEqual(model.selected, "a1")
-        XCTAssertEqual(notified { model.apply([session("a1", "Fleet rewrite", ["activity": "done"]), run], []) }, ["Fleet rewrite finished → a1"])
+        XCTAssertEqual(notified { model.apply([session("a1", "Harbor rewrite", ["activity": "done"]), run], []) }, ["Harbor rewrite finished → a1"])
     }
 
     /// One that needs you is said, and both its notification and Jump to Attention show it: its
@@ -158,7 +158,7 @@ final class HeadlessRunTests: XCTestCase {
             Worktree(path: tree, branch: "worktree-lin-rea-1", dino: false, madeBy: "claude", users: ["claude"], inUse: true),
         ])]
         model.archived = [archived("r1", "lin-rea-2", ["headless": true]), archived("k1", "Old login work")]
-        model.sessions = [fleet, session("run", "lin-rea-1", ["headless": true, "activity": "working", "cwd": tree]), docs]
+        model.sessions = [harbor, session("run", "lin-rea-1", ["headless": true, "activity": "working", "cwd": tree]), docs]
         model.notePolled(sessions: true, schedule: true, tree: true, elsewhere: true)
         let w = OffscreenWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 420), styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false

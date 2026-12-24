@@ -2,9 +2,6 @@
 //! text and the state dinod reports. Output arrives from a local PTY or is fed in; input goes out
 //! to the PTY.
 
-#[cfg(test)]
-include!("../../../scripts/test_home.rs");
-
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -1469,6 +1466,8 @@ fn sgr_color(c: AColor, base: u8, bright: u8, ext: u8) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    include!("../../../scripts/test_home.rs");
+
     use super::*;
 
     #[test]

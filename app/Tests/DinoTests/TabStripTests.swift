@@ -19,7 +19,7 @@ private let shells = [
     session("sh2", "zsh", agent: "shell", cwd: "/code/handbook"),
 ]
 private let agents = [
-    session("a1", "Fleet rewrite", agent: "claude", ["tasks": ["todos": [], "subagents": [["id": "t1", "running": true, "started": 0]], "background": []]]),
+    session("a1", "Harbor rewrite", agent: "claude", ["tasks": ["todos": [], "subagents": [["id": "t1", "running": true, "started": 0]], "background": []]]),
     session("a2", "Docs", agent: "codex", cwd: "/code/handbook"),
     session("a3", "Fix CI", agent: "claude", ["fallback": [
         "provider": "plan-zai", "name": "Z.ai", "model": "glm-5", "from": "Claude", "reason": "limit",

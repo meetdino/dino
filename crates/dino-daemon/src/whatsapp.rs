@@ -25,6 +25,12 @@ pub(crate) static PID: AtomicI32 = AtomicI32::new(0);
 static KEPT: Mutex<Kept> =
     Mutex::new(Kept { pid: None, since: None, stopping: false, ended: None, backoff: FIRST, next: None, held: None, frozen: false, build: None, stale: false, quiet_since: None });
 
+/// The bot runs, and has for long enough to have seen what's queued; or none is to.
+pub(crate) fn listens() -> bool {
+    let k = KEPT.lock().unwrap();
+    !wa::wanted(&wa::dir()) || k.pid.is_some() && k.since.and_then(|t| t.elapsed().ok()).is_some_and(|t| t > Duration::from_secs(5))
+}
+
 /// Whether WhatsApp's receiver is working on something (see `keep`).
 static BUSY: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = std::sync::OnceLock::new();
 

@@ -8,9 +8,6 @@
 //! through Sign in with ChatGPT (see `siwc`), `local/<runtime>` a model server on this Mac (see `local`),
 //! `plan/<id>` a coding plan with the key the user pasted (see `plan`).
 
-#[cfg(test)]
-include!("../../../scripts/test_home.rs");
-
 pub mod accounts;
 mod catalog;
 pub mod codex;
@@ -139,10 +136,6 @@ pub struct SessionStats {
     pub asking: Option<String>,
     /// Its turn began with dino telling it to go on (`GO_ON`).
     pub told: bool,
-    /// When a model call it dropped was taken for the user's Esc, and its turn for over: its agent
-    /// being killed looks the same.
-    #[serde(skip)]
-    pub hung_up: Option<Instant>,
     pub requests: u64,
     pub in_flight: u32,
     pub errors: u64,
@@ -255,6 +248,7 @@ impl SessionStats {
         }
         match event {
             "UserPromptSubmit" => {
+                self.turns += 1;
                 self.last_error = None;
                 self.told = v["prompt"].as_str().is_some_and(|p| p.trim_start().starts_with(GO_ON));
             }
@@ -494,28 +488,19 @@ impl Stats {
         });
     }
 
-    /// The question `asked` was answered or dismissed although no hook said so (Esc on a permission
-    /// prompt fires none): the turn is over. A newer question since is left alone.
-    pub fn end_question(&self, id: &str, asked: &str) {
-        self.update(id, |s| {
-            if matches!(&s.activity, Some(Activity::NeedsPermission(m)) if m == asked) {
-                s.activity = Some(Activity::Done);
-            }
-        });
-    }
-    /// Session `id`'s agent asks nothing now, as its own record says.
-    pub fn answered(&self, id: &str) {
-        self.update(id, |s| s.asking = None);
-    }
-
-    /// The question `asked` was answered and the agent went on (an approved tool runs), although
-    /// no hook said so: it's working. A newer question since is left alone.
-    pub fn question_answered(&self, id: &str, asked: &str) {
+    /// The question `asked` is over although no hook said so (an approved tool runs, Esc fires none):
+    /// its agent goes on. A newer question since is left alone.
+    pub fn question_over(&self, id: &str, asked: &str) {
         self.update(id, |s| {
             if matches!(&s.activity, Some(Activity::NeedsPermission(m)) if m == asked) {
                 s.activity = Some(Activity::Working);
             }
         });
+    }
+
+    /// Session `id`'s agent asks nothing now, as its own record says.
+    pub fn answered(&self, id: &str) {
+        self.update(id, |s| s.asking = None);
     }
 
     /// Where the agent's turn is, as its own record says (Codex's rollout and notices): what the
@@ -723,7 +708,8 @@ impl Stats {
         let s = sessions.entry(id.to_string()).or_default();
         let going = matches!(s.activity, Some(Activity::Working | Activity::NeedsPermission(_)));
         f(s);
-        if !going && s.activity == Some(Activity::Working) {
+        // (One that reports its turns says when each begins, see `turn_hook`.)
+        if !going && s.activity == Some(Activity::Working) && (s.tracked || !s.hooked) {
             s.turns += 1;
         }
     }
@@ -2234,12 +2220,6 @@ impl Drop for Tap {
                     s.context.insert(model, u.total_input());
                 }
             }
-            // The agent hung up mid-answer with nothing else in flight: the user interrupted the
-            // turn (Esc). Claude Code fires no hook for that, so the turn would look busy forever.
-            if aborted && s.in_flight <= 1 && s.activity == Some(Activity::Working) {
-                s.activity = Some(Activity::Done);
-                s.hung_up = Some(Instant::now());
-            }
         });
     }
 }
@@ -2777,6 +2757,8 @@ pub(crate) fn error_message(body: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    include!("../../../scripts/test_home.rs");
+
     use super::*;
 
     #[test]

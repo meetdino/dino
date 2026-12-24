@@ -965,7 +965,7 @@ fn session_done(d: &Daemon, id: &str, baseline: u64, live: &Live) -> Option<bool
     if !finished(d, &s) {
         return None;
     }
-    let st = d.proxy.stats.session(id);
+    let st = crate::stats(d, &s);
     let ok = st.last_error.is_none() && st.limit_error.is_none();
     // A new session's first turn may end without a call through dino (an agent that reports its
     // turns); a session continued has to call its model again, or its last turn's Done counts.

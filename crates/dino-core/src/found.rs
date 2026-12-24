@@ -581,7 +581,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let f = found.expect("the stand-in is found");
         assert_eq!((f.agent.as_str(), f.session_id.as_str()), ("claude", ""));
-        assert_eq!(f.args, ["attach", "79c1e57a"]);
+        assert_eq!(f.args, ["attach", "79c1e57a", "--settings", "/x"]);
     }
 
     /// Claude Code told to resume a session that runs in the background shows it as `attach` does,
@@ -668,10 +668,17 @@ mod tests {
 
     #[test]
     fn keeps_permission_and_model_flags_drops_session_flags() {
-        let args: Vec<String> = ["--dangerously-skip-permissions", "--resume", "--model", "opus", "--settings", "{}", "-c"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["--dangerously-skip-permissions", "--resume", "--model", "opus", "-c"].iter().map(|s| s.to_string()).collect();
         let claude = crate::agent::agent("claude").unwrap();
         assert_eq!(claude.portable_flags(&args), ["--dangerously-skip-permissions", "--model", "opus"]);
         let args: Vec<String> = ["--resume", "abc-123", "--permission-mode", "plan"].iter().map(|s| s.to_string()).collect();
         assert_eq!(claude.portable_flags(&args), ["--permission-mode", "plan"]);
+        // A settings file of the user's stays, for the rules in it; dino's doesn't, nor what's in
+        // settings given in place, which may be a key.
+        let settings = |v: &str| claude.portable_flags(&["--settings".into(), v.into(), "--model".into(), "opus".into()]);
+        assert_eq!(settings("/me/rules.json"), ["--settings", "/me/rules.json", "--model", "opus"]);
+        assert_eq!(settings(&crate::config_dir().join("run/3/claude-hooks.json").display().to_string()), ["--model", "opus"]);
+        assert_eq!(settings(r#"{"env":{"KEY":"x"}}"#), ["--settings", crate::agent::SETTINGS_IN_PLACE, "--model", "opus"]);
+        assert_eq!(claude.portable_flags(&[r#"--settings={"env":{}}"#.into()]), ["--settings", crate::agent::SETTINGS_IN_PLACE]);
     }
 }

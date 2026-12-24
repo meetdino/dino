@@ -362,8 +362,6 @@ pub(crate) struct Bot {
     /// Pings for questions that still stand, and when they may go: after `STANDS`, and `PING_GAP`
     /// after the one before.
     held: HashMap<String, Instant>,
-    /// What was said of an agent that messages wait for, by session.
-    gone: HashMap<String, String>,
     /// The receiver, by id, as dinod last said.
     receiver: Option<String>,
     /// Who last wrote to the receiver: what it queued for another session is told to them.
@@ -507,25 +505,6 @@ impl Bot {
         }
         self.seen.retain(|id, _| sessions.iter().any(|s| &s.id == id));
         self.dropped(&sessions);
-        // From a number, to it; one the receiver relayed (from it), to whoever last wrote to it.
-        let sender = |from: Option<&str>| match from? {
-            n if n.starts_with('+') => Some(Some(n.to_string())),
-            r => (self.receiver.as_deref() == Some(r)).then(|| self.asker.clone()),
-        };
-        let say = |to: Option<String>, text: String| match to {
-            Some(n) => Out::To(n, text),
-            None => Out::Ping(text),
-        };
-        // An agent typed into a shell that ended and isn't coming back by itself: its messages wait on.
-        for s in sessions.iter().filter(|s| s.agent_id == "shell" && s.inside.is_none() && !s.queued.is_empty()) {
-            let Some(what) = s.came_back.as_ref().filter(|w| self.gone.insert(s.id.clone(), w.to_string()).as_ref() != Some(w)) else { continue };
-            for q in &s.queued {
-                if let Some(to) = sender(q.from.as_deref()) {
-                    out.push(say(to, format!("This waits: {}'s agent {what}\n\n{}", shown(s), snippet(&q.text))));
-                }
-            }
-        }
-        self.gone.retain(|id, _| sessions.iter().any(|s| &s.id == id && !s.queued.is_empty()));
         let mut ids: Vec<&String> = self.queued.keys().collect();
         ids.sort();
         for id in ids {
@@ -543,14 +522,22 @@ impl Bot {
                 if sent && (mine || relayed) {
                     continue;
                 }
-                let Some(to) = sender(q.from.as_deref()) else { continue };
+                // From a number, to it; one the receiver relayed (from it), to whoever last wrote to it.
+                let to = match q.from.as_deref() {
+                    Some(n) if n.starts_with('+') => Some(n.to_string()),
+                    Some(r) if self.receiver.as_deref() == Some(r) => self.asker.clone(),
+                    _ => continue,
+                };
                 let text = match s {
                     Some(s) if s.queued_sent >= q.n => format!("Sent to {name} now ({}): {}", waited(now_ms, q.at), snippet(&q.text)),
-                    Some(s) if s.exited => format!("{name} ended, so this wasn't sent: {}", snippet(&q.text)),
-                    Some(_) => format!("This was dropped before it went to {name}: {}", snippet(&q.text)),
-                    None => format!("{name} is gone, so this wasn't sent: {}", snippet(&q.text)),
+                    // Whole, to be sent again.
+                    Some(s) => format!("Not sent, {name}'s agent being gone: it {}.\n\n{}", s.came_back.as_deref().unwrap_or("ended"), q.text),
+                    None => format!("Not sent, {name} being gone:\n\n{}", q.text),
                 };
-                out.push(say(to, text));
+                out.push(match to {
+                    Some(n) => Out::To(n, text),
+                    None => Out::Ping(text),
+                });
             }
         }
         self.cancelled.retain(|id, _| sessions.iter().any(|s| &s.id == id));
@@ -1989,7 +1976,7 @@ mod tests {
         state(&mut bot, &mut fake, t0);
         fake.sessions[0].queued.clear();
         fake.sessions[0].exited = true;
-        assert_eq!(state(&mut bot, &mut fake, t0), [Out::Ping("api ended, so this wasn't sent: \"never\"".into())]);
+        assert_eq!(state(&mut bot, &mut fake, t0), [Out::Ping("Not sent, api's agent being gone: it ended.\n\nnever".into())]);
         // Queued by someone else (another agent's client, no number): not the bot's to tell.
         fake.sessions[0].exited = false;
         fake.message("1", "x", "someone").unwrap();
@@ -1999,20 +1986,21 @@ mod tests {
     }
 
     /// A message whose agent died in its shell and isn't coming back by itself: whoever sent it hears
-    /// once that it waits, and why; and that it went, when it does.
+    /// once that it wasn't sent, and why, with the whole of it to send again.
     #[test]
-    fn a_message_that_waits_for_an_agent_that_is_gone_is_told() {
+    fn a_message_to_an_agent_that_is_gone_is_told() {
         let mut fake = Fake { sessions: vec![session("1", "shell-1", "shell", Some("working"))], ..Default::default() };
         let mut bot = Bot::default();
         let t0 = Instant::now();
-        fake.message("1", "run the tests", ME).unwrap();
+        let long = "run the tests ".repeat(20);
+        fake.message("1", &long, ME).unwrap();
         assert!(state(&mut bot, &mut fake, t0).is_empty());
         fake.sessions[0].came_back = Some("was killed by signal 9 at 16:34; its command didn't start it again: see its shell, then choose Resume Agent".into());
+        assert!(state(&mut bot, &mut fake, t0).is_empty(), "queued still");
+        fake.sessions[0].queued.clear();
         let told = state(&mut bot, &mut fake, t0);
-        assert!(matches!(told.as_slice(), [Out::To(n, t)] if n == ME && t.starts_with("This waits: shell-1's agent was killed") && t.ends_with("\"run the tests\"")), "{told:?}");
+        assert!(matches!(told.as_slice(), [Out::To(n, t)] if n == ME && t.starts_with("Not sent, shell-1's agent being gone: it was killed by signal 9") && t.ends_with(&long)), "{told:?}");
         assert!(state(&mut bot, &mut fake, t0).is_empty(), "once");
-        fake.deliver(0);
-        assert!(matches!(state(&mut bot, &mut fake, t0).as_slice(), [Out::To(_, t)] if t.starts_with("Sent to shell-1 now")));
     }
 
     #[test]

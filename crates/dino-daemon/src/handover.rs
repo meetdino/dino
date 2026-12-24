@@ -285,8 +285,7 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
     let unread_since = now_ms();
     // What's become of the agents in its shells by now, and said of it there, only this dinod knows.
     crate::watch_shells(d);
-    sessions.iter().for_each(|s| crate::killed::in_shell(d, s));
-    sessions.iter().for_each(|s| crate::killed::told_by_the_next(d, s));
+    crate::killed::watch(d, true);
     let mut terminals = vec![];
     for s in sessions.iter().chain(closed.iter().map(|c| &c.0)).filter(|s| !s.pane.is_exited()) {
         let (Some(master), Some(pid)) = (s.pane.master_fd(), s.pane.pid()) else { continue };

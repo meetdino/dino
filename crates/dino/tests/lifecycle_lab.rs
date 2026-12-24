@@ -109,6 +109,13 @@ fn answer(conn: TcpStream) -> std::io::Result<()> {
     let ask = json!({"questions": [{"question": "Which one?", "header": "Pick", "multiSelect": false, "options": [{"label": "Red", "description": "r"}, {"label": "Blue", "description": "b"}]}]});
     let (block, stop) = match sleep {
         _ if !side && words == "ASK" => (json!({"type": "tool_use", "id": uid("toolu"), "name": "AskUserQuestion", "input": ask}), "tool_use"),
+        _ if !side && words == "BACKGROUND AGENT" => (
+            json!({"type": "tool_use", "id": uid("toolu"), "name": "Agent", "input": {"description": "lab agent", "prompt": "THINK 8", "subagent_type": "general-purpose", "run_in_background": true}}),
+            "tool_use",
+        ),
+        _ if !side && words == "BACKGROUND COMMAND" => {
+            (json!({"type": "tool_use", "id": uid("toolu"), "name": "Bash", "input": {"command": "sleep 8", "description": "lab", "run_in_background": true}}), "tool_use")
+        }
         Some(secs) => (json!({"type": "tool_use", "id": uid("toolu"), "name": "Bash", "input": {"command": format!("sleep {secs}"), "description": "lab sleep"}}), "tool_use"),
         None if ends_on_a_result(&last) => (json!({"type": "text", "text": "tool done"}), "end_turn"),
         None if side => (json!({"type": "text", "text": "lab conversation"}), "end_turn"),
@@ -124,8 +131,10 @@ fn answer(conn: TcpStream) -> std::io::Result<()> {
         "message_start",
         json!({"type": "message_start", "message": {"id": uid("msg"), "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": null, "stop_sequence": null, "usage": usage}}),
     )?;
-    // Asked to think: its answer begun, and nothing more for a while.
-    if let Some(secs) = last.split("THINK ").nth(1).and_then(|s| s.split_whitespace().next()?.parse().ok()).filter(|_| !side) {
+    // Asked to think: its answer begun, and nothing more for a while. (A turn stopped with Esc
+    // comes along with the next.)
+    let asked = last.rsplit("[Request interrupted").next().unwrap_or_default();
+    if let Some(secs) = asked.split("THINK ").nth(1).and_then(|s| s.split_whitespace().next()?.parse().ok()).filter(|_| !side) {
         std::thread::sleep(Duration::from_secs(secs));
     }
     let (start, delta) = if block["type"] == "tool_use" {
@@ -213,8 +222,12 @@ in_both_shells! {
     a_typed_agent_killed_outright_comes_back_like_any_other
     a_suspended_agent_isnt_started_a_second_time
     of_two_suspended_in_a_shell_neither_is_started_again
-    a_message_outlives_a_command_that_doesnt_start_its_agent
-    a_row_says_what_became_of_a_suspended_agent_and_of_a_shell_that_draws_no_prompt
+    a_message_to_an_agent_that_doesnt_come_back_is_dropped_and_said
+    a_message_goes_once_whenever_its_agent_dies
+    an_agent_that_keeps_dying_is_left_and_its_row_says_so
+    a_run_on_a_conversation_dino_has_open_goes_to_its_session
+    an_agent_at_rest_isnt_told_to_go_on_for_an_earlier_cut
+    an_agent_never_comes_back_without_the_users_own_settings
     a_message_whose_agent_dies_before_its_return_isnt_lost
 }
 
@@ -461,7 +474,7 @@ impl Lab {
         self.tmux(&["send-keys", "-t", &format!("lab:{name}"), "Enter"]);
     }
 
-    /// A shell session with `line` typed at its prompt (a Claude started by hand, as fleet's was).
+    /// A shell session with `line` typed at its prompt (a Claude started by hand).
     /// A tool's headless run on `conversation`, for `secs`.
     fn headless_run(&self, conversation: &str, secs: u32) -> Child {
         let mut c = Command::new(self.dir.join("bin/claude"));
@@ -499,13 +512,23 @@ impl Lab {
         (conversation, other)
     }
 
-    /// How often conversation `c` was told by dino to go on.
-    fn told(&self, c: &str) -> usize {
+    /// What the user said in conversation `c`, as Claude keeps it.
+    fn prompts(&self, c: &str) -> Vec<String> {
         let dirs = std::fs::read_dir(self.dir.join("home/.claude/projects")).into_iter().flatten().flatten();
         let file = dirs.map(|d| d.path().join(format!("{c}.jsonl"))).find(|p| p.exists());
         let text = file.map(|p| std::fs::read_to_string(p).unwrap()).unwrap_or_default();
-        let entries = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
-        entries.filter(|v| v["type"] == "user" && text_of(&v["message"]["content"]).trim_start().starts_with("From dino: this agent was killed")).count()
+        let entries = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["type"] == "user");
+        entries.map(|v| text_of(&v["message"]["content"])).filter(|t| !ends_on_a_result(t) && !t.starts_with('[')).collect()
+    }
+
+    /// How many times `c`'s agent was told to go on.
+    fn told(&self, c: &str) -> usize {
+        self.prompts(c).iter().filter(|p| p.trim_start().starts_with("From dino: this agent was killed")).count()
+    }
+
+    /// How many messages wait for `id`'s agent.
+    fn queued(&self, id: &str) -> usize {
+        self.session(id)["queued"].as_array().map_or(0, |q| q.len())
     }
 
     /// `id`'s agent on a long turn, for long enough that dino has seen it.
@@ -680,7 +703,7 @@ fn a_claude_typed_in_a_shell_comes_back_there_on_its_conversation() {
 
 // ---- what goes wrong today ----
 
-/// fleet's case: Claude typed into a dino shell is an agent like any other to the other agents:
+/// Claude typed into a dino shell is an agent like any other to the other agents:
 /// listed as Claude, and it takes their messages, as dino's MCP tools give them.
 fn a_claude_typed_in_a_shell_is_an_agent_to_the_other_agents() {
     let Some(lab) = Lab::if_installed("peers") else { return };
@@ -694,15 +717,15 @@ fn a_claude_typed_in_a_shell_is_an_agent_to_the_other_agents() {
     wait(60, "the message answered", || lab.pong(&sh).filter(|(_, w)| w.starts_with("from a peer")));
 }
 
-/// A session is found by the name the user gave it (the sidebar's), as by its own: "fleet".
+/// A session is found by the name the user gave it (the sidebar's), as by its own: "harbor".
 #[test]
 fn a_session_answers_to_the_name_the_user_gave_it() {
     let Some(lab) = Lab::if_installed("named") else { return };
     let peer = lab.new_session("claude", &[]);
     let other = lab.new_session("claude", &[]);
     lab.turn(&other, "one");
-    assert_eq!(lab.ask(json!({"type": "rename", "id": other, "name": "fleet"}))["type"], "ok");
-    let said = lab.mcp(&peer, &[("read_session", json!({"session": "fleet"}))]);
+    assert_eq!(lab.ask(json!({"type": "rename", "id": other, "name": "harbor"}))["type"], "ok");
+    let said = lab.mcp(&peer, &[("read_session", json!({"session": "harbor"}))]);
     assert!(!said[0].starts_with("no session"), "{}", said[0]);
 }
 
@@ -1566,6 +1589,36 @@ fn a_question_stands_until_its_answered() {
     }
 }
 
+/// What an agent does is what its own record says, at once: stopped with Esc (no hook tells of it) in
+/// a tool or as its model answers, it's done. A turn over whose subagent or command goes on waits on
+/// that, though Claude's record has it busy or at rest.
+#[test]
+fn an_agent_is_at_work_when_its_own_record_says_so() {
+    let Some(lab) = Lab::if_installed("own-record") else { return };
+    let bypass = ["--permission-mode", "bypassPermissions"];
+    for id in [lab.new_session("claude", &bypass), lab.shell_with("claude --permission-mode bypassPermissions")] {
+        lab.turn(&id, "one");
+        let state = || lab.session(&id)["activity"].as_str().unwrap_or_default().to_string();
+        for doing in ["SLEEP 60", "THINK 60"] {
+            lab.long_turn(&id, doing);
+            assert_eq!(state(), "working", "{doing}");
+            lab.keys(&id, &["\u{1b}"]);
+            wait(2, "it stopped", || (state() == "done").then_some(()));
+            // Stopped before it said anything, Claude puts the prompt back in its input.
+            lab.keys(&id, &["\u{15}"]);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        for (doing, waits) in [("BACKGROUND AGENT", "waiting:1 agent"), ("BACKGROUND COMMAND", "waiting:1 command")] {
+            lab.idle_on(&id);
+            lab.send(&id, doing);
+            let seen = within(20, || (state() == waits).then_some(()));
+            assert!(seen.is_some(), "not {waits}: {:?}\n{}\n{}", lab.claudes(), lab.session(&id), lab.screen(&id));
+            wait(40, "it done", || (state() == "done").then_some(()));
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    }
+}
+
 /// A shell that takes its time to draw its prompt, as they do on a busy Mac, still has its killed
 /// agent back.
 fn a_killed_agent_comes_back_in_a_shell_slow_to_its_prompt() {
@@ -1859,9 +1912,9 @@ fn of_two_suspended_in_a_shell_neither_is_started_again() {
     assert_eq!((lab.on(&first), lab.on(&second.1)), (vec![pid], vec![second.0]), "{r}\n{}", lab.screen(&id));
 }
 
-/// A command that doesn't start its agent again: the row doesn't say it did, and what waits for the
-/// agent waits on until it's there, under the next dinod too.
-fn a_message_outlives_a_command_that_doesnt_start_its_agent() {
+/// A command that doesn't start its agent again: the row doesn't say it did, and what was queued for
+/// the agent is dropped, said in its terminal, rather than left to go to the next one there.
+fn a_message_to_an_agent_that_doesnt_come_back_is_dropped_and_said() {
     let Some(lab) = Lab::if_installed("not-started") else { return };
     let id = lab.shell_with("claude");
     lab.turn(&id, "one");
@@ -1872,40 +1925,184 @@ fn a_message_outlives_a_command_that_doesnt_start_its_agent() {
     signal(pid, libc::SIGKILL);
     std::thread::sleep(Duration::from_millis(300));
     lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"}));
+    assert_eq!(lab.queued(&id), 1, "it waits for one on its way back");
     let row = wait(30, "what became of it", || Some(lab.came_back(&id)).filter(|r| !r.is_empty()));
-    std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(lab.came_back(&id), row);
     assert!(row.contains("was killed by signal 9") && !row.contains("resumed") && row.contains("Resume Agent"), "{row}");
-    let waits = || lab.session(&id)["queued"].as_array().map_or(0, |q| q.len());
-    assert_eq!(waits(), 1, "{}", lab.session(&id));
-    lab.dino(&["restart"]);
-    std::thread::sleep(Duration::from_secs(4));
-    assert_eq!((waits(), lab.came_back(&id)), (1, row), "under the next dinod");
+    wait(10, "it dropped", || (lab.queued(&id) == 0).then_some(()));
+    // Another agent that wrote to it reads there that it didn't go, and why.
+    let read = lab.mcp("", &[("read_session", json!({"session": id}))]).remove(0).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(read.contains("not sent: \"from the phone\". Its agent was killed by signal 9"), "{read}");
     std::fs::rename(lab.dir.join("bin/away"), &claude).unwrap();
     assert_eq!(lab.ask(json!({"type": "resume", "id": id}))["type"], "ok");
-    let answered = within(40, || lab.pong(&id).filter(|(_, w)| w.starts_with("from the phone")));
-    assert!(answered.is_some(), "{}\n{}", lab.session(&id), lab.screen(&id));
-    assert_eq!(lab.on(&conversation).len(), 1);
+    wait(40, "it back", || (lab.on(&conversation).len() == 1).then_some(()));
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(lab.came_back(&id).is_empty(), "{}", lab.came_back(&id));
+    assert_eq!(lab.prompts(&conversation), ["one"]);
 }
 
-/// An agent killed while it's suspended isn't said to be suspended still; and in a shell that
-/// ignores an interrupt, its row says what to do rather than nothing.
-fn a_row_says_what_became_of_a_suspended_agent_and_of_a_shell_that_draws_no_prompt() {
-    let Some(lab) = Lab::if_installed("rows") else { return };
+/// An agent killed right after a message's Return: the message isn't lost, and doesn't go twice.
+fn a_message_goes_once_whenever_its_agent_dies() {
+    let Some(lab) = Lab::if_installed("once") else { return };
+    // Three to a session: dino leaves one that dies a fourth time within ten minutes.
+    for (typed, times) in [(true, [100u64, 150, 155]), (true, [160, 165, 170]), (true, [140, 180, 220]), (false, [100, 150, 155]), (false, [160, 170, 220])] {
+        let id = if typed { lab.shell_with("claude") } else { lab.new_session("claude", &[]) };
+        lab.turn(&id, "one");
+        for (n, ms) in times.into_iter().enumerate() {
+            let (conversation, pid) = lab.idle_on(&id);
+            std::thread::sleep(Duration::from_secs(4));
+            let words = format!("message {n}");
+            std::thread::scope(|s| {
+                s.spawn(|| lab.ask(json!({"type": "user_message", "id": id, "text": words, "from": "lab"})));
+                std::thread::sleep(Duration::from_millis(ms));
+                signal(pid, libc::SIGKILL);
+            });
+            wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
+            let got = || lab.prompts(&conversation).iter().filter(|p| **p == words).count();
+            assert!(within(25, || (got() > 0).then_some(())).is_some(), "{ms} ms: lost\n{}\n{}", lab.session(&id), lab.screen(&id));
+            std::thread::sleep(Duration::from_secs(2));
+            assert_eq!(got(), 1, "{ms} ms");
+        }
+        lab.ask(json!({"type": "kill", "id": id}));
+    }
+}
+
+/// An agent that dies a fourth time within ten minutes is left, and its row says so.
+fn an_agent_that_keeps_dying_is_left_and_its_row_says_so() {
+    let Some(lab) = Lab::if_installed("keeps-dying") else { return };
+    for id in [lab.shell_with("claude"), lab.new_session("claude", &[])] {
+        lab.turn(&id, "one");
+        for n in 1..=4 {
+            let (conversation, pid) = lab.idle_on(&id);
+            std::thread::sleep(Duration::from_secs(4));
+            signal(pid, libc::SIGKILL);
+            if n < 4 {
+                wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
+                continue;
+            }
+            std::thread::sleep(Duration::from_secs(15));
+            assert!(lab.on(&conversation).is_empty(), "started a fourth time");
+            let said = lab.came_back(&id) + &lab.screen(&id);
+            assert!(said.contains("died 4 times within 10 minutes"), "{said}\n{}", lab.session(&id));
+        }
+        lab.ask(json!({"type": "kill", "id": id}));
+    }
+}
+
+/// Told to run a prompt once on a conversation (`-p --resume`), dino gives it to the session that has
+/// it open, whatever that is doing, and starts a run of its own only where none does: never two on it.
+fn a_run_on_a_conversation_dino_has_open_goes_to_its_session() {
+    let Some(lab) = Lab::if_installed("one-run") else { return };
+    let run = |c: &str, words: &str| lab.ask(json!({"type": "new", "launcher": "claude", "args": ["-p", "--resume", c, words], "cwd": lab.proj(), "cols": 100, "rows": 30}));
+    // `words` said once in `c`, by one Claude at a time.
+    let said = |c: &str, words: &str, what: &str| {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !lab.prompts(c).iter().any(|p| p == words) {
+            assert!(lab.on(c).len() <= 1, "{what}: {:?}", lab.claudes());
+            assert!(Instant::now() < until, "{what}: not said; {:?}", lab.sessions());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(lab.on(c).len() <= 1, "{what}: {:?}", lab.claudes());
+        assert_eq!(lab.prompts(c).iter().filter(|p| *p == words).count(), 1, "{what}");
+    };
+    for id in [lab.new_session("claude", &[]), lab.shell_with("claude")] {
+        lab.turn(&id, "one");
+        let (c, _) = lab.idle_on(&id);
+        let before = lab.sessions().len();
+        assert_eq!(run(&c, "at rest")["id"], id);
+        said(&c, "at rest", "at rest");
+        // Mid-turn it waits, as any message.
+        let (_, pid) = lab.idle_on(&id);
+        lab.long_turn(&id, "SLEEP 10");
+        assert_eq!(run(&c, "mid-turn")["id"], id);
+        assert_eq!(lab.queued(&id), 1);
+        said(&c, "mid-turn", "mid-turn");
+        // On its way back, as soon as it's killed and a little later.
+        std::thread::sleep(Duration::from_secs(4));
+        signal(pid, libc::SIGKILL);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(run(&c, "coming back")["id"], id);
+        said(&c, "coming back", "coming back");
+        assert_eq!(lab.sessions().len(), before, "no session but its own: {:?}", lab.sessions());
+        assert_eq!(run(&c, "")["type"], "error");
+    }
+    // Suspended, it can't be told: said, not started beside it.
     let id = lab.shell_with("claude");
     lab.turn(&id, "one");
-    let (conversation, pid) = lab.idle_on(&id);
+    let (c, pid) = lab.idle_on(&id);
     std::thread::sleep(Duration::from_secs(3));
     lab.keys(&id, &["\u{1a}"]);
-    wait(20, "it said to be suspended", || lab.came_back(&id).contains("suspended").then_some(()));
+    wait(20, "a plain shell", || lab.session(&id)["inside"].is_null().then_some(()));
+    std::thread::sleep(Duration::from_secs(2));
+    let r = run(&c, "suspended");
+    assert!(r["type"] == "error" && r["message"].as_str().unwrap_or_default().contains(&format!("in dino session {id}")), "{r}");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(lab.on(&c), [pid]);
+    // Ended: the run is one of its own, a second one waits for the row it's to go on in, and that
+    // goes on after it.
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let (c, _) = lab.idle_on(&id);
+    lab.keys(&id, &["/exit", "\r"]);
+    wait(20, "it ended", || (lab.session(&id)["exited"] == true).then_some(()));
+    let own = run(&c, "SLEEP 8");
+    assert!(own["id"].is_string() && own["id"] != id, "{own}");
+    assert_eq!(run(&c, "a second")["type"], "error", "two runs at once");
+    lab.ask(json!({"type": "resume", "id": id}));
+    assert_eq!(run(&c, "a third")["id"], id);
+    said(&c, "a third", "ended");
+    assert_eq!(lab.prompts(&c).iter().filter(|p| *p == "SLEEP 8").count(), 1);
+    // None of dino's: a plain run.
+    lab.ask(json!({"type": "kill", "id": id}));
+    wait(20, "it gone", || lab.on(&c).is_empty().then_some(()));
+    let own = run(&c, "on its own");
+    assert!(own["id"].is_string() && own["id"] != id, "{own}");
+    said(&c, "on its own", "none");
+}
+
+/// An agent at rest that's killed soon after an earlier one was cut off isn't told to go on again.
+fn an_agent_at_rest_isnt_told_to_go_on_for_an_earlier_cut() {
+    let Some(lab) = Lab::if_installed("earlier-cut") else { return };
+    for id in [lab.shell_with("claude"), lab.new_session("claude", &[])] {
+        lab.turn(&id, "one");
+        let (conversation, pid) = lab.long_turn(&id, "THINK 60");
+        signal(pid, libc::SIGKILL);
+        wait(40, "it told", || (lab.told(&conversation) == 1).then_some(()));
+        let again = wait(20, "it at rest", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
+        std::thread::sleep(Duration::from_millis(1500));
+        signal(again.0, libc::SIGKILL);
+        wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && ![pid, again.0].contains(&c.0) && c.2 == "idle"));
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(lab.told(&conversation), 1, "{}", lab.screen(&id));
+    }
+}
+
+/// A Claude typed with a settings file of its own comes back with it: deny rules in it hold. One
+/// given its settings in place, which may hold keys, doesn't, and nothing of them is kept.
+fn an_agent_never_comes_back_without_the_users_own_settings() {
+    let Some(lab) = Lab::if_installed("own-settings") else { return };
+    let rules = r#"{"permissions":{"deny":["Bash"]}}"#;
+    let file = lab.dir.join("rules.json");
+    std::fs::write(&file, rules).unwrap();
+    let id = lab.shell_with(&format!("env ANTHROPIC_BASE_URL=http://127.0.0.1:{} claude --settings {}", lab.port, file.display()));
+    lab.turn(&id, "one");
+    let (conversation, pid) = lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(6));
     signal(pid, libc::SIGKILL);
-    wait(10, "it said to be gone", || lab.came_back(&id).contains("ended while it was suspended").then_some(()));
-    lab.keys(&id, &["trap '' INT", "\r"]);
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(lab.ask(json!({"type": "resume", "id": id}))["type"], "ok");
-    let row = within(30, || Some(lab.came_back(&id)).filter(|r| r.contains("no new prompt")));
-    let row = row.unwrap_or_else(|| panic!("what to do: {}\n{}", lab.session(&id), lab.screen(&id)));
-    assert!(row.contains("type claude ") && row.contains(&format!("--resume {conversation}")), "{row}");
+    let back = wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
+    let out = Command::new("/bin/ps").args(["-ww", "-o", "command=", "-p", &back.0.to_string()]).output().unwrap();
+    let line = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(line.contains(&format!("--settings {}", file.display())) && !line.contains("claude-hooks.json"), "{line}");
+    let id = lab.shell_with(&format!("claude --settings '{rules}'"));
+    lab.turn(&id, "one");
+    let (conversation, pid) = lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(6));
+    signal(pid, libc::SIGKILL);
+    wait(20, "why it isn't back", || lab.came_back(&id).contains("its settings were on its command line").then_some(()));
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(lab.on(&conversation).is_empty(), "{}", lab.screen(&id));
+    let saved = std::fs::read_to_string(lab.dir.join("dino/sessions.json")).unwrap();
+    assert!(!saved.contains("deny"), "{saved}");
 }
 
 /// An agent killed between a message's text and its Return, dinod held up just then: the message
