@@ -679,24 +679,7 @@ struct Terminals: View {
                 .onChange(of: geo.size) { _, size in model.paneArea = size }
             }
         }
-        .toolbar {
-            // Leading, over the tabs: only what dino itself routes the selected session through,
-            // when it does (in a split, the focused pane's). Its mode, model and effort are the
-            // agent's own, set in it. Trailing, the panes.
-            ToolbarItem(placement: .navigation) {
-                if let s = model.sessions.first(where: { $0.id == model.selected }) {
-                    // Its settings come from its own observable: a change there redraws this, not
-                    // the terminals.
-                    Live(s) { s in SessionToolbarItem(session: s) }
-                }
-            }
-            // Pinned to the trailing edge on every screen: on macOS 26 and later the toolbar lays its
-            // primary actions out after the principal item, so with no session (an empty principal)
-            // they slid over to the sidebar toggle. The flexible space holds them at the right.
-            TrailingToolbarSpace()
-            ToolbarItem(placement: .primaryAction) { PRToolbarButton() }
-            ToolbarItem(placement: .primaryAction) { SidePanePicker() }
-        }
+        .toolbar { WindowToolbar(model: model) }
         .overlay(alignment: .bottomTrailing) {
             if let s = model.selectedSession, let u = s.local_url, model.offered[s.id] != u, model.sidePane != .preview {
                 PreviewOffer(session: s, url: u)
@@ -707,6 +690,29 @@ struct Terminals: View {
             }
         }
         .animation(.spring(duration: 0.3), value: model.selectedSession?.local_url)
+    }
+}
+
+/// The main window's toolbar. Leading, over the tabs: only what dino itself routes the selected
+/// session through, when it does (in a split, the focused pane's); its mode, model and effort are
+/// the agent's own, set in it. Trailing, the panes.
+struct WindowToolbar: ToolbarContent {
+    let model: DinoModel
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            if let s = model.sessions.first(where: { $0.id == model.selected }) {
+                // Its settings come from its own observable: a change there redraws this, not
+                // the terminals.
+                Live(s) { s in SessionToolbarItem(session: s) }
+            }
+        }
+        // Pinned to the trailing edge on every screen: on macOS 26 and later the toolbar lays its
+        // primary actions out after the principal item, so with no session (an empty principal)
+        // they slid over to the sidebar toggle. The flexible space holds them at the right.
+        TrailingToolbarSpace()
+        ToolbarItem(placement: .primaryAction) { PRToolbarButton() }
+        ToolbarItem(placement: .primaryAction) { SidePanePicker() }
     }
 }
 

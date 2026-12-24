@@ -142,7 +142,7 @@ extension DinoModel {
     static let askBeforeClosingKey = "askBeforeClosingAgents"
     static var askBeforeClosing: Bool { UserDefaults.standard.object(forKey: askBeforeClosingKey) as? Bool ?? true }
 
-    /// Before ⌘W (or a tab's ✕, or Ghostty's `close_tab`) closes `sessions` with their tab or pane:
+    /// Before ⌘W closes `sessions` with their pane in a split:
     /// an agent stops and is archived, a shell ends. One question, "Close …?", saying so, asked for
     /// an agent until "Don't ask again" is ticked. Shells alone ask as they always have, as Ghostty's
     /// `confirm-close-surface` says, and never a second time. True to go ahead.

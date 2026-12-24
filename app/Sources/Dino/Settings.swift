@@ -795,7 +795,7 @@ private struct GeneralPane: View {
                 .settingAnchor("on-quit")
                 Toggle(isOn: $askBeforeClosing) {
                     Text("Ask before ⌘W closes an agent")
-                    Text("Closing an agent's tab or pane stops it and archives the session, to resume from Archived.")
+                    Text("Closing an agent's pane in a split stops it and archives the session, to resume from Archived.")
                 }
                 .settingAnchor("ask-close")
             } header: {

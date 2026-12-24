@@ -1,0 +1,134 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import Dino
+
+private func session(_ id: String, _ name: String, agent: String, cwd: String = "/code/acme-api", _ extra: [String: Any] = [:]) -> SessionInfo {
+    var json: [String: Any] = [
+        "id": id, "name": name, "agent_id": agent, "exited": false, "bells": 0, "requests": 0,
+        "in_flight": 0, "input_tokens": 0, "output_tokens": 0, "cwd": cwd,
+    ]
+    json.merge(extra) { $1 }
+    return try! JSONDecoder().decode(SessionInfo.self, from: JSONSerialization.data(withJSONObject: json))
+}
+
+/// Two shells, three agents (one answered by a fallback, one with subagents running), and a split
+/// of the second shell with the second agent.
+private let shells = [
+    session("sh1", "zsh", agent: "shell"),
+    session("sh2", "zsh", agent: "shell", cwd: "/code/handbook"),
+]
+private let agents = [
+    session("a1", "Fleet rewrite", agent: "claude", ["tasks": ["todos": [], "subagents": [["id": "t1", "running": true, "started": 0]], "background": []]]),
+    session("a2", "Docs", agent: "codex", cwd: "/code/handbook"),
+    session("a3", "Fix CI", agent: "claude", ["fallback": [
+        "provider": "plan-zai", "name": "Z.ai", "model": "glm-5", "from": "Claude", "reason": "limit",
+        "said": "You've hit your limit", "since": 1_700_000_000,
+    ]]),
+]
+private let mixed = SplitTree(root: .split(.init(vertical: false, ratio: 0.5, first: .pane("sh2"), second: .pane("a2"))))
+
+@MainActor
+private func fixture(selected: String) -> DinoModel {
+    let model = DinoModel()
+    model.sessions = shells + agents
+    // As an older dino left them: agents it had opened among the tabs.
+    model.tabs = ["sh1", "a1", "sh2", "a3"]
+    model.syncTabs(model.sessions)
+    model.splits = [mixed]
+    model.selected = selected
+    return model
+}
+
+/// The tabs along the top are the terminals only: an agent is picked in the sidebar and shown
+/// without a tab. The window is never shown.
+@MainActor
+final class TabStripTests: XCTestCase {
+    override class func setUp() {
+        setenv("DINO_HOME", NSTemporaryDirectory() + "dino-tests-no-dinod", 0)
+        _ = NSApplication.shared
+    }
+
+    func testOnlyShellsHaveTabs() {
+        let model = fixture(selected: "a1")
+        XCTAssertEqual(model.tabs, ["sh1", "sh2"], "the agents an older dino opened leave the tabs")
+        model.openTab("a1")
+        XCTAssertEqual(model.tabs, ["sh1", "sh2"], "picking an agent opens no tab")
+        XCTAssertNil(model.tab(of: "a1"))
+        // A split with a shell in it is that shell's tab, whichever of its panes is picked.
+        XCTAssertEqual(model.shownTabs, ["sh1", "sh2"])
+        XCTAssertEqual(model.tab(of: "a2"), "sh2")
+    }
+
+    func testCommandWLeavesAnAgentWithNoTabBe() {
+        guard case .nothing = fixture(selected: "a1").closeTarget else { return XCTFail("⌘W would close something") }
+        guard case .tab(let s) = fixture(selected: "sh1").closeTarget else { return XCTFail("⌘W closes a shell's tab") }
+        XCTAssertEqual(s.id, "sh1")
+    }
+
+    /// Under the toolbar it scrolls sideways only, and only once the tabs don't fit. Touching the
+    /// toolbar's edge, its scroll view reached under the toolbar and took its height as room to
+    /// scroll: the strip went up and down by that much.
+    func testTheStripScrollsOnlySidewaysAndOnlyWhenItOverflows() throws {
+        let few = fixture(selected: "sh1")
+        let fit = try scroller(in: window(few, width: 900))
+        XCTAssertEqual(fit.contentInsets.top, 0, "none of the toolbar's height to scroll through")
+        XCTAssertEqual(fit.frame.height, 22)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(fit.documentView).frame.height, fit.contentView.bounds.height)
+        XCTAssertEqual(fit.horizontalScrollElasticity, .none, "two tabs fit: no bounce either")
+        XCTAssertEqual(fit.verticalScrollElasticity, .none)
+
+        let many = fixture(selected: "sh1")
+        many.sessions += (3...16).map { session("sh\($0)", "zsh", agent: "shell", cwd: "/code/project-\($0)") }
+        many.syncTabs(many.sessions)
+        let over = try scroller(in: window(many, width: 900))
+        XCTAssertEqual(over.contentInsets.top, 0)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(over.documentView).frame.height, over.contentView.bounds.height)
+        XCTAssertGreaterThan(try XCTUnwrap(over.documentView).frame.width, over.contentView.bounds.width, "sixteen tabs scroll sideways")
+    }
+
+    /// The window's top as it's drawn, the app's own toolbar over the tab strip, for a person to
+    /// look at: written as PNGs to $DINO_SHOTS when it's set.
+    func testDrawTheWindowTop() throws {
+        guard let dir = ProcessInfo.processInfo.environment["DINO_SHOTS"] else { throw XCTSkip("DINO_SHOTS isn't set") }
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        for (name, selected) in [("agent-selected", "a1"), ("fallback-agent", "a3"), ("split-agent", "a2"), ("shell-selected", "sh1")] {
+            let w = window(fixture(selected: selected), width: 900)
+            // The frame around the content view draws the title bar and toolbar too.
+            let view = try XCTUnwrap(w.contentView?.superview)
+            let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: rep)
+            let path = (dir as NSString).appendingPathComponent("\(name).png")
+            try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
+            print("drew \(path)")
+        }
+    }
+
+    /// A window as the app's: its toolbar from the view, the tab strip under it, never shown.
+    private func window(_ model: DinoModel, width: CGFloat) -> NSWindow {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 160), styleMask: [.titled, .fullSizeContentView, .resizable, .closable, .miniaturizable], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.title = model.selectedSession?.display ?? "dino"
+        let root = VStack(spacing: 0) {
+            TabStrip()
+            Color(nsColor: .textBackgroundColor)
+                .overlay(Text("shown: \(model.selectedSession?.display ?? "nothing")").font(.caption).foregroundStyle(.secondary))
+        }
+        .toolbar { WindowToolbar(model: model) }
+        .environmentObject(model)
+        let host = NSHostingView(rootView: root)
+        host.sceneBridgingOptions = [.toolbars]
+        w.contentView = host
+        w.contentView?.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        return w
+    }
+
+    private func scroller(in w: NSWindow) throws -> NSScrollView {
+        func find(_ v: NSView) -> NSScrollView? {
+            if let s = v as? NSScrollView { return s }
+            return v.subviews.lazy.compactMap(find).first
+        }
+        return try XCTUnwrap(w.contentView.flatMap(find), "the strip's scroll view")
+    }
+}

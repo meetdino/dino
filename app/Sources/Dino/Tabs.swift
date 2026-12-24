@@ -1,8 +1,9 @@
 import SwiftUI
 
-// Two layers, as agreed for dino: the tabs along the top are what's open (every shell, and the
-// agents you opened), like Ghostty's; the sidebar is every agent, open or not. Closing a tab closes
-// what's in it, as in a terminal: a shell ends, an agent is archived (Archived has it to resume).
+// Two layers: the tabs along the top are the terminals (every shell, one with an agent typed into
+// it included), like Ghostty's; the sidebar is every agent, and one picked there shows in the
+// terminal area without a tab. Closing a tab ends its shells, as in a terminal; an agent in a split
+// with one stays, in the sidebar.
 
 extension SessionInfo {
     /// The agent it runs: its own, or the one typed into the shell while it runs there, which is
@@ -21,20 +22,20 @@ extension DinoModel {
     /// The sessions the sidebar lists: agents, including one started by hand in a shell.
     var sidebarSessions: [SessionInfo] { sessions.filter { !$0.plainShell } }
 
-    /// Drop tabs whose session is gone and give every new shell one, wherever it was started
+    /// Drop tabs whose shell is gone and give every new shell one, wherever it was started
     /// (⌘T, `dino .`, an agent's tool). Called with the sessions dinod reports.
     func syncTabs(_ next: [SessionInfo]) {
-        let live = Set(next.map(\.id))
-        var t = tabs.filter { live.contains($0) }
+        let shells = Set(next.filter { $0.agent_id == "shell" }.map(\.id))
+        var t = tabs.filter { shells.contains($0) }
         for s in next where s.agent_id == "shell" && !t.contains(s.id) {
             t.append(s.id)
         }
         if t != tabs { tabs = t }
     }
 
-    /// A tab for session `id`, right after the current one, unless it has one.
+    /// A tab for shell `id`, right after the current one, unless it has one. An agent has none.
     func openTab(_ id: String) {
-        guard !id.contains(":"), !tabs.contains(id) else { return }
+        guard !tabs.contains(id), sessions.first(where: { $0.id == id })?.agent_id == "shell" else { return }
         let at = selected.flatMap { tabs.firstIndex(of: $0) }.map { $0 + 1 } ?? tabs.endIndex
         tabs.insert(id, at: at)
     }
@@ -67,24 +68,18 @@ extension DinoModel {
         select(shown[((at + step) % shown.count + shown.count) % shown.count])
     }
 
-    /// Close tab `id` without asking: its shells end (⌘Z brings them back for a while) and, with
-    /// `archiving`, its agents are archived; otherwise they only leave the tabs. The next tab along
-    /// takes over, as in Ghostty.
-    func dropTab(_ id: String, archiving: Bool = false) {
+    /// Close tab `id` without asking: its shells end (⌘Z brings them back for a while); an agent in
+    /// its split stays, in the sidebar. The next tab along takes over, as in Ghostty.
+    func dropTab(_ id: String) {
         let shown = shownTabs
         let at = shown.firstIndex(of: tab(of: id) ?? id) ?? 0
         let members = split(of: id)?.panes ?? [id]
         let before = layoutBefore()
         tabs.removeAll { members.contains($0) }
-        let inTab = members.compactMap { m in sessions.first { $0.id == m } }
-        let shells = inTab.filter { $0.agent_id == "shell" }.map(\.id)
-        let agents = archiving ? inTab.filter { $0.agent_id != "shell" }.map(\.id) : []
-        // ⌘Z puts it back: a shell is kept by dinod until the time to undo is up. An archived
-        // agent comes back from Archived instead.
-        if agents.count < inTab.count {
-            closed(since: before, members: members, shells: shells, name: "Close Tab") { [weak self] in
-                self?.dropTab(id, archiving: archiving)
-            }
+        let shells = members.filter { m in sessions.first { $0.id == m }?.agent_id == "shell" }
+        // ⌘Z puts it back: a shell is kept by dinod until the time to undo is up.
+        closed(since: before, members: members, shells: shells, name: "Close Tab") { [weak self] in
+            self?.dropTab(id)
         }
         for m in shells { endShell(m) }
         let rest = shownTabs
@@ -93,7 +88,6 @@ extension DinoModel {
         } else if members.contains(selected ?? "") || selected == nil {
             select(rest[min(at, rest.count - 1)])
         }
-        for a in agents { archiveNow(a) }
     }
 }
 
@@ -114,6 +108,8 @@ struct TabStrip: View {
                     }
                 }
             }
+            // Sideways only, and only once the tabs overflow: not even a bounce while they fit.
+            .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
             Button { model.newShell() } label: {
                 Image(systemName: "plus").font(.system(size: 11)).frame(width: 24, height: 22)
             }
@@ -123,6 +119,10 @@ struct TabStrip: View {
             .accessibilityLabel("New Tab")
         }
         .frame(height: 22)
+        // Off the toolbar's edge by a point: a scroll view touching a safe area's edge reaches under
+        // it and takes its height as room to scroll, so the strip scrolled up and down by the
+        // toolbar's height.
+        .padding(.top, 1)
         .background {
             // In light mode the bar is near white, as the selected tab is: a shade darker, so the
             // tab you're on stands out, as in Safari and Xcode. Dark mode's contrast is already there.
@@ -141,7 +141,7 @@ private struct TabItem: View {
     let selected: Bool
     @State private var hovering = false
 
-    /// The agent this tab is: its own, or one typed into the shell.
+    /// The agent typed into the shell, while one runs there.
     private var tabAgent: String? { session.plainShell ? nil : session.agent }
 
     var body: some View {
@@ -178,8 +178,7 @@ private struct TabItem: View {
             }
             .buttonStyle(.plain)
             .opacity(hovering || selected ? 1 : 0)
-            .help(session.tmux != nil ? "Close this tab and detach from tmux (⌘W). The session keeps running in tmux."
-                : session.agent_id == "shell" ? "Close this tab (⌘W)" : "Close this tab (⌘W). \(session.display) stops and is archived, to resume from Archived.")
+            .help(session.tmux != nil ? "Close this tab and detach from tmux (⌘W). The session keeps running in tmux." : "Close this tab (⌘W)")
             .accessibilityLabel(session.tmux != nil ? "Detach" : "Close Tab")
         }
         .font(.subheadline)
@@ -187,12 +186,6 @@ private struct TabItem: View {
         .padding(.leading, 9).padding(.trailing, 4)
         .frame(minWidth: 80, maxWidth: 200, minHeight: 22)
         .background(selected ? Color(nsColor: .textBackgroundColor) : .clear)
-        // An agent's tab carries its colour along the top, as its chip in the sidebar; shells don't.
-        .overlay(alignment: .top) {
-            if let agent = tabAgent {
-                Rectangle().fill(AgentBadge.color(agent).opacity(selected ? 0.8 : 0.4)).frame(height: 1.5)
-            }
-        }
         // A program's progress along the bottom, over the tab: nothing moves when it comes or goes.
         .overlay(alignment: .bottom) { TabProgress(signal: PaneSignals.of(session.id)) }
         .contentShape(Rectangle())
