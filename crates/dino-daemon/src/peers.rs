@@ -94,11 +94,9 @@ pub(crate) fn message(d: &Daemon, id: &str, text: &str, by: Option<String>) -> a
     anyhow::ensure!(by.as_deref() != Some(id), "that's this session; message another one");
     anyhow::ensure!(!text.trim().is_empty(), "the message is empty");
     anyhow::ensure!(!s.pane.is_exited(), "{} has exited", s.name);
-    // Its mode as dino started it, as the agent says it is now (Claude's Shift+Tab), and as
-    // it's about to become.
+    // Its mode as dino started it, and as the agent says it is now (Claude's Shift+Tab).
     let now = super::mode::now(&s, d.proxy.stats.session(&s.id).agent_mode.as_deref());
-    let pending = s.pending.lock().unwrap().as_ref().and_then(|c| c.mode.clone());
-    check_messageable(&s.name, &s.agent_id, &[s.controls.mode.as_deref(), now.as_deref(), pending.as_deref()])?;
+    check_messageable(&s.name, &s.agent_id, &[s.controls.mode.as_deref(), now.as_deref()])?;
     // Typed into a permission prompt or mid-turn, the text would answer the wrong question.
     anyhow::ensure!(idle(d, &s), "{} is {}; message it once it's idle", s.name, status(d, &s));
     // Hand over only once nobody is typing into it, so the text doesn't join a half-written prompt.
@@ -146,12 +144,12 @@ mod tests {
 
     #[test]
     fn only_agents_that_still_ask_can_be_messaged() {
-        assert!(check_messageable("claude", "claude", &[Some("ask"), None, None]).is_ok());
-        assert!(check_messageable("codex", "codex", &[None, None, None]).is_ok());
-        assert!(check_messageable("zsh", "shell", &[None, None, None]).is_err());
-        // Set by dino, switched to in the agent, or about to be.
-        for i in 0..3 {
-            let mut modes = [Some("ask"), None, None];
+        assert!(check_messageable("claude", "claude", &[Some("ask"), None]).is_ok());
+        assert!(check_messageable("codex", "codex", &[None, None]).is_ok());
+        assert!(check_messageable("zsh", "shell", &[None, None]).is_err());
+        // Set by dino, or switched to in the agent.
+        for i in 0..2 {
+            let mut modes = [Some("ask"), None];
             modes[i] = Some("bypass");
             let e = check_messageable("claude", "claude", &modes).unwrap_err().to_string();
             assert!(e.contains("bypass"), "{e}");

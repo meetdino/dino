@@ -54,7 +54,6 @@ extension DinoModel {
         }.value
         forking = nil
         guard let new else { return }
-        if !tabs.contains(new), let at = tabs.firstIndex(of: id) { tabs.insert(new, at: at + 1) }
         select(new)
     }
 }

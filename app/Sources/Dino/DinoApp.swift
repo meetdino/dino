@@ -129,7 +129,8 @@ struct DinoApp: App {
                 Button("Quick Terminal") { QuickTerminal.shared.toggle() }
                     .disabled(model.launchers.isEmpty)
                 Divider()
-                // The toolbar's panes, with its keys: ⌥⌘C, ⌥⌘P, ⌥⌘T. ⇧⌘D is Split Down, as in Ghostty.
+                // The side panes, with their keys: ⌥⌘C, ⌥⌘P, ⌥⌘T (Tasks too while the toolbar has no
+                // button for it). ⇧⌘D is Split Down, as in Ghostty.
                 Button(model.showReview ? "Hide Changes" : "Show Changes") { model.showReview.toggle() }
                     .keyboardShortcut("c", modifiers: [.command, .option])
                     .disabled(!model.showReview && model.selectedSession?.host != nil)
@@ -169,7 +170,6 @@ struct DinoApp: App {
                     Button("Fork with Options…") { model.forking = model.selectedSession }
                         .keyboardShortcut("b", modifiers: [.command, .option, .control])
                         .disabled(!(model.selectedSession.map(model.canFork) ?? false))
-                    ControlMenuItems().environmentObject(model)
                     if let s = model.selectedSession { UsingMenuItems(session: s, last: true).environmentObject(model) }
                 }
                 Divider()
@@ -186,7 +186,7 @@ struct DinoApp: App {
                     .disabled(model.selectedSession == nil)
                     Button("Mark as Unread") { if let id = model.selectedSession?.id { model.markUnread(id) } }
                         .disabled(model.selectedSession == nil || model.selectedSession?.exited == true)
-                    Button("Rename…") { if let id = model.selectedSession?.id { model.renaming = Renaming(id: id, place: .tab) } }
+                    Button("Rename…") { if let id = model.selectedSession?.id { model.startRenaming(id) } }
                         .disabled(model.selectedSession == nil)
                     if let s = model.selectedSession {
                         Divider()
@@ -226,10 +226,10 @@ struct DinoApp: App {
                     // Along the tab bar, as in Ghostty, Safari and every terminal.
                     Button("Show Next Tab") { model.cycleTabs(by: 1) }
                         .keyboardShortcut("]", modifiers: [.command, .shift])
-                        .disabled(model.shownTabs.count < 2)
+                        .disabled(!model.canCycleTabs)
                     Button("Show Previous Tab") { model.cycleTabs(by: -1) }
                         .keyboardShortcut("[", modifiers: [.command, .shift])
-                        .disabled(model.shownTabs.count < 2)
+                        .disabled(!model.canCycleTabs)
                     // ⌘1…⌘9: the tabs, as in Ghostty and browsers.
                     ForEach(Array(model.shownTabs.prefix(9).enumerated()), id: \.element) { i, id in
                         if let s = model.sessions.first(where: { $0.id == id }) {
@@ -299,10 +299,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         QuickTerminal.shared.registerKey()
         desktopKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             if e.window is QuickPanel { return QuickTerminal.shared.key(e) ? nil : e }
-            // Esc closes the toolbar's pickers wherever the keyboard is: their rows are buttons,
-            // which don't take Esc themselves.
-            if e.keyCode == 53, let model = self?.model, model.controlPicker != nil || model.showPR || model.showPalette || model.showSessionSearch {
-                model.controlPicker = nil
+            // Esc closes the PR popover and the palettes wherever the keyboard is: their rows are
+            // buttons, which don't take Esc themselves.
+            if e.keyCode == 53, let model = self?.model, model.showPR || model.showPalette || model.showSessionSearch {
                 model.showPR = false
                 model.showPalette = false
                 model.showSessionSearch = false
@@ -510,7 +509,7 @@ struct ContentView: View {
     @EnvironmentObject var model: DinoModel
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $model.columns) {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 230, ideal: 260, max: 340)
         } detail: {
@@ -681,25 +680,7 @@ struct Terminals: View {
                 .onChange(of: geo.size) { _, size in model.paneArea = size }
             }
         }
-        .toolbar {
-            // The toolbar reads left to right as what the session is set to, then what you can
-            // open: leading, over the tabs, the selected session's mode, model and effort (in a
-            // split, the focused pane's); trailing, the panes. Its name is its tab's, and its
-            // pane's in a split, not said again here; a plain shell leaves the toolbar bare.
-            ToolbarItem(placement: .navigation) {
-                if let s = model.sessions.first(where: { $0.id == model.selected }) {
-                    // Its settings come from its own observable: a change there redraws this, not
-                    // the terminals.
-                    Live(s) { s in SessionToolbarItem(session: s) }
-                }
-            }
-            // Pinned to the trailing edge on every screen: on macOS 26 and later the toolbar lays its
-            // primary actions out after the principal item, so with no session (an empty principal)
-            // they slid over to the sidebar toggle. The flexible space holds them at the right.
-            TrailingToolbarSpace()
-            ToolbarItem(placement: .primaryAction) { PRToolbarButton() }
-            ToolbarItem(placement: .primaryAction) { SidePanePicker() }
-        }
+        .toolbar { WindowToolbar(model: model) }
         .overlay(alignment: .bottomTrailing) {
             if let s = model.selectedSession, let u = s.local_url, model.offered[s.id] != u, model.sidePane != .preview {
                 PreviewOffer(session: s, url: u)
@@ -710,6 +691,29 @@ struct Terminals: View {
             }
         }
         .animation(.spring(duration: 0.3), value: model.selectedSession?.local_url)
+    }
+}
+
+/// The main window's toolbar. Leading, over the tabs: only what dino itself routes the selected
+/// session through, when it does (in a split, the focused pane's); its mode, model and effort are
+/// the agent's own, set in it. Trailing, the panes.
+struct WindowToolbar: ToolbarContent {
+    let model: DinoModel
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            if let s = model.sessions.first(where: { $0.id == model.selected }) {
+                // Its settings come from its own observable: a change there redraws this, not
+                // the terminals.
+                Live(s) { s in SessionToolbarItem(session: s) }
+            }
+        }
+        // Pinned to the trailing edge on every screen: on macOS 26 and later the toolbar lays its
+        // primary actions out after the principal item, so with no session (an empty principal)
+        // they slid over to the sidebar toggle. The flexible space holds them at the right.
+        TrailingToolbarSpace()
+        ToolbarItem(placement: .primaryAction) { PRToolbarButton() }
+        ToolbarItem(placement: .primaryAction) { SidePanePicker() }
     }
 }
 
@@ -727,7 +731,8 @@ struct TrailingToolbarSpace: ToolbarContent {
 
 /// Changes, Preview and Tasks as one control at the toolbar's trailing edge, like Xcode's inspector
 /// toggles: each shows its pane in place of the others, and the open one stays pressed. There only
-/// while it has something to act on: a session is selected, or one of its panes is open.
+/// while it has something to act on: a session is selected, or one of its panes is open; Tasks
+/// only while something runs in the background or its pane is open.
 struct SidePanePicker: View {
     @EnvironmentObject var model: DinoModel
 
@@ -748,13 +753,13 @@ struct SidePanePicker: View {
                 }
                 .help(remote ?? "Preview (⌥⌘P): view this session's dev server or any local page")
                 .disabled(remote != nil && !preview)
-                Toggle(isOn: Binding(get: { tasks }, set: { _ in model.toggleTasks() })) {
-                    Label(running > 0 ? "Tasks, \(running) running" : "Tasks", systemImage: "checklist")
+                // Only while something runs in the background, or to close it: ⌥⌘T opens it any time.
+                if running > 0 || tasks {
+                    Toggle(isOn: Binding(get: { tasks }, set: { _ in model.toggleTasks() })) {
+                        Label(running > 0 ? "Tasks, \(running) running" : "Tasks", systemImage: "checklist")
+                    }
+                    .help(running > 0 ? "Tasks (⌥⌘T): \(running) subagents or commands running in the background" : "Tasks (⌥⌘T)")
                 }
-                .help(running > 0
-                    ? "Tasks (⌥⌘T): \(running) subagents or commands running in the background"
-                    : session?.reportsTasks == true ? "Tasks (⌥⌘T): the agent's to-do list, subagents and background commands" : "Tasks (⌥⌘T): this agent doesn't report its tasks")
-                .disabled(!(session?.reportsTasks ?? false) && !tasks)
             }
             .toggleStyle(.button)
             .labelStyle(.iconOnly)
@@ -1212,22 +1217,6 @@ struct SidebarHeading<Trailing: View>: View {
         .padding(.top, 8)
         .selectionDisabled()
         .accessibilityAddTraits(.isHeader)
-    }
-}
-
-/// For a session whose program ended: start it again in place (Enter in its pane does the same).
-struct ResumeButton: View {
-    @EnvironmentObject var model: DinoModel
-    let session: SessionInfo
-
-    var body: some View {
-        let shell = session.agent_id == "shell"
-        Button { model.resume(session.id) } label: {
-            Label(shell ? "Restart" : "Resume", systemImage: "play.fill")
-        }
-        .labelStyle(.titleAndIcon)
-        .controlSize(.small)
-        .help(shell ? "Start a new shell in the same folder (Enter in the pane)" : "Resume the conversation where it left off (Enter in the pane)")
     }
 }
 

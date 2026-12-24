@@ -38,10 +38,6 @@ struct SessionInfo: Codable, Identifiable, Equatable {
     var local_url: String?
     /// The mode, model and effort it runs with; nil from an older dinod.
     var controls: Controls?
-    /// Asked for mid-turn; applied (by a restart) once the turn is over.
-    var pending: Controls?
-    /// The permission mode the agent says it's in; differs from `controls` after Claude's Shift+Tab.
-    var agent_mode: String?
     /// The model the agent says it's on, once it has said; differs from what it was started with
     /// after `/model` in it. Nil from an older dinod.
     var agent_model: String?
@@ -483,23 +479,12 @@ struct Knobs: Codable, Equatable {
     var default_model: String?
     /// Every effort its models take, lowest first.
     var efforts: [String]
-    /// Changing a control restarts the agent, resuming its conversation.
-    var restart: Bool
     /// What the agent itself calls each mode ("Manual" for Claude's ask); nil from an older dinod.
     var mode_labels: [String: String]?
-    /// What a conversation it resumes keeps as it was ("model", a mode id): fixed for a running
-    /// session, open for a new one. Nil from an older dinod.
-    var resume_keeps: [String]? = nil
-    /// Its mode switches in place (Claude's Shift+Tab) where it can, rather than by restarting it.
-    /// Nil from an older dinod.
-    var live_modes: Bool? = nil
-
-    /// A running session can't change `what` (see `resume_keeps`).
-    func keeps(_ what: String) -> Bool { resume_keeps?.contains(what) ?? false }
 
     var any: Bool { !modes.isEmpty || model || !efforts.isEmpty }
 
-    static let none = Knobs(modes: [], model: false, models: [], default_model: nil, efforts: [], restart: false)
+    static let none = Knobs(modes: [], model: false, models: [], default_model: nil, efforts: [])
 
     /// A mode in the agent's own words, else dino's.
     func modeLabel(_ id: String?) -> String {
@@ -550,10 +535,7 @@ extension Knobs {
         models = (try? c.decodeIfPresent([ModelInfo].self, forKey: .models)) ?? []
         default_model = try c.decodeIfPresent(String.self, forKey: .default_model)
         efforts = try c.decodeIfPresent([String].self, forKey: .efforts) ?? []
-        restart = try c.decodeIfPresent(Bool.self, forKey: .restart) ?? false
         mode_labels = try? c.decodeIfPresent([String: String].self, forKey: .mode_labels)
-        resume_keeps = try? c.decodeIfPresent([String].self, forKey: .resume_keeps)
-        live_modes = try? c.decodeIfPresent(Bool.self, forKey: .live_modes)
     }
 }
 
@@ -1103,11 +1085,6 @@ final class DinoConnection: @unchecked Sendable {
 
     func previewLog(session: String, name: String) throws -> String {
         try JSONDecoder().decode(PreviewLogResponse.self, from: send(["type": "preview_log", "id": session, "name": name])).text
-    }
-
-    /// Change mode, model or effort. The agent restarts, resuming its conversation; mid-turn, once the turn is over.
-    func setControls(session: String, controls: Controls) throws {
-        _ = try send(["type": "set_controls", "id": session, "controls": controls.json])
     }
 
     /// Stop a server the session's agent left running in the background.

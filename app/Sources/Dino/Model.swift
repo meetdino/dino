@@ -134,11 +134,11 @@ final class DinoModel: ObservableObject {
 
     /// The New Session sheet: agent, place, mode, model and effort.
     @Published var showNewSession = false
+    /// The main window's columns: the sidebar hidden or shown.
+    @Published var columns: NavigationSplitViewVisibility = .automatic
     @Published var showNewProject = false
     /// The new-session picker that's open (StartSession.swift): where, then which agent.
     @Published var startRequest: StartRequest?
-    /// The toolbar's mode, model or effort picker that's open (⇧⌘M, ⇧⌘I, ⇧⌘E).
-    @Published var controlPicker: ControlKind?
     /// A session worktree the user is about to close, and whether its changes come along.
     @Published var closingWorktree: ClosingWorktree?
     /// Clean Up… waiting on the user's yes.
@@ -445,7 +445,13 @@ final class DinoModel: ObservableObject {
         PowerState.shared.info = next
     }
 
-    private func apply(_ next: [SessionInfo], _ quotas: [QuotaInfo]) {
+    /// The session after `id` in `order` still in `live`, else the one before it.
+    static func beside(_ id: String?, in order: [String], live: Set<String>) -> String? {
+        guard let id, let i = order.firstIndex(of: id) else { return nil }
+        return order[(i + 1)...].first(where: live.contains) ?? order[..<i].last(where: live.contains)
+    }
+
+    func apply(_ next: [SessionInfo], _ quotas: [QuotaInfo]) {
         // The quick terminal's shell is its own, not a session in the sidebar.
         let quick = next.first { $0.id == QuickTerminal.shared.sessionID }
         QuickTerminal.shared.sessionAlive = quick.map { !$0.exited } ?? false
@@ -548,6 +554,8 @@ final class DinoModel: ObservableObject {
         if let id = selected, let s = next.first(where: { $0.id == id }), s.host == nil, let here = s.here,
            here != sessions.first(where: { $0.id == id })?.here { folder = URL(fileURLWithPath: here) }
         placeHandedOff(next)
+        // The selected session going: the sidebar as it was, for the one beside it.
+        let orderBefore = selected.map { id in !id.contains(":") && !next.contains { $0.id == id } } == true ? sidebarOrder : []
         if next != sessions { sessions = next }
         notePolled(sessions: true)
         syncTabs(next)
@@ -596,14 +604,15 @@ final class DinoModel: ObservableObject {
         // Rows that aren't sessions (subagents, runs) carry a "kind:" prefix: one of
         // those stays selected. Only a session that's gone falls back to another.
         let sessionGone = selected.map { !$0.contains(":") && !live.contains($0) } ?? true
-        if !startingShell, sessionGone, !(shownOne && tabs.isEmpty) {
-            // The one selected when the app last quit, else the one that last did something; once
-            // running, only among the tabs: with the last one closed, nothing is.
+        if !startingShell, sessionGone {
+            // The one selected when the app last quit, else the one that last did something. Once
+            // running, one that goes is followed by the one beside it in the sidebar, as when it's
+            // archived, else a tab, else nothing.
             // Through select(), so the terminal also takes keyboard focus on launch.
             let last = UserDefaults.standard.string(forKey: Self.lastSelectedKey).flatMap { live.contains($0) ? $0 : nil }
             let recent = raw.filter { !$0.exited }.min { ($0.output_ms_ago ?? .max) < ($1.output_ms_ago ?? .max) }
             let open = tabs.first { live.contains($0) }
-            select(shownOne ? open : last ?? recent?.id ?? next.first?.id)
+            select(shownOne ? Self.beside(selected, in: orderBefore, live: live) ?? open : last ?? recent?.id ?? next.first?.id)
         }
         // An update waiting for quiet installs now, restarting dino and dinod both (Updates.swift).
         if Updates.shared.pending?.whenIdle == true {
@@ -763,8 +772,7 @@ final class DinoModel: ObservableObject {
     /// as `super+,`, and an unbind takes away only a binding written the same way.
     static let menuKeys = ((["d", "shift+d", "alt+c", "w", "k", "alt+k", "j", "o", "n", "t", "shift+n", "alt+n", "ctrl+n", "alt+shift+n",
                              "comma", ",", "shift+backspace", "s", "shift+o", "alt+p", "alt+t", "shift+p", "shift+bracket_left", "shift+[",
-                             "shift+bracket_right", "shift+]", "shift+semicolon", "shift+;", "backslash", "\\", "shift+m", "shift+i",
-                             "shift+e", "alt+b", "ctrl+alt+b", "shift+k"]
+                             "shift+bracket_right", "shift+]", "shift+semicolon", "shift+;", "backslash", "\\", "alt+b", "ctrl+alt+b", "shift+k"]
         + (1 ... 9).flatMap { ["\($0)", "digit_\($0)"] })
         .map { "super+\($0)" }
         // Ctrl+Tab cycles sessions, ⌃` swaps split panes, ⌘/ lists shortcuts, ⇧⌘A archives, ⇧⌘F
@@ -1332,18 +1340,6 @@ final class DinoModel: ObservableObject {
     func mergePR(_ session: String) async throws {
         let pr = try await Task.detached { try DinoConnection(path: DinoEnvironment.socketPath).prMerge(session: session) }.value
         acted[session] = pr
-    }
-
-    /// Turn automatic fixing or merging of the session's PR on or off; the next poll shows it.
-    /// The agent restarts with them, resuming its conversation; mid-turn, once the turn is over.
-    func setControls(_ session: String, _ controls: Controls) {
-        Task.detached {
-            do {
-                try DinoConnection(path: DinoEnvironment.socketPath).setControls(session: session, controls: controls)
-            } catch {
-                await MainActor.run { self.error = "\(error)" }
-            }
-        }
     }
 
     /// Stop a server the agent left running; the agent sees its command end.
