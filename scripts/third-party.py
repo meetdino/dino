@@ -35,9 +35,9 @@ PACKAGES = {"libghostty-spm": "2.2.2026101301", "MSDisplayLink": "2.2.1", "Spark
 
 GHOSTTY = "1e9e14af5df14211892f5fc15fd21a49c7d94868"  # libghostty-spm 2.2.2026101301's Ghostty.ref
 
-# The SQLite compiled into the Linux binary is libsqlite3-sys's copy (its sqlite3/sqlite3.h says
+# The SQLite compiled into the dino binary is libsqlite3-sys's copy (its sqlite3/sqlite3.h says
 # the version): this one's, as Cargo.lock resolves it.
-LIBSQLITE3_SYS = ("0.35.0", "3.50.2")
+LIBSQLITE3_SYS = ("0.39.1", "3.54.1")
 
 # What ships besides the Rust crates: (name, version, source, what it is and where it ships,
 # SPDX license, [(license, file in packaging/licenses/native/ or a path in this repository)],
@@ -100,8 +100,7 @@ NATIVE = [
      "In the dino binary's bash integration.", "MIT",
      [("MIT License", "crates/dino-daemon/shell-integration/bash/LICENSE-bash-preexec.md")], None),
     ("SQLite", LIBSQLITE3_SYS[1], "https://sqlite.org",
-     f"Compiled into the Linux dino binary (libsqlite3-sys {LIBSQLITE3_SYS[0]}'s copy); on a Mac, "
-     "dino uses macOS's own.", "blessing (public domain)",
+     f"Compiled into the dino binary (libsqlite3-sys {LIBSQLITE3_SYS[0]}'s copy).", "blessing (public domain)",
      [("SQLite's public domain dedication", "native/sqlite.txt")], None),
     ("MSDisplayLink", PACKAGES["MSDisplayLink"], "https://github.com/Lakr233/MSDisplayLink",
      "Linked into the app.", "MIT", [("MIT License", "native/msdisplaylink.txt")], None),

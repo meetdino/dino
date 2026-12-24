@@ -44,14 +44,14 @@ Written by scripts/third-party.py from packaging/licenses/ and Cargo.lock; don't
   Ghostty 1.3.1's color themes, generated from it, in the app's resources.
 - bash-preexec, MIT. https://github.com/rcaloras/bash-preexec
   In the dino binary's bash integration.
-- SQLite 3.50.2, blessing (public domain). https://sqlite.org
-  Compiled into the Linux dino binary (libsqlite3-sys 0.35.0's copy); on a Mac, dino uses macOS's own.
+- SQLite 3.54.1, blessing (public domain). https://sqlite.org
+  Compiled into the dino binary (libsqlite3-sys 0.39.1's copy).
 - MSDisplayLink 2.2.1, MIT. https://github.com/Lakr233/MSDisplayLink
   Linked into the app.
 - Sparkle 2.10.0, MIT AND BSD-2-Clause AND Zlib. https://github.com/sparkle-project/Sparkle
   The app's updater: Contents/Frameworks/Sparkle.framework. Includes bsdiff, sais-lite, orlp/ed25519 and SUSignatureVerifier, whose notices are in its license.
 
-## Rust crates in the dino binary (193)
+## Rust crates in the dino binary (191)
 
 The dino binary is the dino command and dinod, in Contents/Helpers of the app and alone
 in the CLI tarball.
@@ -99,7 +99,6 @@ in the CLI tarball.
 - fallible-streaming-iterator 0.1.9, MIT OR Apache-2.0. https://github.com/sfackler/fallible-streaming-iterator
 - filedescriptor 0.8.3, MIT. https://github.com/wezterm/wezterm
 - fnv 1.0.7, Apache-2.0  OR  MIT. https://github.com/servo/rust-fnv
-- foldhash 0.1.5, Zlib. https://github.com/orlp/foldhash
 - foldhash 0.2.0, Zlib. https://github.com/orlp/foldhash
 - form_urlencoded 1.2.3, MIT OR Apache-2.0. https://github.com/servo/rust-url
 - futures-channel 0.3.34, MIT OR Apache-2.0. https://github.com/rust-lang/futures-rs
@@ -113,9 +112,8 @@ in the CLI tarball.
 - getrandom 0.2.17, MIT OR Apache-2.0. https://github.com/rust-random/getrandom
 - getrandom 0.4.3, MIT OR Apache-2.0. https://github.com/rust-random/getrandom
 - h2 0.4.19, MIT. https://github.com/hyperium/h2
-- hashbrown 0.15.5, MIT OR Apache-2.0. https://github.com/rust-lang/hashbrown
 - hashbrown 0.17.1, MIT OR Apache-2.0. https://github.com/rust-lang/hashbrown
-- hashlink 0.10.0, MIT OR Apache-2.0. https://github.com/kyren/hashlink
+- hashlink 0.12.3, MIT OR Apache-2.0. https://github.com/djc/hashlink
 - hex 0.4.3, MIT OR Apache-2.0. https://github.com/KokaKiwi/rust-hex
 - home 0.5.12, MIT OR Apache-2.0. https://github.com/rust-lang/cargo
 - http 1.5.0, MIT OR Apache-2.0. https://github.com/hyperium/http
@@ -140,7 +138,7 @@ in the CLI tarball.
 - ipnet 2.12.2, MIT OR Apache-2.0. https://github.com/krisprice/ipnet
 - itoa 1.0.18, MIT OR Apache-2.0. https://github.com/dtolnay/itoa
 - libc 0.2.190, MIT OR Apache-2.0. https://github.com/rust-lang/libc
-- libsqlite3-sys 0.35.0, MIT. https://github.com/rusqlite/rusqlite
+- libsqlite3-sys 0.39.1, MIT. https://github.com/rusqlite/rusqlite
 - linux-raw-sys 0.12.1, Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. https://github.com/sunfishcode/linux-raw-sys
 - litemap 0.8.3, Unicode-3.0. https://github.com/unicode-org/icu4x
 - litrs 1.0.0, MIT OR Apache-2.0. https://github.com/LukasKalbertodt/litrs
@@ -169,7 +167,7 @@ in the CLI tarball.
 - regex-syntax 0.8.11, MIT OR Apache-2.0. https://github.com/rust-lang/regex
 - reqwest 0.13.5, MIT OR Apache-2.0. https://github.com/seanmonstar/reqwest
 - ring 0.17.14, Apache-2.0 AND ISC. https://github.com/briansmith/ring
-- rusqlite 0.37.0, MIT. https://github.com/rusqlite/rusqlite
+- rusqlite 0.41.1, MIT. https://github.com/rusqlite/rusqlite
 - rustix 1.1.5, Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. https://github.com/bytecodealliance/rustix
 - rustix-openpty 0.2.0, Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT. https://github.com/sunfishcode/rustix-openpty
 - rustls 0.23.46, Apache-2.0 OR ISC OR MIT. https://github.com/rustls/rustls
@@ -2752,7 +2750,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License
 
-Used by libsqlite3-sys 0.35.0, rusqlite 0.37.0.
+Used by libsqlite3-sys 0.39.1, rusqlite 0.41.1.
 
 ```text
 Copyright (c) 2014 The rusqlite developers
@@ -2921,7 +2919,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License
 
-Used by hashbrown 0.15.5, hashbrown 0.17.1.
+Used by hashbrown 0.17.1.
 
 ```text
 Copyright (c) 2016 Amanieu d'Antras
@@ -5615,7 +5613,7 @@ The copyright/license for each individual theme belongs to the author of that th
 
 ### MIT License
 
-Used by hashlink 0.10.0.
+Used by hashlink 0.12.3.
 
 ```text
 This work is derived in part from the `linked-hash-map` crate, Copyright (c)
@@ -6433,7 +6431,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 ### SQLite's public domain dedication
 
-Used by SQLite 3.50.2.
+Used by SQLite 3.54.1.
 
 ```text
 The author disclaims copyright to this source code.  In place of
@@ -7063,7 +7061,7 @@ PERFORMANCE OF THIS SOFTWARE.
 
 ### zlib License
 
-Used by foldhash 0.1.5, foldhash 0.2.0.
+Used by foldhash 0.2.0.
 
 ```text
 Copyright (c) 2024 Orson Peters
