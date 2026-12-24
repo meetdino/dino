@@ -43,10 +43,10 @@ pub(crate) struct Died {
 }
 
 /// The signal exit code `code` says ended a program, as a shell gives it (128 and its number). Not
-/// those the user's own keys send (⌃C, ⌃\), nor ⌃Z's, whose program is only suspended.
+/// those the user's own keys send (⌃C, ⌃\).
 fn signal(code: u32) -> Option<i32> {
     let n = i32::try_from(code).ok()? - 128;
-    ((1..32).contains(&n) && ![libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP].contains(&n)).then_some(n)
+    ((1..32).contains(&n) && ![libc::SIGINT, libc::SIGQUIT].contains(&n)).then_some(n)
 }
 
 /// What `agent` died of, by its exit `code`, having run for `ran`, the user last typing to it
@@ -166,6 +166,13 @@ fn in_shell(d: &Daemon, s: &Arc<Session>) {
             *held = None;
             return;
         }
+        // What the shell says of it is how it ended only once it has.
+        if typed::suspended(s, &gone.typed) {
+            say(s, &format!("{} {}", gone.typed.agent, typed::SUSPENDED));
+            *s.came_back.lock().unwrap() = Some((typed::SUSPENDED.into(), Instant::now()));
+            *held = None;
+            return;
+        }
         let code = s.pane.shared.last_exit.lock().unwrap().unwrap_or(0) as u32;
         let typed = s.typed.lock().unwrap().map(|t| gone.at.saturating_duration_since(t));
         let Some(how) = died_of(&gone.typed.agent, code, gone.ran, typed) else {
@@ -232,7 +239,7 @@ mod tests {
         assert_eq!(of("pi", 137).as_deref(), Some("was killed by signal 9"));
         assert_eq!(of("codex", 1).as_deref(), Some("stopped with an error (code 1)"), "Codex's way out on SIGTERM");
         // The user quit it (/exit, ⌃C) or suspended it (⌃Z), or it's an agent whose codes aren't known.
-        for (agent, code) in [("claude", 0), ("codex", 0), ("claude", 130), ("claude", 128 + libc::SIGTSTP as u32), ("pi", 1)] {
+        for (agent, code) in [("claude", 0), ("codex", 0), ("claude", 130), ("pi", 1)] {
             assert_eq!(of(agent, code), None, "{agent} {code}");
         }
         // It never got going; the user was typing to it.

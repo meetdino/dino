@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use dino_core::agent::{Agent, agent};
 use dino_core::controls::{self, Controls};
-use dino_core::found::{FoundSession, Source};
+use dino_core::found::{self, FoundSession, Source};
 use dino_core::settings::Settings;
 
 use super::{Daemon, Session, conversation_of, keeps_terminal, killed, mode, runner, save, send_input, stop};
@@ -304,6 +304,14 @@ fn type_back(s: &Session, line: &str, prompts: u64) {
         std::thread::sleep(Duration::from_millis(100));
     }
     send_input(s, line, true);
+}
+
+pub(crate) const SUSPENDED: &str = "is suspended in its shell: type fg there to go on with it";
+
+/// Agent `t` of shell `s` is there still, though not in front (Ctrl-Z, or a signal that stops a program).
+pub(crate) fn suspended(s: &Session, t: &Typed) -> bool {
+    let there = s.pane.pid().and_then(found::inside).filter(|f| f.agent == t.agent);
+    there.is_some_and(|f| f.session_id.is_empty() || Some(f.session_id) == t.conversation)
 }
 
 /// `s`'s typed agent has gone: what dino followed of it goes too, and the shell is a plain shell.
