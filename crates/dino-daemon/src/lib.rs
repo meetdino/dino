@@ -1806,7 +1806,6 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 match session {
                     Some(s) if !s.pane.is_exited() => {
                         peers::pasted(d, &s, &text, submit);
-                        send_input(&s, &text, submit);
                         Response::Ok
                     }
                     Some(_) => Response::Error { message: format!("{id} has exited") },
@@ -6295,6 +6294,46 @@ while (sysread(STDIN, my $c, 1)) { open(my $f, ">>", "GOT"); print $f $c; close 
             peers::deliver(&d);
             std::fs::read_to_string(&got).is_ok_and(|g| g.contains("are you there"))
         });
+        kill(&d, &id);
+    }
+
+    /// What's half typed at the Mac, submitted by a client: a message that waits for that goes in
+    /// after its Return, never between the two.
+    #[test]
+    fn a_message_never_joins_what_is_being_submitted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-joined");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, got) = (dir.join("claude"), dir.join("got"));
+        let _ = std::fs::remove_file(&got);
+        let fake = "#!/usr/bin/perl\nsystem('stty raw -echo');\nwhile (sysread(STDIN, my $c, 1)) { open(my $f, '>>', 'GOT'); print $f $c; close $f; }\n";
+        std::fs::write(&program, fake.replace("GOT", &got.display().to_string())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo { agent_id: "claude".into(), short: "claude".into(), label: "Claude Code".into(), program: program.display().to_string(), ..shell() };
+        let d = test_daemon(vec![claude]);
+        let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        wait_for("it reading keys", || s.pane.reads_keys());
+        d.proxy.stats.report(&id, Activity::Done);
+        peers::pasted(&d, &s, "half ", false);
+        assert!(peers::user_message(&d, &id, "three", None).unwrap().is_some(), "queued");
+        // dinod looks for what to deliver all along.
+        let looking = Arc::new(AtomicBool::new(true));
+        let look = {
+            let (d, looking) = (d.clone(), looking.clone());
+            std::thread::spawn(move || {
+                while looking.load(Ordering::Relaxed) {
+                    peers::deliver(&d);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            })
+        };
+        peers::pasted(&d, &s, "typed", true);
+        let read = || std::fs::read_to_string(&got).unwrap_or_default();
+        wait_for("both", || read().matches('\r').count() == 2);
+        looking.store(false, Ordering::Relaxed);
+        look.join().unwrap();
+        assert_eq!(read(), "half typed\rthree\r");
         kill(&d, &id);
     }
 

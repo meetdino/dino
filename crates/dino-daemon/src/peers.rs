@@ -774,13 +774,13 @@ pub(crate) fn keys(d: &Daemon, s: &Session, keys: &[u8]) {
     s.draft.lock().unwrap().keys(keys, turns);
 }
 
-/// Text pasted into `s` for a client (`SendInput`), and submitted if `submit`.
+/// Type `text` into `s` for a client (`SendInput`), and submit it if `submit`.
 pub(crate) fn pasted(d: &Daemon, s: &Session, text: &str, submit: bool) {
-    let mut draft = s.draft.lock().unwrap();
+    // In its input until its Return has gone in: a message typed in meanwhile would join it.
+    s.draft.lock().unwrap().pasted(text, d.proxy.stats.session(&s.id).turns);
+    send_input(s, text, submit);
     if submit {
-        draft.submitted();
-    } else {
-        draft.pasted(text, d.proxy.stats.session(&s.id).turns);
+        s.draft.lock().unwrap().submitted();
     }
 }
 
