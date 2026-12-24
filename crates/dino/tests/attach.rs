@@ -163,3 +163,87 @@ fn an_error_with_no_terminal_to_say_it_on_is_no_crash() {
     let status = cmd.status().unwrap();
     assert_eq!(status.code(), Some(1), "failed, without a panic: {status:?}");
 }
+
+/// Input from elsewhere that ends (a pipe, /dev/null) ends attach, and leaves the terminal it
+/// draws in as it found it: out of raw mode, its modes undone. Before, it exited raw, and the
+/// shell after it took no Enter.
+#[test]
+fn input_that_ends_leaves_the_terminal_as_it_was() {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    let dir = Dir(PathBuf::from("/tmp").join(format!("dino-attach-eof-{}", std::process::id())));
+    for d in ["home/Library", "dino"] {
+        std::fs::create_dir_all(dir.0.join(d)).unwrap();
+    }
+    std::fs::write(dir.0.join("home/Library/LaunchAgents"), "").unwrap();
+    std::fs::write(dir.0.join("dino/settings.toml"), "[machine]\ncomputer_use = false\n").unwrap();
+    let run = |program: &str| {
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
+            .env("HOME", dir.0.join("home"))
+            .env("ZDOTDIR", dir.0.join("home"))
+            .env("HISTFILE", "/dev/null")
+            .env("DINO_HOME", dir.0.join("dino"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHELL", "/bin/sh")
+            .env("TERM", "xterm-256color")
+            .current_dir(dir.0.join("home"));
+        cmd
+    };
+    let new = run(env!("CARGO_BIN_EXE_dino")).args(["new", "shell"]).stdin(Stdio::null()).output().unwrap();
+    assert!(new.status.success(), "{}", String::from_utf8_lossy(&new.stderr));
+    let id = String::from_utf8_lossy(&new.stdout).trim().to_string();
+
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: two descriptors out, owned below.
+    assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
+    // SAFETY: flags on a descriptor just opened.
+    unsafe {
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
+    }
+    let (mut master, slave) = unsafe { (std::fs::File::from(OwnedFd::from_raw_fd(master)), OwnedFd::from_raw_fd(slave)) };
+    // Under a shell that then says how the terminal was left (attach as its session's leader would
+    // take the terminal with it as it exits), its input not the terminal: raw mode is set on the
+    // terminal it runs in, /dev/tty.
+    let mut sh = run("/bin/sh");
+    sh.args(["-c", r#""$0" attach --fresh "$1"; echo "attach ended: $?"; stty -a </dev/tty"#, env!("CARGO_BIN_EXE_dino"), &id]);
+    sh.stdin(Stdio::null()).stdout(slave.try_clone().unwrap()).stderr(slave.try_clone().unwrap());
+    // SAFETY: setsid and taking the terminal as its own, between fork and exec.
+    unsafe {
+        sh.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(1, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    };
+    let mut sh = sh.spawn().unwrap();
+    drop(slave);
+    // Read as a terminal does, or its writes wait for room.
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut drain = |seen: &mut Vec<u8>| {
+        while let Ok(n @ 1..) = master.read(&mut buf) {
+            seen.extend_from_slice(&buf[..n]);
+        }
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        drain(&mut seen);
+        if sh.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(Instant::now() < until, "attach still runs with its input over: {:?}", String::from_utf8_lossy(&seen));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drain(&mut seen);
+    let said = String::from_utf8_lossy(&seen);
+    assert!(said.contains("attach ended: 0"), "{said:?}");
+    let after = &said[said.find("attach ended").unwrap()..];
+    assert!(after.contains(" icanon") && after.contains(" echo ") && !after.contains("-icanon"), "left in raw mode: {after:?}");
+    assert!(said.contains("\x1b[?1004l"), "its focus reports left on: {said:?}");
+}

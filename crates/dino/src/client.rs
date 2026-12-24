@@ -1,6 +1,6 @@
 //! Talking to dinod: start it on demand, make requests, attach terminal streams.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -329,9 +329,19 @@ fn relay(id: &str, fresh: bool) -> anyhow::Result<()> {
                 // A signal isn't the end of input; stopping here would leave a pane that ignores keys.
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 // The terminal has gone: nothing comes from it again, nor goes to it.
-                Err(_) => std::process::exit(0),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EIO | libc::ENXIO)) => std::process::exit(0),
+                Err(e) => {
+                    let _ = restore_terminal(&mut Screen(io::stdout()));
+                    crate::out::error(&anyhow::anyhow!("couldn't read this terminal: {e}"));
+                    std::process::exit(1);
+                }
             };
             if n == 0 {
+                // Input from elsewhere (a pipe, /dev/null) ended: the terminal is still there, and
+                // left as it was found.
+                if !stdin.is_terminal() {
+                    let _ = restore_terminal(&mut Screen(io::stdout()));
+                }
                 std::process::exit(0);
             }
             let (keys, focused) = take_focus(&buf[..n]);
@@ -458,10 +468,15 @@ fn relay(id: &str, fresh: bool) -> anyhow::Result<()> {
         ended.store(false, Ordering::Relaxed);
         held = Some((Vec::new(), Instant::now()));
     }
+    Ok(restore_terminal(&mut stdout)?)
+}
+
+/// Leave the terminal usable: out of raw mode, and modes the session's program may have left on
+/// undone.
+fn restore_terminal(stdout: &mut Screen) -> io::Result<()> {
     crossterm::terminal::disable_raw_mode()?;
-    // Leave the terminal usable: undo modes the app may have left on.
     stdout.write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[?1004l\x1b[?25h\x1b[<u\x1b[0m\r\n")?;
-    Ok(())
+    stdout.flush()
 }
 
 const FOCUS_ON: &[u8] = b"\x1b[?1004h";
