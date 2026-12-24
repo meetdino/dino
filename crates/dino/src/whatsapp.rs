@@ -65,6 +65,9 @@ const SETTLE: Duration = Duration::from_secs(1);
 /// A receiver's turn over and saying nothing for this long, or its prompt not in its conversation,
 /// said nothing.
 const GIVE_UP: Duration = Duration::from_secs(30);
+/// A question is the user's once it has stood this long: one a hook of theirs answers (a bypass
+/// session's permission prompts), or they do at the Mac, isn't.
+const STANDS: Duration = Duration::from_secs(10);
 /// At most one message about a session this often; one held back goes out when it's up.
 const PING_GAP: Duration = Duration::from_secs(60);
 /// Characters of an agent's reply in a ping, the end of it.
@@ -353,7 +356,8 @@ pub(crate) struct Bot {
     /// or restart doesn't unmute it.
     dir: Option<PathBuf>,
     pinged: HashMap<String, Instant>,
-    /// Pings held back by `PING_GAP`, and when they may go.
+    /// Pings for questions that still stand, and when they may go: after `STANDS`, and `PING_GAP`
+    /// after the one before.
     held: HashMap<String, Instant>,
     /// The receiver, by id, as dinod last said.
     receiver: Option<String>,
@@ -490,8 +494,11 @@ impl Bot {
             if first || !status::is_agent(s) {
                 continue;
             }
-            if now_is == Status::NeedsYou && was.is_some_and(|w| w != Status::NeedsYou) {
-                self.ping(s, now, &mut out, dino);
+            if now_is != Status::NeedsYou {
+                self.held.remove(&s.id);
+            } else if was.is_some_and(|w| w != Status::NeedsYou) && !self.muted {
+                let gap = self.pinged.get(&s.id).map_or(now, |t| *t + PING_GAP);
+                self.held.insert(s.id.clone(), gap.max(now + STANDS));
             }
         }
         self.seen.retain(|id, _| sessions.iter().any(|s| &s.id == id));
@@ -508,8 +515,9 @@ impl Bot {
                     continue;
                 }
                 let mine = self.receiver.as_deref() == Some(id.as_str());
-                // Sent to the receiver: its answer says so.
-                if sent && mine {
+                // Sent to the receiver: its answer says so. Sent for the receiver: it said it would be.
+                let relayed = self.receiver.is_some() && q.from == self.receiver;
+                if sent && (mine || relayed) {
                     continue;
                 }
                 // From a number, to it; one the receiver relayed (from it), to whoever last wrote to it.
@@ -539,6 +547,7 @@ impl Bot {
     /// dinod went away: when it's back, how things are then is where pings start from.
     pub(crate) fn on_down(&mut self) {
         self.up = false;
+        self.held.clear();
         self.pending = None;
     }
 
@@ -770,24 +779,7 @@ impl Bot {
         self.pending = Some(Pending { n, text, at: now, since });
     }
 
-    fn ping(&mut self, s: &SessionInfo, now: Instant, out: &mut Vec<Out>, dino: &mut dyn Dino) {
-        if self.muted {
-            return;
-        }
-        match self.pinged.get(&s.id) {
-            Some(t) if now.duration_since(*t) < PING_GAP => {
-                self.held.entry(s.id.clone()).or_insert(*t + PING_GAP);
-            }
-            _ => {
-                out.push(Out::Ping(about(s, dino)));
-                self.pinged.insert(s.id.clone(), now);
-                self.held.remove(&s.id);
-            }
-        }
-    }
-
-    /// Held pings whose minute is up: about the session as it is now, if it's still waiting on you
-    /// (answered at the Mac meanwhile, it's not news).
+    /// Held pings that are due: about the session as it is now.
     pub(crate) fn on_tick(&mut self, now: Instant, dino: &mut dyn Dino) -> Vec<Out> {
         let due: Vec<String> = self.held.iter().filter(|(_, t)| **t <= now).map(|(id, _)| id.clone()).collect();
         let mut out = vec![];
@@ -803,9 +795,6 @@ impl Bot {
         for id in due {
             self.held.remove(&id);
             let Some(s) = self.sessions.iter().find(|s| s.id == id).cloned() else { continue };
-            if self.muted || s.exited || Status::of(&s) != Status::NeedsYou {
-                continue;
-            }
             out.push(Out::Ping(about(&s, dino)));
             self.pinged.insert(id, now);
         }
@@ -1951,10 +1940,10 @@ mod tests {
         assert_eq!(says(&mut bot, &mut fake, "/status"), "dino isn't running.");
     }
 
-    /// What the receiver queued for another session: whoever last wrote to it hears when it goes
-    /// in, or that it won't; nobody hears of what was dropped with /cancel.
+    /// What the receiver queued for another session: whoever last wrote to it hears if it won't go
+    /// in, not that it did (the receiver said it would); nobody of what was dropped with /cancel.
     #[test]
-    fn what_the_receiver_queued_is_told_when_it_goes_in() {
+    fn what_the_receiver_queued_is_told_when_it_wont_go_in() {
         let mut fake = Fake { sessions: vec![session("1", "api", "claude", Some("working"))], ..Default::default() };
         let mut bot = Bot::default();
         let t0 = Instant::now();
@@ -1966,15 +1955,14 @@ mod tests {
         assert!(fake.answers(&mut bot, "Queued for api: it's working.", t0).len() == 1);
         fake.sessions[0].activity = Some("done".into());
         fake.deliver(0);
-        let out = state(&mut bot, &mut fake, t0);
-        assert!(out.contains(&Out::To(ME.into(), "Sent to api now (waited 3 min): \"run the tests\"".into())), "{out:?}");
+        assert!(state(&mut bot, &mut fake, t0).is_empty());
         // A bot started again, not knowing who asked: everyone allowed.
         let mut bot = Bot::default();
         fake.sessions[0].activity = Some("working".into());
         fake.message("1", "and lint", &r).unwrap();
         assert!(state(&mut bot, &mut fake, t0).is_empty());
         fake.deliver(0);
-        assert_eq!(state(&mut bot, &mut fake, t0), [Out::Ping("Sent to api now (waited 3 min): \"and lint\"".into())]);
+        assert!(state(&mut bot, &mut fake, t0).is_empty());
         // Dropped with /cancel: not news. Ended with one waiting: told.
         fake.message("1", "dropped", &r).unwrap();
         state(&mut bot, &mut fake, t0);
@@ -2050,27 +2038,40 @@ mod tests {
         fake.sessions[0].activity = Some("working".into());
         assert!(state(&mut bot, &mut fake, at(1)).is_empty());
         fake.sessions[0].activity = Some("done".into());
-        // Starting to wait on you: one ping, once.
+        // Waiting on you, but answered at once (by a hook of yours): not news, though it asks
+        // again and again.
+        for s in 0..8 {
+            fake.sessions[0].activity = Some("needs:Run: ls?".into());
+            assert!(state(&mut bot, &mut fake, t0 + Duration::from_millis(2000 + s * 1000)).is_empty());
+            fake.sessions[0].activity = Some("working".into());
+            assert!(state(&mut bot, &mut fake, t0 + Duration::from_millis(2060 + s * 1000)).is_empty());
+        }
+        assert_eq!(bot.next_due(), None);
+        // Still waiting on you after a while: one ping, once.
         fake.sessions[0].activity = Some("needs:Run: ls?".into());
-        assert_eq!(state(&mut bot, &mut fake, at(2)), [Out::Ping("claude · needs you: Run: ls? · app\n\nlatest of claude".into())]);
-        assert!(state(&mut bot, &mut fake, at(3)).is_empty(), "once");
+        assert!(state(&mut bot, &mut fake, at(20)).is_empty());
+        assert_eq!(bot.next_due(), Some(at(20) + STANDS));
+        assert!(tick(&mut bot, &mut fake, at(29)).is_empty());
+        assert_eq!(tick(&mut bot, &mut fake, at(30)), [Out::Ping("claude · needs you: Run: ls? · app\n\nlatest of claude".into())]);
+        assert!(state(&mut bot, &mut fake, at(31)).is_empty(), "once");
         // Again within the minute: held, and sent when it's up if it's still waiting, as it is then.
         fake.sessions[0].activity = Some("working".into());
-        state(&mut bot, &mut fake, at(10));
+        state(&mut bot, &mut fake, at(40));
         fake.sessions[0].activity = Some("needs:Run: rm?".into());
-        assert!(state(&mut bot, &mut fake, at(20)).is_empty());
-        assert_eq!(bot.next_due(), Some(at(2) + PING_GAP));
-        assert!(tick(&mut bot, &mut fake, at(59)).is_empty());
-        assert_eq!(tick(&mut bot, &mut fake, at(62)), [Out::Ping("claude · needs you: Run: rm? · app\n\nlatest of claude".into())]);
+        assert!(state(&mut bot, &mut fake, at(50)).is_empty());
+        assert_eq!(bot.next_due(), Some(at(30) + PING_GAP));
+        assert!(tick(&mut bot, &mut fake, at(89)).is_empty());
+        assert_eq!(tick(&mut bot, &mut fake, at(90)), [Out::Ping("claude · needs you: Run: rm? · app\n\nlatest of claude".into())]);
         assert_eq!(bot.next_due(), None);
         // One held back that was answered at the Mac by then isn't sent.
         fake.sessions[0].activity = Some("working".into());
-        state(&mut bot, &mut fake, at(63));
+        state(&mut bot, &mut fake, at(91));
         fake.sessions[0].activity = Some("needs:Bash".into());
-        assert!(state(&mut bot, &mut fake, at(64)).is_empty());
+        assert!(state(&mut bot, &mut fake, at(92)).is_empty());
         fake.sessions[0].activity = Some("done".into());
-        assert!(state(&mut bot, &mut fake, at(65)).is_empty());
-        assert!(tick(&mut bot, &mut fake, at(130)).is_empty());
+        assert!(state(&mut bot, &mut fake, at(93)).is_empty());
+        assert_eq!(bot.next_due(), None);
+        assert!(tick(&mut bot, &mut fake, at(160)).is_empty());
         fake.sessions[0].activity = Some("working".into());
         state(&mut bot, &mut fake, at(202));
 
@@ -2087,19 +2088,23 @@ mod tests {
         fake.sessions[1].activity = Some("working".into());
         state(&mut bot, &mut fake, at(400));
         fake.sessions[1].activity = Some("needs:Bash".into());
-        assert_eq!(state(&mut bot, &mut fake, at(401)), [Out::Ping("asks · needs you: Bash · app\n\nlatest of asks".into())]);
+        assert!(state(&mut bot, &mut fake, at(401)).is_empty());
+        assert_eq!(tick(&mut bot, &mut fake, at(411)), [Out::Ping("asks · needs you: Bash · app\n\nlatest of asks".into())]);
         // The receiver's own turns are its answers, not pings; its asking for something is.
         assert!(from(&mut bot, &mut fake, ME, "again?", NOW_MS).is_empty());
         assert_eq!(fake.answers(&mut bot, "again", at(500)), [Out::To(ME.into(), "again".into())]);
         let r = fake.receiver_at();
         fake.sessions[r].activity = Some("needs:Bash".into());
-        assert!(matches!(state(&mut bot, &mut fake, at(600)).as_slice(), [Out::Ping(t)] if t.starts_with("whatsapp · needs you")));
+        assert!(state(&mut bot, &mut fake, at(600)).is_empty());
+        assert!(matches!(tick(&mut bot, &mut fake, at(610)).as_slice(), [Out::Ping(t)] if t.starts_with("whatsapp · needs you")));
 
         // dinod gone and back: how things are then is the start again.
         fake.sessions[0].activity = Some("working".into());
         state(&mut bot, &mut fake, at(700));
-        bot.on_down();
         fake.sessions[0].activity = Some("needs:Bash".into());
+        assert!(state(&mut bot, &mut fake, at(701)).is_empty());
+        bot.on_down();
+        assert_eq!(bot.next_due(), None);
         assert!(state(&mut bot, &mut fake, at(800)).is_empty());
         assert!(state(&mut bot, &mut fake, at(801)).is_empty());
     }
@@ -2537,7 +2542,8 @@ mod tests {
             fake.sessions[0].activity = Some("working".into());
             state(bot, fake, t0 + Duration::from_secs(at));
             fake.sessions[0].activity = Some("needs:Bash".into());
-            state(bot, fake, t0 + Duration::from_secs(at + 1))
+            state(bot, fake, t0 + Duration::from_secs(at + 1));
+            tick(bot, fake, t0 + Duration::from_secs(at + 1) + STANDS)
         };
         let mut bot = Bot::in_dir(&dir);
         state(&mut bot, &mut fake, t0);

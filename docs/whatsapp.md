@@ -103,7 +103,7 @@ Mac, tell it things.
 What the receiver sends another session counts as yours: it reaches agents in bypass mode, which
 another session's agent can't message, and if that session is busy, has a question on its screen
 or something typed in it at the Mac, it's queued in dino rather than refused. The receiver is told
-it was queued; you're told when it goes in.
+it was queued, and says so; you're told if it can't go in after all.
 
 ## Commands
 
@@ -119,14 +119,13 @@ whatever the receiver is doing, in any case:
 | `/help` | This list, short |
 
 Queued messages wait in dino, not in `dino whatsapp run`: they're still sent if it stops or
-restarts meanwhile, and you're told when they go in once it's running again; they outlive dino
-restarting or updating too. A message queued for a session that ends is dropped, and you're
-told.
+restarts meanwhile, and they outlive dino restarting or updating too. A message queued for a
+session that ends is dropped, and you're told.
 
-While not muted, each allowed number gets a message when a session's agent starts waiting on you
-(a permission prompt, a question only on its screen), with what it said last: at most one a minute
-for each session, the next one sent when the minute is up if it's still waiting. A turn ending
-isn't messaged: ask the receiver, or send `/status`. What's already waiting when
+While not muted, each allowed number gets a message when a session's agent has waited on you for
+10 seconds (a permission prompt, a question only on its screen), with what it said last: at most one
+a minute for each session. A prompt a hook of yours answers, or you do at the Mac, isn't messaged,
+nor is a turn ending: ask the receiver, or send `/status`. What's already waiting when
 `dino whatsapp run` starts isn't sent; `/status` shows it.
 
 A message that reaches the Mac more than 10 minutes after you sent it (your phone was offline, the
