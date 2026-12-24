@@ -59,8 +59,8 @@ pub(crate) fn fork(d: &Daemon, id: &str, name: Option<String>, worktree: bool, p
     let restore = SavedSession {
         id: new,
         name: free_name(d, &launcher),
+        args: super::reopened(d, &launcher, s.agent_args()),
         launcher,
-        args: s.agent_args(),
         cwd: s.agent_cwd().display().to_string(),
         started_at: now_secs(),
         // The mode it's in now, which it may have switched to since it started.

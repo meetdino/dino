@@ -44,8 +44,32 @@ final class HeadlessRunTests: XCTestCase {
         XCTAssertEqual(model.selected, "a2")
         model.cycle(by: 1)
         XCTAssertEqual(model.selected, "a1", "round past it")
-        // Still a session: what counts running work (the question before quitting) sees it.
-        XCTAssertEqual(model.sessions.count, 3)
+    }
+
+    /// Quitting asks about one that's still going, and not about one that's done.
+    func testQuittingAsksAboutOneOnlyWhileItRuns() {
+        let model = DinoModel()
+        model.sessions = [run]
+        XCTAssertEqual(model.quitAsksAbout.map(\.id), ["run"])
+        model.sessions = [session("run", "lin-rea-1", ["headless": true, "exited": true, "exit_code": 0])]
+        XCTAssertEqual(model.quitAsksAbout, [])
+        // Failed, dinod lists it as any session.
+        model.sessions = [session("run", "lin-rea-1", ["exited": true, "exit_code": 1])]
+        XCTAssertEqual(model.quitAsksAbout.map(\.id), ["run"])
+        XCTAssertEqual(model.sidebarOrder, ["run"])
+    }
+
+    /// Rename… needs a name on screen to type over: an opened run may have no row and no tab.
+    func testRenameIsOffWithNoNameToTypeOver() {
+        let model = DinoModel()
+        model.sessions = [docs, run]
+        // Tabs are kept from one model to the next.
+        model.tabs = []
+        XCTAssertTrue(model.canRename("a2"))
+        XCTAssertFalse(model.canRename("run"))
+        XCTAssertFalse(model.canRename(nil))
+        model.tabs = ["run"]
+        XCTAssertTrue(model.canRename("run"), "in its tab")
     }
 
     /// What dino notifies about while `body` runs, by title and by the session a click opens.

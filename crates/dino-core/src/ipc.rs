@@ -1272,7 +1272,8 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkedFrom>,
     /// Started to answer one prompt and leave, with no screen to open (`Agent::is_one_shot`: Claude's
-    /// `-p`). The app leaves it out of the sidebar; everything else counts it as any session.
+    /// `-p`), and not failed at it. The app leaves it out of the sidebar; everything else counts it
+    /// as any session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
 }

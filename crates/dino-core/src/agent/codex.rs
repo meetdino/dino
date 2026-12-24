@@ -623,8 +623,9 @@ impl Agent for Codex {
         out
     }
 
-    fn is_one_shot(&self, args: &[String]) -> bool {
-        super::runs_with(args, &[], &["exec", "e"])
+    // `codex exec`, whose own options (`--json`, `--skip-git-repo-check`…) `codex resume` refuses.
+    fn reopened(&self, args: &[String]) -> Option<Vec<String>> {
+        super::runs_with(args, &[], &["exec", "e"]).then(|| super::known_options(args, &CLI))
     }
 
     // Every command but `resume` and `fork` (its TUI on a past session) runs headless or isn't a
