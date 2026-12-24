@@ -45,6 +45,12 @@ struct DinoApp: App {
                         if id == QuickTerminal.shared.sessionID { QuickTerminal.shared.show() } else { model.select(id) }
                     }
                     Notifier.setUp()
+                    // Not kept for macOS to reopen: its frame is kept by its autosave name, its
+                    // panes come back from dinod, and the state macOS saves is thrown away at each
+                    // quit (Close windows when quitting) though dino waited for it to be saved.
+                    for window in NSApp.windows where window.identifier?.rawValue.hasPrefix("main") == true {
+                        window.isRestorable = false
+                    }
                     model.start()
                     // Back in a reopened window: the session you had keeps the keyboard.
                     if let id = model.selected { model.select(id) }
@@ -382,6 +388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Quits as ⌘Q does. Still running after it, the quit was called off: its sender hears so, as
     /// from AppKit's own handler.
     @objc private func quitEvent(_: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        QuitClock.mark("asked to by an Apple Event")
         NSApp.terminate(nil)
         reply.setParam(NSAppleEventDescriptor(int32: Int32(userCanceledErr)), forKeyword: AEKeyword(keyErrorNumber))
     }
@@ -410,6 +417,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Agents run in dinod, not in the app, so quitting leaves them running unless you say otherwise.
     /// Quitting to install an update restarts dinod instead, into the new dino (Updates.swift).
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
+        QuitClock.mark("asked whether it may")
+        let reply = shouldTerminate()
+        QuitClock.mark(reply == .terminateNow ? "may" : reply == .terminateCancel ? "may not" : "may later")
+        return reply
+    }
+
+    func applicationWillTerminate(_: Notification) {
+        QuitClock.mark("quitting")
+        // Run first of what exit() runs (the last one set up): how long the rest of quitting took.
+        atexit { NSLog("dino quit: exiting") }
+    }
+
+    private func shouldTerminate() -> NSApplication.TerminateReply {
         if let model, let quit = Updates.shared.quitForUpdate(model) {
             return quit ? .terminateNow : .terminateCancel
         }
@@ -502,6 +522,21 @@ enum Appearance: String, CaseIterable, Identifiable {
         }
         guard NSApp.appearance?.name != name else { return }
         NSApp.appearance = name.flatMap(NSAppearance.init(named:))
+    }
+}
+
+/// Each step of quitting in the app's log, timed from the first (`log show --predicate 'process ==
+/// "Dino" AND eventMessage BEGINSWITH "dino quit"'`), with AppKit's own lines between them: a slow
+/// quit says where its time went.
+@MainActor
+enum QuitClock {
+    private static var start: Date?
+
+    static func mark(_ step: String) {
+        let now = Date()
+        let first = Self.start ?? now
+        Self.start = first
+        NSLog("dino quit: %@ (+%.3f s)", step as NSString, now.timeIntervalSince(first))
     }
 }
 
