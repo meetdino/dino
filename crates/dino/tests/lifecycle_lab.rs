@@ -716,3 +716,22 @@ fn a_typed_claude_comes_back_in_a_slow_shell() {
     let back = within(70, || (lab.on(&conversation).len() == 1).then_some(()));
     assert!(back.is_some(), "a Claude on {conversation} again; the shell: {}", lab.session(&sh));
 }
+
+/// A Claude typed with a config folder of its own (`CLAUDE_CONFIG_DIR=… claude`, as a second
+/// account is used) comes back after dinod restarts on its conversation, with what it had said.
+#[test]
+#[ignore = "lifecycle-lab: dino types back the arguments only, not CLAUDE_CONFIG_DIR, and a dinod just started doesn't know that folder, so it types `--session-id <id>`: Claude opens a NEW, empty conversation under the old id, and dino shows it as the same one"]
+fn a_typed_claude_with_its_own_config_folder_comes_back_on_its_conversation() {
+    let mut lab = Lab::new("alt-config");
+    let alt = lab.dir.join("home/alt-claude");
+    std::fs::create_dir_all(&alt).unwrap();
+    for f in [".claude.json", "settings.json"] {
+        std::fs::copy(lab.dir.join("home/.claude").join(f), alt.join(f)).unwrap();
+    }
+    let sh = lab.shell_with(&format!("CLAUDE_CONFIG_DIR={} claude", alt.display()));
+    assert_eq!(lab.turn(&sh, "one"), 1);
+    lab.stop();
+    lab.start();
+    wait(60, "it typed again", || lab.session(&sh)["inside"]["pid"].as_u64());
+    assert_eq!(lab.turn(&sh, "after restart"), 2, "the conversation went on");
+}
