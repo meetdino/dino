@@ -2020,6 +2020,31 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
             args = rest;
         }
     }
+    // A new session told which conversation to go on with (`dino claude --resume <id>`) is that
+    // conversation's. One dino has already is its session, but for a run that answers and exits.
+    let mut named = None;
+    if restore.is_none()
+        && host.is_none()
+        && let Some(l) = d.launcher(launcher.as_str())
+        && let Some((rest, c)) = names_a_conversation(&l.agent_id, &args)
+    {
+        if !headless(&l.agent_id, &args, false, None) {
+            if let Some(h) = holder(d, &c, None) {
+                if h.pane.is_exited() && !h.waits {
+                    resume(d, &h.id)?;
+                }
+                if let Some(p) = prompt {
+                    schedule::type_when_ready(d, &h.id, &p);
+                }
+                return Ok(h.id.clone());
+            }
+        }
+        if let Some(e) = runner::elsewhere(d, &l.agent_id, &c, "").filter(|e| e.session.is_none()) {
+            anyhow::bail!("that conversation runs {}", e.place());
+        }
+        args = rest;
+        named = Some(c);
+    }
     // The prompt goes on the agent's command line, here or over SSH: it mustn't pass for a flag.
     if let Some(p) = &prompt {
         dino_core::agent::check_prompt(p)?;
@@ -2088,7 +2113,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     if receiver {
         peers::set_receiver(d, Some(&id));
     }
-    let mut agent_session = restore.as_ref().and_then(|r| r.agent_session.clone());
+    let mut agent_session = restore.as_ref().and_then(|r| r.agent_session.clone()).or_else(|| named.clone());
     // Its record stays while it starts on it, though the session ended there before.
     let starting = agent_session.clone().map(|c| Starting::new(d, c));
     // Resuming its conversation, an agent may keep some of it as it was (CodeWhale its model):
@@ -2105,7 +2130,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     // One conversation, one agent: with another process on it, this one's isn't started. It comes
     // up as one that ended does, and starts once that one has (see `runner`).
     let elsewhere = match &agent_session {
-        Some(c) if ended.is_none() && handed.is_none() && host.is_none() => runner::elsewhere(d, &l.agent_id, c, &id).map(|e| ipc::RunningElsewhere { then_here: true, ..e }),
+        Some(c) if named.is_none() && ended.is_none() && handed.is_none() && host.is_none() => runner::elsewhere(d, &l.agent_id, c, &id).map(|e| ipc::RunningElsewhere { then_here: true, ..e }),
         _ => None,
     };
     let waits = elsewhere.is_some();
@@ -2505,7 +2530,8 @@ fn local_spec(
     }
     // An agent started by hand keeps the account it had there (another account's token, its
     // own gateway) over dino's defaults, the key store's token and the user's own login.
-    let restoring = restore.is_some();
+    // Its own from before, or one a new session was told to go on with.
+    let restoring = restore.is_some() || agent_session.is_some();
     env.extend(account);
     // WhatsApp's receiver has dino's tools whatever the policy: they're what it's for.
     let receiver = peers::is_receiver(d, id);
@@ -2574,6 +2600,17 @@ fn session_claude_config(repo: &[(String, String)], account: &[(String, String)]
     let dir = claude_config::set_in(repo.iter().chain(account).map(|(k, v)| (k.as_str(), v.as_str())))?;
     claude_config::note(&dir);
     Some(dir)
+}
+
+/// `args` without the conversation they name to go on with (`--resume <id>`), and that one, when
+/// agent `agent_id` has it.
+fn names_a_conversation(agent_id: &str, args: &[String]) -> Option<(Vec<String>, String)> {
+    let a = agent(agent_id)?;
+    let c = a.conversation_in(args).filter(|c| a.transcript(c).is_some())?;
+    let at = args.iter().position(|x| *x == c || x.ends_with(&format!("={c}")))?;
+    // Its flag before it, unless it's in the same word.
+    let from = if args[at] == c { at.checked_sub(1)? } else { at };
+    Some(([&args[..from], &args[at + 1..]].concat(), c))
 }
 
 /// Where a session's private files go: inside dino's own folder, which only its user can open.
@@ -3744,12 +3781,13 @@ fn restart(d: &Daemon, id: &str, controls: Controls) -> anyhow::Result<()> {
 /// Stop session `id`'s agent and start it again as `change` makes what it was started with.
 fn restart_with(d: &Daemon, id: &str, change: impl FnOnce(&mut SavedSession)) -> anyhow::Result<()> {
     let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
+    // Two at once (Resume, just as dino starts it again) would start two agents.
+    anyhow::ensure!(!s.replaced.swap(true, Ordering::SeqCst), "{} is starting again already", s.name);
     // Not holding the sessions' lock: it reads the screen (see `snapshot`).
     let mut saved = snapshot(d, &s);
     // Starting the new agent can take seconds on a busy Mac. A client reattaching meanwhile
-    // waits for it: attached to this one, it would see it end, gone from the list by then,
-    // and take that for the session's removal, closing its terminal.
-    s.replaced.store(true, Ordering::Relaxed);
+    // waits for it, this one being `replaced`: attached to this one, it would see it end, gone
+    // from the list by then, and take that for the session's removal, closing its terminal.
     // Dropping the subscribers ends each client's stream without the exit the dying agent would send.
     s.subscribers.lock().unwrap().clear();
     runner::leaving(d, s.pane.pid().filter(|_| !s.pane.is_exited()));
@@ -3790,6 +3828,9 @@ fn take_place(d: &Daemon, old: &Arc<Session>) {
 /// shell starts afresh, in the same place.
 fn resume(d: &Daemon, id: &str) -> anyhow::Result<()> {
     let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
+    if s.replaced.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     anyhow::ensure!(s.pane.is_exited(), "{} is still running", s.name);
     if let Some(other) = s.agent_session.lock().unwrap().clone().and_then(|c| holder(d, &c, Some(id))).filter(|o| !o.pane.is_exited()) {
         anyhow::bail!("its conversation is running in {} already", other.name);

@@ -169,7 +169,8 @@ impl Lab {
         // Nothing started here registers with launchd.
         std::fs::write(dir.join("home/Library/LaunchAgents"), "").unwrap();
         std::fs::write(dir.join("home/.zshrc"), "").unwrap();
-        std::fs::write(dir.join("dino/settings.toml"), "[machine]\ncomputer_use = false\n").unwrap();
+        // No compiler cache: its server would outlive a dinod killed here.
+        std::fs::write(dir.join("dino/settings.toml"), "[machine]\ncomputer_use = false\n[machine.build_cache]\nenabled = false\n").unwrap();
         std::os::unix::fs::symlink(claude_bin().expect("Claude Code"), dir.join("bin/claude")).unwrap();
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_dino"), dir.join("bin/dino")).unwrap();
         // Claude set up, signed in with a placeholder, trusting the project folders.
@@ -704,7 +705,11 @@ fn one_conversation_runs_in_one_session_however_it_was_started() {
     lab.turn(&id, "one");
     let conversation = lab.session(&id)["conversation"].as_str().unwrap().to_string();
     let _sh = lab.shell_with(&format!("claude --resume {conversation}"));
-    std::thread::sleep(Duration::from_secs(5));
+    // dino can't refuse what's typed: its own agent leaves the conversation once it's between turns.
+    let since = Instant::now();
+    wait(20, "dino's own leaving it", || (lab.on(&conversation).len() == 1).then_some(()));
+    eprintln!("both ran for {:.1?}", since.elapsed());
+    std::thread::sleep(Duration::from_secs(3));
     let now = lab.on(&conversation).len();
     lab.stop();
     lab.start();
@@ -777,6 +782,24 @@ fn a_headless_run_is_waited_for_and_gone_on_from() {
     assert_eq!(lab.turn(&id, "after it"), 3, "after both turns before");
 }
 
+/// So is one a tool starts through dino (`dino new claude -- -p --resume …`) while dino's own agent
+/// is on the conversation, idle: that one leaves it to the run, then goes on.
+#[test]
+fn a_headless_run_dino_starts_gets_the_conversation_and_gives_it_back() {
+    let Some(lab) = Lab::if_installed("dino-headless") else { return };
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let conversation = lab.session(&id)["conversation"].as_str().unwrap().to_string();
+    let run = lab.new_session("claude", &["-p", "--resume", &conversation, "SLEEP 20"]);
+    let there = within(15, || Some(lab.session(&id)["running_elsewhere"].clone()).filter(|e| e.is_object()));
+    let there = there.unwrap_or_else(|| panic!("the run wasn't seen: {}\n{}", lab.session(&run), lab.screen(&run)));
+    assert_eq!((&there["session"], &there["headless"]), (&json!(run), &json!(true)), "{there}");
+    wait(15, "dino's own leaving it", || (lab.session(&id)["running_elsewhere"]["then_here"] == true).then_some(()));
+    wait(5, "the run alone on it", || (lab.on(&conversation).len() == 1).then_some(()));
+    wait(60, "it back", || (lab.session(&id)["exited"] == false && lab.claudes().iter().any(|c| c.1 == conversation && c.2 == "idle")).then_some(()));
+    assert_eq!(lab.turn(&id, "after the run"), 3);
+}
+
 /// A Claude you open on a conversation dino's agent is running gets it: both show while dino's
 /// works, dino's leaves once its turn is over, waits (across dinod's restart too), and goes on
 /// with it when yours ends.
@@ -832,4 +855,26 @@ fn a_typed_claude_opened_elsewhere_meanwhile_comes_back_after() {
     wait(40, "it typed again", || lab.session(&sh)["inside"]["pid"].as_u64());
     wait(30, "its Claude ready", || lab.claudes().iter().any(|c| c.1 == conversation && c.2 == "idle").then_some(()));
     assert_eq!(lab.turn(&sh, "back"), 2);
+}
+
+/// `dino claude --resume <id>` goes on with that conversation: in its session when dino has one,
+/// else in a new one that is that conversation's from its start.
+#[test]
+fn a_new_session_told_which_conversation_to_go_on_with_does() {
+    let Some(lab) = Lab::if_installed("named") else { return };
+    lab.outside("out", &[]);
+    lab.outside_say("out", "one");
+    wait(30, "the outside answer", || lab.outside_screen("out").contains("pong 1: one").then_some(()));
+    let conversation = lab.claudes()[0].1.clone();
+    let new = json!({"type": "new", "launcher": "claude", "args": ["--resume", conversation], "cwd": lab.proj(), "cols": 100, "rows": 30});
+    let refused = lab.ask(new.clone());
+    assert!(refused["message"].as_str().unwrap_or_default().contains("runs in tmux"), "running there still: {refused}");
+    lab.outside_say("out", "/exit");
+    wait(20, "it ended", || lab.claudes().is_empty().then_some(()));
+
+    let id = lab.new_session("claude", &["--resume", &conversation]);
+    assert_eq!(lab.turn(&id, "here"), 2);
+    assert_eq!(lab.session(&id)["conversation"], conversation.as_str());
+    assert_eq!(lab.ask(new)["id"], id.as_str(), "its session, not a second one");
+    assert_eq!(lab.on(&conversation).len(), 1);
 }

@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use dino_core::found::{self, Runner};
 use dino_core::ipc::RunningElsewhere;
 
-use super::{Daemon, Session, bump, holder, keep_screen, restart_with, restartable, stamp, typed};
+use super::{Daemon, Session, bump, headless, holder, keep_screen, restart_with, restartable, stamp, typed};
 
 /// The conversation `s` is on, with its agent's id as `found::runners` takes it.
 fn on(s: &Session) -> Option<(String, String)> {
@@ -41,7 +41,7 @@ fn other(d: &Daemon, runners: &[Runner], agent: &str, conversation: &str, id: &s
         // One of dino's started a moment ago: its agent's records don't say so yet.
         let s = holder(d, conversation, Some(id)).filter(|s| !s.pane.is_exited() && s.typed_next.lock().unwrap().is_none())?;
         let by = s.typed().unwrap_or_else(|| found::running_as(agent, conversation, s.pane.pid()));
-        return Some(RunningElsewhere { by, headless: false, session: Some(s.id.clone()), then_here: false });
+        return Some(RunningElsewhere { by, headless: headless(&s.agent_id, &s.args, false, None), session: Some(s.id.clone()), then_here: false });
     };
     let session = sessions.iter().find(|s| s.id != id && under(r, s.pane.pid())).map(|s| s.id.clone());
     Some(RunningElsewhere { by: r.found.clone(), headless: r.headless, session, then_here: false })
@@ -99,7 +99,7 @@ pub(crate) fn watch(d: &Daemon) {
                 restart_with(d, &s.id, |_| {})
             }
             // Ended here, or typed into this shell, where it's yours to end: only shown.
-            Some(e) if changed || s.pane.is_exited() || s.agent_id == "shell" || in_an_agents_session(d, &e) || !restartable(d, &s) => continue,
+            Some(e) if changed || s.pane.is_exited() || s.agent_id == "shell" || !gives_way(d, &s, &e) || !restartable(d, &s) => continue,
             Some(e) => {
                 eprintln!("{} dinod: session {}: its conversation was opened {}; it's left to that one", stamp(), s.id, e.place());
                 keep_screen(d, &s);
@@ -113,7 +113,14 @@ pub(crate) fn watch(d: &Daemon) {
     }
 }
 
-/// It runs in a session dino started its agent in: one of the two gives way, not both.
-fn in_an_agents_session(d: &Daemon, e: &RunningElsewhere) -> bool {
-    e.session.as_ref().is_some_and(|id| d.sessions.lock().unwrap().iter().any(|s| &s.id == id && s.agent_id != "shell"))
+/// Whether session `s`, dino's agent in it, leaves the conversation to `e`: to anything the user or
+/// a tool started, and to another session dino started an agent in only when that one is newer, or
+/// one of the two would never go. One that answers and exits is let finish.
+fn gives_way(d: &Daemon, s: &Session, e: &RunningElsewhere) -> bool {
+    if headless(&s.agent_id, &s.args, false, None) {
+        return false;
+    }
+    let dinos = e.session.as_ref().is_some_and(|id| d.sessions.lock().unwrap().iter().any(|o| &o.id == id && o.agent_id != "shell"));
+    let began = |pid: Option<u32>| pid.and_then(dino_core::procinfo::process).map(|p| p.started_us);
+    !dinos || e.headless || began(e.by.pid) > began(s.pane.pid())
 }
