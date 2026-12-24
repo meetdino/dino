@@ -81,6 +81,15 @@ impl Session {
         if self.agent_id == "shell" { self.typed()?.pid } else { self.pane.pid() }
     }
 
+    /// Have the shell let go of what stands at its prompt, and draw another, as Ctrl-C there does.
+    /// The signal itself: a program killed outright leaves a terminal where that key sends none.
+    pub(crate) fn new_prompt(&self) {
+        if let Some(pid) = self.pane.pid().filter(|pid| self.pane.foreground() == Some(*pid)) {
+            // SAFETY: a plain signal, to the shell's own process group.
+            unsafe { libc::kill(-(pid as i32), libc::SIGINT) };
+        }
+    }
+
     /// The arguments its agent was started with: dino's, or the flags typed with it.
     pub(crate) fn agent_args(&self) -> Vec<String> {
         self.typed().map_or_else(|| self.args.clone(), |f| f.args)

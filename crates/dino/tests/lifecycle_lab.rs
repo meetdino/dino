@@ -192,6 +192,7 @@ in_both_shells! {
     a_shell_is_kept_when_its_agent_starts_again
     a_typed_agents_keys_are_never_saved
     a_question_stands_until_its_answered
+    a_suspended_agent_isnt_started_a_second_time
     of_two_suspended_in_a_shell_neither_is_started_again
 }
 
@@ -1524,6 +1525,54 @@ fn a_question_stands_until_its_answered() {
         lab.keys(&id, &["\u{1b}"]);
         wait(20, "it closed", || (!state().starts_with("needs:")).then_some(()));
     }
+}
+
+/// Suspended in its shell (Ctrl-Z, or a signal), an agent is still there: no second one is started
+/// beside it, and dino says how to go on with it.
+fn a_suspended_agent_isnt_started_a_second_time() {
+    let Some(lab) = Lab::if_installed("suspended") else { return };
+    for how in [Some(libc::SIGSTOP), Some(libc::SIGTTOU), None] {
+        let id = lab.shell_with("claude");
+        lab.turn(&id, "one");
+        let (conversation, pid) = lab.idle_on(&id);
+        std::thread::sleep(Duration::from_secs(3));
+        match how {
+            Some(sig) => signal(pid, sig),
+            None => lab.keys(&id, &["\u{1a}"]),
+        }
+        wait(20, "a plain shell", || lab.session(&id)["inside"].is_null().then_some(()));
+        std::thread::sleep(Duration::from_secs(8));
+        assert_eq!(lab.on(&conversation), [pid], "{how:?}: {}\n{}", lab.session(&id), lab.screen(&id));
+        let row = lab.session(&id)["came_back"].clone();
+        assert!(row.as_str().unwrap_or_default().contains("suspended"), "{how:?}: {row}");
+        let r = lab.ask(json!({"type": "resume", "id": id}));
+        assert!(r["type"] == "error" && r["message"].as_str().unwrap_or_default().contains("fg"), "{how:?}: {r}");
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(lab.on(&conversation), [pid], "{how:?}, resumed: {}", lab.screen(&id));
+        lab.ask(json!({"type": "send_keys", "id": id, "text": "fg\r"}));
+        wait(20, "it in its shell again", || (!lab.session(&id)["inside"].is_null()).then_some(()));
+        assert_eq!(lab.on(&conversation), [pid]);
+        // Stopped by a signal it can't catch, it doesn't have its terminal back as it had it.
+        if how.is_none() {
+            assert_eq!(lab.turn(&id, "two"), 2);
+        }
+    }
+}
+
+/// Text from a client to an agent that reads nothing isn't in its input: no message waits for it.
+#[test]
+fn text_an_agent_didnt_read_is_no_draft() {
+    let Some(lab) = Lab::if_installed("unread") else { return };
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let (_, pid) = lab.idle_on(&id);
+    signal(pid, libc::SIGSTOP);
+    let r = lab.ask(json!({"type": "send_input", "id": id, "text": "from the app", "submit": true}));
+    signal(pid, libc::SIGCONT);
+    assert!(r["message"].as_str().unwrap_or_default().contains("nothing was sent"), "{r}");
+    assert_ne!(lab.session(&id)["unsent"], true, "{}", lab.screen(&id));
+    lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"}));
+    assert!(within(30, || lab.pong(&id).filter(|(n, w)| *n == 2 && w.starts_with("from the phone"))).is_some(), "{}\n{}", lab.session(&id), lab.screen(&id));
 }
 
 /// Two agents suspended in one shell, whichever was in front last: each is there still, and neither

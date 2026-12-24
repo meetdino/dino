@@ -456,13 +456,6 @@ impl Draft {
         self.turns = Some(turns);
     }
 
-    /// Text pasted in, as `SendInput` does: what Enter there may be in it is text.
-    pub(crate) fn pasted(&mut self, text: &str, turns: u64) {
-        if !text.is_empty() {
-            self.text(turns);
-        }
-    }
-
     pub(crate) fn submitted(&mut self) {
         self.pending = false;
     }
@@ -803,17 +796,6 @@ pub(crate) fn keys(d: &Daemon, s: &Session, keys: &[u8]) {
     s.draft.lock().unwrap().keys(keys, turns);
 }
 
-/// Type `text` into `s` for a client (`SendInput`), and submit it if `submit`.
-pub(crate) fn pasted(d: &Daemon, s: &Session, text: &str, submit: bool) -> anyhow::Result<()> {
-    // In its input until its Return has gone in: a message typed in meanwhile would join it.
-    s.draft.lock().unwrap().pasted(text, d.proxy.stats.session(&s.id).turns);
-    send_input(s, text, submit)?;
-    if submit {
-        s.draft.lock().unwrap().submitted();
-    }
-    Ok(())
-}
-
 /// Side chat: answer `question` about session `id`.
 pub(crate) fn ask(d: &Daemon, id: &str, question: &str) -> anyhow::Result<String> {
     anyhow::ensure!(!question.trim().is_empty(), "ask a question");
@@ -1020,11 +1002,8 @@ mod tests {
         assert!(d.is_pending() && d.unsent(9) && d.unsent(9));
         assert!(!d.unsent(10));
         assert!(!Draft::carried(false).unsent(0));
-        // Pasted in for a client, and sent.
-        let mut d = Draft::default();
-        d.pasted("", 0);
-        assert!(!d.unsent(0));
-        d.pasted("a\rb", 0);
+        // Typed in for a client, and sent.
+        let mut d = Draft::carried(true);
         assert!(d.unsent(0));
         d.submitted();
         assert!(!d.unsent(0));

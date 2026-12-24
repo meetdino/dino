@@ -1804,7 +1804,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             Request::SendInput { id, text, submit } => {
                 let session = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned();
                 match session {
-                    Some(s) if !s.pane.is_exited() => match peers::pasted(d, &s, &text, submit) {
+                    Some(s) if !s.pane.is_exited() => match send_input(&s, &text, submit) {
                         Ok(()) => Response::Ok,
                         Err(e) => Response::Error { message: e.to_string() },
                     },
@@ -3941,8 +3941,11 @@ fn agent_left(s: &Session) -> Option<typed::Typed> {
 /// Start `s`'s ended agent again; what runs its conversation elsewhere, which it then waits for.
 fn start_again(d: &Daemon, s: &Arc<Session>) -> anyhow::Result<Option<ipc::RunningElsewhere>> {
     if let Some(was) = agent_left(s) {
+        if let Some(there) = typed::suspended(s, &was) {
+            anyhow::bail!("{} {there}", was.agent);
+        }
         // Whatever stands half typed at its prompt goes, and a new prompt is drawn.
-        s.pane.write(b"\x03".to_vec());
+        s.new_prompt();
         return Ok(typed::resume(d, s, was, false));
     }
     if !s.waits {
@@ -5297,6 +5300,10 @@ fn send_input(s: &Session, text: &str, submit: bool) -> anyhow::Result<()> {
     use std::time::Duration;
     let gone = || anyhow::anyhow!("no agent is running in {} any more: nothing was typed", s.name);
     anyhow::ensure!(typed::reads(s), gone());
+    // In its input until its Return has gone in: a message typed in meanwhile would join it.
+    let before = s.draft.lock().unwrap().is_pending();
+    let draft = |pending| *s.draft.lock().unwrap() = peers::Draft::carried(pending);
+    draft(before || !text.is_empty());
     let text = s.pane.pasted(text);
     let mut given = 0;
     for piece in text.as_bytes().chunks(512) {
@@ -5308,14 +5315,15 @@ fn send_input(s: &Session, text: &str, submit: bool) -> anyhow::Result<()> {
         while since.elapsed() < least || s.pane.unread() > 0 {
             if !typed::reads(s) {
                 s.pane.drop_unread();
+                draft(before);
                 return Err(gone());
             }
             if since.elapsed() > READS_WITHIN {
                 // What it did read is in its input: like a draft, for someone at the Mac to see to.
-                if s.pane.unread() < given {
-                    *s.draft.lock().unwrap() = peers::Draft::carried(true);
-                }
+                let part = s.pane.unread() < given;
+                draft(before || part);
                 s.pane.drop_unread();
+                anyhow::ensure!(!part, "{} stopped reading halfway: a part is in its input at the Mac, and what's sent here waits until Enter is pressed there", s.name);
                 anyhow::bail!("{} isn't reading what's typed: nothing was sent", s.name);
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -5323,6 +5331,7 @@ fn send_input(s: &Session, text: &str, submit: bool) -> anyhow::Result<()> {
     }
     if submit {
         s.pane.write(b"\r".to_vec());
+        draft(false);
     }
     Ok(())
 }
@@ -5972,7 +5981,7 @@ while (sysread(STDIN, my $c, 1)) { open(my $f, ">>", "GOT"); print $f $c; close 
         let s = session(&d, &id);
         wait_for("it reading keys", || s.pane.reads_keys());
         d.proxy.stats.report(&id, Activity::Done);
-        s.draft.lock().unwrap().pasted("half a sent", 0);
+        *s.draft.lock().unwrap() = peers::Draft::carried(true);
         assert_eq!(resumed(&["do X"]), id);
         std::thread::sleep(std::time::Duration::from_secs(4));
         assert!(!read().contains("do X"), "{:?}", read());
@@ -6378,7 +6387,7 @@ while (sysread(STDIN, my $c, 1)) { open(my $f, ">>", "GOT"); print $f $c; close 
         let s = session(&d, &id);
         wait_for("it reading keys", || s.pane.reads_keys());
         d.proxy.stats.report(&id, Activity::Done);
-        peers::pasted(&d, &s, "half ", false).unwrap();
+        send_input(&s, "half ", false).unwrap();
         assert!(peers::user_message(&d, &id, "three", None).unwrap().is_some(), "queued");
         // dinod looks for what to deliver all along.
         let looking = Arc::new(AtomicBool::new(true));
@@ -6391,7 +6400,7 @@ while (sysread(STDIN, my $c, 1)) { open(my $f, ">>", "GOT"); print $f $c; close 
                 }
             })
         };
-        peers::pasted(&d, &s, "typed", true).unwrap();
+        send_input(&s, "typed", true).unwrap();
         let read = || std::fs::read_to_string(&got).unwrap_or_default();
         wait_for("both", || read().matches('\r').count() == 2);
         looking.store(false, Ordering::Relaxed);
@@ -8268,7 +8277,7 @@ while (1) {
             watch_shells(&d);
             s.typed().is_some_and(|f| f.pid.is_some())
         });
-        s.draft.lock().unwrap().pasted("half a sent", 0);
+        *s.draft.lock().unwrap() = peers::Draft::carried(true);
         s.pane.write(b"\x03".to_vec());
         wait_for("a plain shell", || {
             watch_shells(&d);
