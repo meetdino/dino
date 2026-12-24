@@ -15,6 +15,7 @@ mod stats;
 #[cfg(target_os = "linux")]
 mod systemd;
 mod tui;
+mod whatsapp;
 
 use std::time::Instant;
 
@@ -91,6 +92,8 @@ Setup
   dino ai suggest|agent -- <request> | search [--json|--pick]
                                     the shell's AI line and history search
   dino mcp [--read-only]            serve dino's sessions to agents over MCP (stdio)
+  dino whatsapp [status]|on|off|link|allow <number>|disallow <number>|allowed|unlink|run
+                                    check on and message your agents from WhatsApp
   dino ping | stop | restart | daemon | --version
 
 Every command accepts `-h` or `--help` for its usage.";
@@ -156,6 +159,7 @@ fn detailed_command_help(command: &str) -> Option<&'static str> {
         "ai" => Some(ai::USAGE),
         "search" => Some(search::USAGE),
         "build-cache" => Some(BUILD_CACHE_USAGE),
+        "whatsapp" => Some(whatsapp::USAGE),
         _ => None,
     }
 }
@@ -245,6 +249,7 @@ fn dino() -> anyhow::Result<()> {
         Some("tui") => return tui::run(&cli[1..]),
         Some("status") => return cmd_status(cli.iter().any(|a| a == "--tmux")),
         Some("mcp") => return mcp::serve(cli.iter().any(|a| a == "--read-only")),
+        Some("whatsapp") => return whatsapp::run(&cli[1..]),
         // Wired in by dinod around the user's own statusline (see `dino_core::statusline`).
         Some("statusline") => std::process::exit(dino_core::statusline::run(cli.get(1..).unwrap_or_default())),
         Some("--version" | "-V" | "version") => {
