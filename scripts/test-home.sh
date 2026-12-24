@@ -36,7 +36,9 @@ home=$(mktemp -d "${TMPDIR:-/tmp}/dino-test-home.XXXXXX") || exit 1
 # The real path (/private/var/… on macOS), as a test that resolves a folder sees it.
 home=$(cd "$home" && pwd -P) || exit 1
 HOME=$home
-export HOME
+# Said to the tests, which run nowhere else (scripts/test_home.rs).
+DINO_TEST_HOME=$home
+export HOME DINO_TEST_HOME
 if [ -n "$swift" ]; then
     CFFIXED_USER_HOME=$home
     export CFFIXED_USER_HOME

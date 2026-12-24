@@ -8,6 +8,9 @@
 //! through Sign in with ChatGPT (see `siwc`), `local/<runtime>` a model server on this Mac (see `local`),
 //! `plan/<id>` a coding plan with the key the user pasted (see `plan`).
 
+#[cfg(test)]
+include!("../../../scripts/test_home.rs");
+
 pub mod accounts;
 mod catalog;
 pub mod codex;

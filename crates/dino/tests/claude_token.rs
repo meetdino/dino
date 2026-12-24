@@ -1,6 +1,8 @@
 //! `dino claude-token set`, then straight away `dino new claude` (#179): the session starts with
 //! the token, not before dinod has found out Claude Code here isn't signed in on its own.
 
+include!("../../../scripts/test_home.rs");
+
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};

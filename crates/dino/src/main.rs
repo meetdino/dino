@@ -1,3 +1,6 @@
+#[cfg(test)]
+include!("../../../scripts/test_home.rs");
+
 mod account;
 mod ai;
 mod automations;

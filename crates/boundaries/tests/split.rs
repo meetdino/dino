@@ -1,6 +1,8 @@
 //! Which dino crate may use which (ARCHITECTURE.md): the public crates others build on stay free of
 //! daemon, proxy and terminal code, and the pieces stay separable.
 
+include!("../../../scripts/test_home.rs");
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;

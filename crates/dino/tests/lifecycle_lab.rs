@@ -11,6 +11,8 @@
 //! with no request out. Nothing here touches the user's own dino or Claude: each test has its own
 //! HOME, DINO_HOME, CLAUDE_CONFIG_DIR and tmux socket, under /tmp.
 
+include!("../../../scripts/test_home.rs");
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;

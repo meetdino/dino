@@ -1,6 +1,8 @@
 //! `dino kill`, as an agent asked to close sessions runs it: the session goes to Archived, by its
 //! name, to bring back on its conversation, rather than out of dino for good (`dino rm` deletes).
 
+include!("../../../scripts/test_home.rs");
+
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};

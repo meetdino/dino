@@ -2,6 +2,8 @@
 //! place and its sessions go on in their terminals, the same programs; whenever that doesn't come
 //! through, dinod starts as after `dino stop` and they resume.
 
+include!("../../../scripts/test_home.rs");
+
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};

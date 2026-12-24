@@ -1,5 +1,7 @@
 //! dino's settings through sync records and back, as two Macs with different folders see them.
 
+include!("../../../scripts/test_home.rs");
+
 use dino_core::controls::Controls;
 use dino_core::settings::{AgentSwitch, Fallback, FallbackStep, Repo, Settings, SshHost};
 use dino_sync::record::RecordId;

@@ -1,5 +1,7 @@
 //! Help must be side-effect-free, even for commands that normally start or stop dinod.
 
+include!("../../../scripts/test_home.rs");
+
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};

@@ -1,5 +1,7 @@
 //! `dino attach --fresh`, as the app's panes, the quick terminal and tmux windows run it.
 
+include!("../../../scripts/test_home.rs");
+
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

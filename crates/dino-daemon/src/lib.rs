@@ -2,6 +2,9 @@
 //! `dino attach` inside a Ghostty surface, the `dino` command line) talk to it over a Unix socket;
 //! agents keep running when every client goes away.
 
+#[cfg(test)]
+include!("../../../scripts/test_home.rs");
+
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};

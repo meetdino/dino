@@ -4,6 +4,8 @@
 //! another session's turn ending isn't told (only its starting to wait on you would be). What the receiver sends to a session with something half
 //! typed into it waits in dinod, and can be dropped; the receiver is started again when it ends.
 
+include!("../../../scripts/test_home.rs");
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;

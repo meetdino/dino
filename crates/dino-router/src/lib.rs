@@ -1,6 +1,9 @@
 //! The `auto` model: picks a free model per request from a tiered pool, learning from failures
 //! and latency as it goes. Pure logic; the proxy does the I/O.
 
+#[cfg(test)]
+include!("../../../scripts/test_home.rs");
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

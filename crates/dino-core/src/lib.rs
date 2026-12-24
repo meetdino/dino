@@ -1,5 +1,8 @@
 //! Agent catalog and discovery. Grows into the harness SDK.
 
+#[cfg(test)]
+include!("../../../scripts/test_home.rs");
+
 use std::path::{Path, PathBuf};
 
 pub mod account_store;
