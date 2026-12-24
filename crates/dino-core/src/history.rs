@@ -143,6 +143,26 @@ pub(crate) fn typed(text: &str) -> Option<&str> {
 
 // ---- Claude ----
 
+/// What a person typed of `text`, in Claude's record `v`: where Claude says a person did
+/// (`origin`), all of it, whatever it starts with; else as `typed` tells. Without the tags Claude
+/// puts around what was pasted (as dino types a long message in).
+fn claude_typed(v: &Value, text: &str) -> Option<String> {
+    let mut rest = text;
+    let mut out = String::new();
+    while let Some((before, tag)) = rest.split_once("pasted_content id=\"") {
+        let Some((open, (_, after))) = before.strip_suffix("</").or_else(|| before.strip_suffix('<')).zip(tag.split_once("\">")) else {
+            out.push_str(&rest[..rest.len() - tag.len()]);
+            rest = tag;
+            continue;
+        };
+        out.push_str(open);
+        rest = after;
+    }
+    out.push_str(rest);
+    let said = if v["origin"]["kind"] == "human" { Some(out.trim()).filter(|t| !t.is_empty()) } else { typed(&out) };
+    said.map(String::from)
+}
+
 /// `~/.claude/projects/<dir>/<uuid>.jsonl`, not subagents' (`<uuid>/subagents/…`), in each of
 /// Claude's config folders.
 pub(crate) fn claude_transcripts() -> Vec<PathBuf> {
@@ -171,7 +191,7 @@ fn claude_meta_in(jsonl: &str) -> Meta {
         } else if line.contains("\"type\":\"summary\"") {
             summary = field("summary").or(summary);
         } else if line.contains("\"type\":\"last-prompt\"") {
-            last = serde_json::from_str::<Value>(line).ok().and_then(|v| v["lastPrompt"].as_str().and_then(typed).and_then(one_line)).or(last);
+            last = serde_json::from_str::<Value>(line).ok().and_then(|v| claude_typed(&v, v["lastPrompt"].as_str()?)).and_then(|t| one_line(&t)).or(last);
         } else if (cwd.is_none() || first.is_none()) && line.contains("\"cwd\":") {
             let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
             if cwd.is_none() {
@@ -179,7 +199,7 @@ fn claude_meta_in(jsonl: &str) -> Meta {
                 headless = v["entrypoint"].as_str().is_some_and(|e| e == "sdk-cli");
             }
             if first.is_none() && v["type"] == "user" && v["isMeta"] != true && v["isSidechain"] != true {
-                first = claude_text(&v["message"]["content"]).as_deref().and_then(typed).and_then(one_line);
+                first = claude_text(&v["message"]["content"]).and_then(|t| claude_typed(&v, &t)).and_then(|t| one_line(&t));
             }
         }
     }
@@ -659,7 +679,7 @@ pub(crate) fn claude_turns_at(jsonl: &str, subagent: Option<bool>, start: Option
                         out.push(turn("note", "Interrupted"));
                     } else if let Some(msg) = text.strip_prefix("The coordinator sent a message while you were working:") {
                         out.push(turn("user", msg.trim()));
-                    } else if let Some(t) = typed(text) {
+                    } else if let Some(t) = claude_typed(&v, text) {
                         out.push(turn(if tasked { "user" } else { "task" }, t));
                         tasked = true;
                     }
@@ -934,6 +954,34 @@ mod tests {
         let turns: Vec<(String, String)> = claude_turns(&jsonl, None).into_iter().map(|t| (t.role, t.text)).collect();
         let want = [("user", "fix the build"), ("assistant", "Looking."), ("tool", "Bash cargo build"), ("note", "Interrupted"), ("assistant", "Fixed.")];
         assert_eq!(turns, want.map(|(r, t)| (r.to_string(), t.to_string())));
+    }
+
+    /// Claude puts tags around a long paste and says which records a person typed: those are
+    /// prompts however they start, and its own notes aren't.
+    #[test]
+    fn what_a_person_typed_in_claude_is_a_prompt_however_it_starts() {
+        let user = |origin: Option<&str>, text: &str| {
+            let mut v = serde_json::json!({ "type": "user", "cwd": "/w", "message": { "content": text } });
+            if let Some(o) = origin {
+                v["origin"] = serde_json::json!({ "kind": o });
+            }
+            v.to_string()
+        };
+        let pasted = "\n\n<pasted_content id=\"12db\">\nyeah, a long one\nin two lines\n</pasted_content id=\"12db\">\n";
+        let said = |origin, text: &str| claude_turns(&user(origin, text), None).into_iter().map(|t| (t.role, t.text)).collect::<Vec<_>>();
+        let prompt = |t: &str| vec![("user".to_string(), t.to_string())];
+        assert_eq!(said(Some("human"), pasted), prompt("yeah, a long one\nin two lines"));
+        assert_eq!(said(None, pasted), prompt("yeah, a long one\nin two lines"), "a Claude that doesn't say who typed it");
+        assert_eq!(said(Some("human"), "[Image #1] what's this?"), prompt("[Image #1] what's this?"));
+        assert_eq!(said(Some("human"), "<b>hi</b>"), prompt("<b>hi</b>"));
+        assert_eq!(said(Some("human"), "see pasted_content id=\"x\"> there"), prompt("see pasted_content id=\"x\"> there"));
+        assert_eq!(said(Some("human"), "look: <pasted_content id=\"a\">\none\n</pasted_content id=\"a\"> ok"), prompt("look: \none\n ok"));
+        assert_eq!(said(Some("task-notification"), "<task-notification>done</task-notification>"), vec![]);
+        assert_eq!(said(None, "<local-command-stdout>x</local-command-stdout>"), vec![]);
+        let meta = claude_meta_in(&user(Some("human"), pasted));
+        assert_eq!((meta.title.as_deref(), meta.hidden), (Some("yeah, a long one"), false));
+        let last = serde_json::json!({ "type": "last-prompt", "lastPrompt": pasted }).to_string();
+        assert_eq!(claude_meta_in(&last).title.as_deref(), Some("yeah, a long one"));
     }
 
     #[test]
