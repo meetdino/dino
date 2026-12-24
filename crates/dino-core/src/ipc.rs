@@ -1408,6 +1408,11 @@ pub struct RunningElsewhere {
     /// dino starts the conversation here once that process ends.
     #[serde(default)]
     pub then_here: bool,
+    /// That process, and the dino session it runs in when it's one: dinod's own to know.
+    #[serde(skip)]
+    pub pid: Option<u32>,
+    #[serde(skip)]
+    pub session: Option<String>,
 }
 
 /// A session on a fallback route, and why.

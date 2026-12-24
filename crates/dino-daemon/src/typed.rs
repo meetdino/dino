@@ -227,8 +227,8 @@ pub(crate) fn resume(d: &Daemon, s: &Arc<Session>, t: Typed) {
         // One of dino's sessions has it: it's that one's. Else it's typed here once it's free.
         let ours = e.session.is_some();
         let then = if ours { "" } else { "; dino starts it again here when that ends" };
-        s.pane.feed(format!("\x1b[2m-- the conversation {} had here runs {}{then} --\x1b[0m\r\n", t.agent, e.place()).as_bytes());
-        eprintln!("{} dinod: session {}: {} isn't started again in its shell: its conversation runs {}", super::stamp(), s.id, t.agent, e.place());
+        s.pane.feed(format!("\x1b[2m-- the conversation {} had here runs {}{then} --\x1b[0m\r\n", t.agent, e.place).as_bytes());
+        eprintln!("{} dinod: session {}: {} isn't started again in its shell: its conversation runs {}", super::stamp(), s.id, t.agent, e.place);
         if !ours {
             *s.agent_session.lock().unwrap() = t.conversation.clone();
             *s.typed_next.lock().unwrap() = Some(t);

@@ -88,7 +88,7 @@ pub(crate) fn read(d: &Daemon, id: &str, lines: Option<u32>) -> anyhow::Result<S
 /// One word or phrase for where a session is at, as agents are told.
 pub(crate) fn status(d: &Daemon, s: &Session) -> String {
     if s.pane.is_exited() {
-        return s.elsewhere.lock().unwrap().as_ref().map_or("exited".into(), |e| format!("not here: its conversation runs {}", e.place()));
+        return s.elsewhere.lock().unwrap().as_ref().map_or("exited".into(), |e| format!("not here: its conversation runs {}", e.place));
     }
     match stats(d, s).activity {
         Some(Activity::NeedsPermission(what)) => format!("waiting on the user ({what})"),
@@ -135,7 +135,7 @@ fn check(d: &Daemon, s: &Session, text: &str, user: bool) -> anyhow::Result<()> 
 fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     let busy = |why: String| Some(NotReady::Busy(why));
     if let Some(e) = s.elsewhere.lock().unwrap().as_ref().filter(|_| s.waits) {
-        return busy(format!("{}'s conversation runs {}", called(s), e.place()));
+        return busy(format!("{}'s conversation runs {}", called(s), e.place));
     }
     // A question on its screen too (Claude's folder trust, its bypass warning, Codex's
     // approvals): Enter would answer it with its default.

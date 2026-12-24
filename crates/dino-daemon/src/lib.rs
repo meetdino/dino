@@ -190,7 +190,7 @@ struct Session {
     /// something else runs, is free.
     typed_next: Mutex<Option<typed::Typed>>,
     /// What else runs its conversation, as last looked at (see `runner`).
-    elsewhere: Mutex<Option<runner::Elsewhere>>,
+    elsewhere: Mutex<Option<ipc::RunningElsewhere>>,
     /// Its agent has moved to another conversation, seen then, whose record isn't written yet:
     /// what kind of move it was waits a moment for it (see `fork::follow`).
     moving_to: Mutex<Option<(String, Instant)>>,
@@ -2026,19 +2026,20 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         && let Some(l) = d.launcher(launcher.as_str())
         && let Some((rest, c)) = names_a_conversation(&l.agent_id, &args)
     {
-        if !headless(&l.agent_id, &args, false, None) {
-            if let Some(h) = holder(d, &c) {
-                let there = if h.pane.is_exited() { start_again(d, &h)? } else { None };
-                match prompt {
-                    Some(p) if there.is_some() => drop(peers::user_message(d, &h.id, &p, None)?),
-                    Some(p) => schedule::type_when_ready(d, &h.id, &p),
-                    None => {}
-                }
-                return Ok(h.id.clone());
+        if !headless(&l.agent_id, &args, false, None)
+            && let Some(h) = holder(d, &c)
+        {
+            if h.pane.is_exited() {
+                start_again(d, &h)?;
             }
+            // As any message of the user's: not into what's half typed there, nor a question.
+            if let Some(p) = prompt {
+                peers::user_message(d, &h.id, &p, None)?;
+            }
+            return Ok(h.id.clone());
         }
         if let Some(e) = runner::elsewhere(d, &l.agent_id, &c, "").filter(|e| e.session.is_none()) {
-            anyhow::bail!("that conversation runs {}", e.place());
+            anyhow::bail!("that conversation runs {}", e.place);
         }
         args = rest;
         named = Some(c);
@@ -2803,7 +2804,7 @@ fn ended_note(d: &Daemon, s: &Arc<Session>) -> Vec<u8> {
     }
     let label = d.launcher(&s.launcher).map_or_else(|| s.launcher.clone(), |l| l.label);
     if let Some(e) = s.elsewhere.lock().unwrap().as_ref().filter(|_| s.waits) {
-        return format!("{label} runs this conversation {} · it goes on here when that ends, or with Continue Here Now", e.place()).into_bytes();
+        return format!("{label} runs this conversation {} · it goes on here when that ends, or with Continue Here Now", e.place).into_bytes();
     }
     let what = match s.pane.exit_code() {
         Some(c) if c != 0 => format!("{label} exited with code {c}"),
@@ -3305,12 +3306,7 @@ fn state(d: &Daemon) -> Response {
             let local_url = s.local_url.lock().unwrap().clone();
             let messaged_by = s.messaged_by.lock().unwrap().clone();
             let conversation = s.agent_session.lock().unwrap().clone();
-            let running_elsewhere = s.elsewhere.lock().unwrap().as_ref().map(|e| ipc::RunningElsewhere {
-                place: e.place(),
-                headless: e.headless,
-                busy: e.by.status.as_deref() == Some("busy"),
-                then_here: s.waits || s.typed_next.lock().unwrap().is_some(),
-            });
+            let running_elsewhere = s.elsewhere.lock().unwrap().clone().map(|e| ipc::RunningElsewhere { then_here: s.waits || s.typed_next.lock().unwrap().is_some(), ..e });
             let peer_name = peer_name_of(s);
             let network_address = network::conversation(s).and_then(|c| d.network.of(&s.id, &c));
             let shell_cwd = s.pane.shared.cwd.lock().unwrap().clone();
@@ -3824,13 +3820,13 @@ fn resume(d: &Daemon, id: &str) -> anyhow::Result<()> {
     }
     anyhow::ensure!(s.pane.is_exited(), "{} is still running", s.name);
     if let Some(e) = start_again(d, &s)? {
-        anyhow::bail!("its conversation runs {}. It goes on here when that ends; Continue Here Now, in its menu, ends that one first", e.place());
+        anyhow::bail!("its conversation runs {}. It goes on here when that ends; Continue Here Now, in its menu, ends that one first", e.place);
     }
     Ok(())
 }
 
 /// Start `s`'s ended agent again; what runs its conversation elsewhere, which it then waits for.
-fn start_again(d: &Daemon, s: &Session) -> anyhow::Result<Option<runner::Elsewhere>> {
+fn start_again(d: &Daemon, s: &Session) -> anyhow::Result<Option<ipc::RunningElsewhere>> {
     if !s.waits {
         // In the mode it was last in, which it may have switched to since it started.
         restart(d, &s.id, mode::current(d, s))?;
@@ -5790,6 +5786,53 @@ mod tests {
         assert!(session(&d, &ended).pane.is_exited());
         kill(&d, &first);
         kill(&d, &ended);
+    }
+
+    /// `dino claude --resume <id> "…"` for a conversation dino runs is a message like any other: it
+    /// waits while something is half typed there, rather than go out with it.
+    #[test]
+    fn a_prompt_for_a_running_conversation_never_joins_whats_half_typed_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-named");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, got) = (dir.join("claude"), dir.join("got"));
+        let _ = std::fs::remove_file(&got);
+        let fake = r#"#!/usr/bin/perl
+system("stty raw -echo");
+$| = 1;
+print "> ";
+while (sysread(STDIN, my $c, 1)) { open(my $f, ">>", "GOT"); print $f $c; close $f; }
+"#;
+        std::fs::write(&program, fake.replace("GOT", &got.display().to_string())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo { agent_id: "claude".into(), short: "claude".into(), label: "Claude Code".into(), program: program.display().to_string(), ..shell() };
+        let d = test_daemon(vec![claude]);
+        let conversation = new_uuid();
+        // One Claude has a record of.
+        let record = dino_core::claude_config::home().join(format!("projects/named/{conversation}.jsonl"));
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}\n").unwrap();
+        let resumed = |more: &[&str]| {
+            let args = ["--resume", &conversation].iter().chain(more).map(|a| a.to_string()).collect();
+            spawn(&d, Launch::new("claude", args, Some(dir.display().to_string()))).unwrap()
+        };
+        let read = || std::fs::read_to_string(&got).unwrap_or_default();
+        let id = resumed(&[]);
+        let s = session(&d, &id);
+        wait_for("it reading keys", || s.pane.reads_keys());
+        d.proxy.stats.report(&id, Activity::Done);
+        s.draft.lock().unwrap().pasted("half a sent", 0);
+        assert_eq!(resumed(&["do X"]), id);
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(!read().contains("do X"), "{:?}", read());
+        assert_eq!(d.queues.lock().unwrap()[&id].items[0].text, "do X");
+        s.draft.lock().unwrap().submitted();
+        wait_for("it given once that's sent", || {
+            peers::deliver(&d);
+            read().contains("do X")
+        });
+        kill(&d, &id);
+        let _ = std::fs::remove_file(record);
     }
 
     /// The account of an agent started by hand goes with it to every start, in its environment
