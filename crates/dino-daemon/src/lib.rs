@@ -5289,28 +5289,46 @@ fn refresh_prs_soon(d: &Arc<Daemon>) {
     std::thread::spawn(move || refresh_prs(&d));
 }
 
-/// Give the agent of session `s` `text`, submitted with `submit`: the one way anything meant for an
-/// agent gets into a terminal. In a shell it was typed into, only while it's there to read it (see
-/// `typed::reads`): the shell would run it. Return is pressed once it has read the text, so that
-/// one that ends in between leaves its shell neither.
+/// Type `text` into `s`'s agent, for it alone: with `submit`, Return once it has read it. Not into
+/// the shell it ran in, which would run it. One that leaves some unread for `READS_WITHIN` isn't
+/// reading: that's taken back, no Return, and this says so. (A piece at a time: more than a
+/// terminal holds would wait in dinod, past taking back.)
 fn send_input(s: &Session, text: &str, submit: bool) -> anyhow::Result<()> {
+    use std::time::Duration;
     let gone = || anyhow::anyhow!("no agent is running in {} any more: nothing was typed", s.name);
     anyhow::ensure!(typed::reads(s), gone());
-    s.pane.paste(text);
-    let since = Instant::now();
-    // Return a moment later: sent together, some agents take it as part of the paste.
-    while since.elapsed() < std::time::Duration::from_millis(150) || (s.pane.unread() && since.elapsed() < std::time::Duration::from_secs(5)) {
-        if !typed::reads(s) {
-            s.pane.drop_unread();
-            return Err(gone());
+    let text = s.pane.pasted(text);
+    let mut given = 0;
+    for piece in text.as_bytes().chunks(512) {
+        s.pane.write(piece);
+        given += piece.len();
+        let since = Instant::now();
+        // Return a moment later: sent together, some agents take it as part of the paste.
+        let least = Duration::from_millis(if given == text.len() { 150 } else { 0 });
+        while since.elapsed() < least || s.pane.unread() > 0 {
+            if !typed::reads(s) {
+                s.pane.drop_unread();
+                return Err(gone());
+            }
+            if since.elapsed() > READS_WITHIN {
+                // What it did read is in its input: like a draft, for someone at the Mac to see to.
+                if s.pane.unread() < given {
+                    *s.draft.lock().unwrap() = peers::Draft::carried(true);
+                }
+                s.pane.drop_unread();
+                anyhow::bail!("{} isn't reading what's typed: nothing was sent", s.name);
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     if submit {
         s.pane.write(b"\r".to_vec());
     }
     Ok(())
 }
+
+/// How long an agent has to read what's typed for it.
+const READS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Type `line` for whatever is in front in `s`'s terminal, its shell for one, and press Return.
 fn type_line(s: &Session, line: &str) {
@@ -6379,6 +6397,40 @@ while (sysread(STDIN, my $c, 1)) { open(my $f, ">>", "GOT"); print $f $c; close 
         looking.store(false, Ordering::Relaxed);
         look.join().unwrap();
         assert_eq!(read(), "half typed\rthree\r");
+        kill(&d, &id);
+    }
+
+    /// What the agent before said of itself isn't the one's that takes its place: that one hasn't
+    /// got to its input, though its terminal reads keys already (Claude's does 0.1 s before).
+    #[test]
+    fn a_message_waits_for_an_agent_that_starts_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-again");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, got) = (dir.join("claude"), dir.join("got"));
+        let _ = std::fs::remove_file(&got);
+        let fake = "#!/usr/bin/perl\nsystem('stty raw -echo');\nwhile (sysread(STDIN, my $c, 1)) { open(my $f, '>>', 'GOT'); print $f $c; close $f; }\n";
+        std::fs::write(&program, fake.replace("GOT", &got.display().to_string())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo { agent_id: "claude".into(), short: "claude".into(), label: "Claude Code".into(), program: program.display().to_string(), ..shell() };
+        let d = test_daemon(vec![claude]);
+        let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
+        d.proxy.stats.report(&id, Activity::Working);
+        d.proxy.stats.report(&id, Activity::Done);
+        restart(&d, &id, Controls::default()).unwrap();
+        let s = session(&d, &id);
+        wait_for("it reading keys", || s.pane.reads_keys());
+        let (_, why) = peers::user_message(&d, &id, "are you there", None).unwrap().expect("queued, not typed in");
+        assert!(why.contains("hasn't got to its input"), "{why}");
+        // At its input, as its session file says.
+        let file = dino_core::claude_config::home().join(format!("sessions/{}.json", s.pane.pid().unwrap()));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!(r#"{{"pid":{},"sessionId":"again","status":"idle"}}"#, s.pane.pid().unwrap())).unwrap();
+        wait_for("it given to it", || {
+            peers::deliver(&d);
+            std::fs::read_to_string(&got).is_ok_and(|g| g.contains("are you there"))
+        });
+        let _ = std::fs::remove_file(file);
         kill(&d, &id);
     }
 
@@ -8223,6 +8275,51 @@ while (1) {
             s.typed().is_none()
         });
         assert!(!s.draft.lock().unwrap().is_pending());
+        kill(&d, &id);
+    }
+
+    /// An agent that hangs isn't sent a message: what it doesn't read is taken back, and waits. Left
+    /// there, with Return after it, its shell ran it once the agent was gone. Nothing else waits
+    /// for it meanwhile.
+    #[test]
+    fn what_a_hung_agent_doesnt_read_never_runs_in_its_shell() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("typed-claude-hung");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, ran, after) = (dir.join("claude"), dir.join("ran"), dir.join("after"));
+        let _ = (std::fs::remove_file(&ran), std::fs::remove_file(&after));
+        // At its input, as far as anyone can tell, and never reading it.
+        std::fs::write(&program, "#!/bin/bash\nstty raw -echo\nexec -a claude /usr/bin/perl -e 'sleep 600' -- \"$@\"\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let d = shell_daemon();
+        let id = own_shell(&d, "9623", &dir);
+        let s = session(&d, &id);
+        s.pane.write(format!("'{}'\r", program.display()).into_bytes());
+        wait_for("it as the shell's agent", || {
+            watch_shells(&d);
+            s.typed().is_some_and(|f| f.pid.is_some()) && s.pane.reads_keys()
+        });
+        d.proxy.stats.report(&id, Activity::Done);
+        wait_for("it quiet", || idle(&d, &s));
+        let message = format!("touch '{}'", ran.display());
+        let sent = {
+            let (d, id, message) = (d.clone(), id.clone(), message.clone());
+            std::thread::spawn(move || peers::user_message(&d, &id, &message, None).unwrap())
+        };
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(d.queues.try_lock().is_ok(), "the queues aren't held while it's typed");
+        let (_, why) = sent.join().unwrap().expect("queued, not sent");
+        assert!(why.contains("isn't reading"), "{why}");
+        // SAFETY: a plain kill of the stand-in this test started.
+        unsafe { libc::kill(s.agent_pid().unwrap() as i32, libc::SIGKILL) };
+        wait_for("its shell", || {
+            watch_shells(&d);
+            s.typed().is_none()
+        });
+        s.pane.write(format!("touch '{}'\r", after.display()).into_bytes());
+        wait_for("what's typed at its prompt since", || after.exists());
+        assert!(!ran.exists(), "{}", s.pane.text(0));
+        assert_eq!(d.queues.lock().unwrap()[&id].items[0].text, message);
         kill(&d, &id);
     }
 

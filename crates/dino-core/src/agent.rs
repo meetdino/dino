@@ -311,8 +311,8 @@ pub trait Agent: Sync {
 
     fn status_source(&self) -> StatusSource;
     /// Whether process `pid` of it is on a turn, when it says; `None` when it doesn't.
-    fn busy(&self, _pid: u32) -> Option<bool> {
-        None
+    fn busy(&self, pid: u32) -> Option<bool> {
+        self.says(pid).map(|now| now == Says::Works)
     }
     /// The conversation process `pid` of it is on, for agents that name it themselves.
     fn conversation_of(&self, _pid: u32) -> Option<String> {
@@ -344,8 +344,12 @@ pub trait Agent: Sync {
         false
     }
     /// `asking`, of its process `pid`: by its own record where it has one, else by its screen.
-    fn asks(&self, _pid: Option<u32>, screen: &str) -> Option<String> {
-        self.asking(screen)
+    fn asks(&self, pid: Option<u32>, screen: &str) -> Option<String> {
+        match pid.and_then(|p| self.says(p)) {
+            Some(Says::Asks(what)) => Some(what),
+            Some(_) => None,
+            None => self.asking(screen),
+        }
     }
     /// Its screen can ask what `asking` reads, so it's worth reading.
     fn asks_on_screen(&self) -> bool {

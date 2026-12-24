@@ -43,10 +43,6 @@ fn status_in(v: &Value) -> Option<String> {
     v["status"].as_str().map(|s| if s == "waiting" { "needs" } else { s }.into())
 }
 
-fn status(pid: u32) -> Option<String> {
-    status_in(&session_file(pid)?)
-}
-
 /// Whether Claude Code would take bypass in its cycle without asking first, for a session in
 /// `cwd` with config folder `config`: the user accepted its warning about bypass once (it then
 /// writes `skipDangerousModePermissionPrompt` to their settings), or the organization's settings
@@ -419,13 +415,6 @@ impl Agent for Claude {
         screen.to_lowercase().contains("esc to cancel").then(|| "Claude asks".into())
     }
 
-    fn asks(&self, pid: Option<u32>, screen: &str) -> Option<String> {
-        match pid.filter(|p| !self.starting(*p)) {
-            None => self.asking(screen),
-            Some(p) => self.says(p).and_then(|now| if let Says::Asks(what) = now { Some(what) } else { None }),
-        }
-    }
-
     fn starting(&self, pid: u32) -> bool {
         session_file(pid).is_none()
     }
@@ -444,11 +433,6 @@ impl Agent for Claude {
 
     fn status_source(&self) -> StatusSource {
         StatusSource::Hooks
-    }
-
-    /// Claude reports `busy`/`idle` in `~/.claude/sessions/<pid>.json`.
-    fn busy(&self, pid: u32) -> Option<bool> {
-        Some(status(pid)? == "busy")
     }
 
     // `agents` (the list of its background sessions, one of them opened from it) and `attach <id>`:

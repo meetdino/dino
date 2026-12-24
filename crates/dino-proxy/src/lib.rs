@@ -533,6 +533,9 @@ impl Stats {
     /// The agent is starting over: what it said about itself no longer holds.
     pub fn restarted(&self, id: &str) {
         self.update(id, |s| {
+            // Taken for the new one's, a message was typed in as it started: its text ended up in
+            // Claude's input, and its Return nowhere.
+            s.activity = None;
             s.agent_mode = None;
             s.agent_model = None;
             // The prompts the last one scheduled ended with it; one resuming its conversation

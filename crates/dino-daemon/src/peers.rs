@@ -13,7 +13,7 @@ use dino_core::ipc::{self, LauncherInfo};
 use dino_proxy::Activity;
 
 use crate::schedule::check_trust;
-use crate::{Daemon, Launch, Session, idle, killed, save, send_input, spawn, spawn_in_worktree, stats, typed, work_dir};
+use crate::{Daemon, Launch, Session, idle, killed, save, send_input, spawn, spawn_in_worktree, stats, work_dir};
 
 /// Screen lines `read_session` gives by default, and at most.
 const SCREEN_LINES: u32 = 60;
@@ -201,6 +201,12 @@ pub(crate) struct Queue {
     /// The last message typed in, until the agent is seen taking it: the next waits for that.
     #[serde(skip)]
     handed: Option<Handed>,
+    /// One is being typed in now.
+    #[serde(skip)]
+    typing: bool,
+    /// The agent that didn't read one, by its process, and when.
+    #[serde(skip)]
+    deaf: Option<(Option<u32>, Instant)>,
     /// WhatsApp's receiver's: what was typed into it for someone, its answer not sent yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) owed: Vec<ipc::Asked>,
@@ -208,6 +214,9 @@ pub(crate) struct Queue {
     #[serde(default)]
     owed_last: u64,
 }
+
+/// How long an agent that didn't read a message is left before it's tried again.
+const DEAF: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// At most this many are owed: an answer older than all those is given up on.
 const OWED_KEPT: usize = 50;
@@ -244,15 +253,24 @@ fn save_queues(home: &Path, queues: &HashMap<String, Queue>) {
 
 /// Type `text` into `s` and submit it, for the user, and wait for it to be taken. Into WhatsApp's
 /// receiver for someone (`from`), its answer is owed to them: its prompt comes after where its
-/// conversation ends now. An error, and nothing of it done, when its agent isn't there to take it.
-fn hand(d: &Daemon, s: &Session, q: &mut Queue, text: &str, from: Option<String>) -> anyhow::Result<()> {
-    anyhow::ensure!(typed::reads(s), "{} isn't at its input", called(s));
+/// conversation ends now. The queues aren't held meanwhile (its own says `typing`): that takes
+/// seconds with an agent that isn't reading. An error, and nothing of it done, when it doesn't
+/// read, or isn't there.
+fn hand(d: &Daemon, s: &Session, text: &str, from: Option<String>) -> anyhow::Result<()> {
+    let from = from.filter(|_| is_receiver(d, &s.id));
+    let conversation = from.as_ref().and_then(|_| conversation_now(s));
+    let file = conversation.as_ref().and_then(|c| s.adapter()?.transcript(c));
+    let at = file.and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len());
+    let st = d.proxy.stats.session(&s.id);
+    let went = send_input(s, text, true);
+    let mut queues = d.queues.lock().unwrap();
+    let q = queues.entry(s.id.clone()).or_default();
+    q.typing = false;
+    q.deaf = went.is_err().then(|| (s.agent_pid(), Instant::now()));
+    went?;
     *s.messaged_by.lock().unwrap() = None;
     forget(d, s, q);
-    if let Some(from) = from.filter(|_| is_receiver(d, &s.id)) {
-        let conversation = conversation_now(s);
-        let file = conversation.as_ref().and_then(|c| s.adapter()?.transcript(c));
-        let at = file.and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len());
+    if let Some(from) = from {
         q.owed_last += 1;
         q.owed.push(ipc::Asked { n: q.owed_last, from, at, conversation, sent: vec![] });
         if q.owed.len() > OWED_KEPT {
@@ -260,9 +278,8 @@ fn hand(d: &Daemon, s: &Session, q: &mut Queue, text: &str, from: Option<String>
             eprintln!("{} dinod: the answer to message {} to WhatsApp's receiver isn't sent: {OWED_KEPT} came after it", super::stamp(), gone.n);
         }
     }
-    send_input(s, text, true)?;
-    let st = d.proxy.stats.session(&s.id);
     q.handed = Some(Handed { at: Instant::now(), requests: st.requests, turns: st.turns });
+    save_queues(&d.home, &queues);
     Ok(())
 }
 
@@ -284,8 +301,8 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
     if q.handed.as_ref().is_some_and(|h| taken(d, &s, h)) {
         q.handed = None;
     }
-    let why = match q.items.len() {
-        0 if q.handed.is_some() => Some(format!("{} hasn't started on the last message yet", called(&s))),
+    let mut why = match q.items.len() {
+        0 if q.typing || q.handed.is_some() => Some(format!("{} hasn't started on the last message yet", called(&s))),
         0 => not_ready(d, &s).map(|n| match n {
             NotReady::Busy(why) => why,
             NotReady::Draft => format!("there's unsent text in {}'s input at the Mac; it goes once something is sent there (Enter)", called(&s)),
@@ -293,67 +310,60 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
         1 => Some("a message before it waits too".to_string()),
         n => Some(format!("{n} messages before it wait too")),
     };
-    let why = match why {
-        Some(why) => why,
-        None => match hand(d, &s, q, text, from.clone()) {
-            Ok(()) => {
-                save_queues(&d.home, &queues);
-                return Ok(None);
-            }
-            Err(e) => e.to_string(),
-        },
-    };
+    if why.is_none() {
+        q.typing = true;
+        drop(queues);
+        match hand(d, &s, text, from.clone()) {
+            Ok(()) => return Ok(None),
+            Err(e) => why = Some(e.to_string()),
+        }
+        queues = d.queues.lock().unwrap();
+    }
+    let q = queues.entry(s.id.clone()).or_default();
     let n = q.last.max(q.sent) + 1;
     q.last = n;
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() as u64);
     let queued = ipc::Queued { n, text: text.to_string(), from, at };
     q.items.push_back(queued.clone());
     save_queues(&d.home, &queues);
-    Ok(Some((queued, why)))
+    Ok(why.map(|why| (queued, why)))
 }
 
 /// Each session's next queued message typed in, once it's ready for one and has taken the one
 /// before. Dropped when the session ends or is gone; kept while its conversation runs elsewhere, or
 /// its agent is started again.
 pub(crate) fn deliver(d: &Daemon) {
+    let waiting: Vec<String> = d.queues.lock().unwrap().iter().filter(|(_, q)| !q.items.is_empty()).map(|(id, _)| id.clone()).collect();
+    waiting.iter().for_each(|id| next(d, id));
+}
+
+/// Session `id`'s next one. The queues are held to look, not while it's typed (see `hand`).
+fn next(d: &Daemon, id: &str) {
+    let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned();
+    let s = s.filter(|s| (!s.pane.is_exited() && s.agent_now() != "shell") || s.waits || s.replaced.load(Ordering::Relaxed) || killed::comes_back(d, s));
     let mut queues = d.queues.lock().unwrap();
-    if queues.values().all(|q| q.items.is_empty()) {
+    let Some(q) = queues.get_mut(id).filter(|q| !q.typing) else { return };
+    let Some(m) = q.items.front().cloned() else { return };
+    let Some(s) = s else {
+        q.items.clear();
+        return save_queues(&d.home, &queues);
+    };
+    // One that didn't read the last try isn't asked again at once; another in its place is.
+    let deaf = q.deaf.is_some_and(|(pid, at)| pid == s.agent_pid() && at.elapsed() < DEAF);
+    if deaf || s.agent_pid().is_none() || s.pane.is_exited() || q.handed.as_ref().is_some_and(|h| !taken(d, &s, h)) {
         return;
     }
-    let sessions = d.sessions.lock().unwrap().clone();
-    let mut changed = false;
-    for (id, q) in queues.iter_mut().filter(|(_, q)| !q.items.is_empty()) {
-        let Some(s) = sessions
-            .iter()
-            .find(|s| &s.id == id)
-            .filter(|s| (!s.pane.is_exited() && s.agent_now() != "shell") || s.waits || s.replaced.load(Ordering::Relaxed) || killed::comes_back(d, s))
-        else {
-            q.items.clear();
-            changed = true;
-            continue;
-        };
-        if s.agent_pid().is_none() || s.pane.is_exited() {
-            continue;
-        }
-        if let Some(h) = &q.handed {
-            if !taken(d, s, h) {
-                continue;
-            }
-            q.handed = None;
-        }
-        if not_ready(d, s).is_some() {
-            continue;
-        }
-        let m = q.items.front().cloned().unwrap();
-        // Its agent has just gone: seen at the next look, as above.
-        if hand(d, s, q, &m.text, m.from).is_err() {
-            continue;
-        }
-        q.items.pop_front();
-        q.sent = m.n;
-        changed = true;
+    q.handed = None;
+    if not_ready(d, &s).is_some() {
+        return;
     }
-    if changed {
+    q.typing = true;
+    drop(queues);
+    if hand(d, &s, &m.text, m.from).is_ok() {
+        let mut queues = d.queues.lock().unwrap();
+        let q = queues.entry(id.into()).or_default();
+        q.items.retain(|x| x.n != m.n);
+        q.sent = m.n;
         save_queues(&d.home, &queues);
     }
 }

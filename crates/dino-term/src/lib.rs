@@ -935,9 +935,9 @@ impl Pane {
         self.shared.transport.get().and_then(|t| t.lflag()).is_some_and(|l| l & libc::ICANON == 0)
     }
 
-    /// The program hasn't read all of what was typed yet, as far as the system says.
-    pub fn unread(&self) -> bool {
-        self.shared.transport.get().is_some_and(|t| t.unread() > 0)
+    /// How much of what was typed the program hasn't read yet, as far as the system says.
+    pub fn unread(&self) -> usize {
+        self.shared.transport.get().map_or(0, |t| t.unread())
     }
 
     /// Throw away what was typed and not read yet, before another program reads it.
@@ -1134,8 +1134,12 @@ impl Pane {
     /// breaks, DEL, C1) are dropped, so it can't end the bracketed paste early (`ESC[201~`) and go
     /// on to press keys in the program (`ESC[Z`, Shift+Tab).
     pub fn paste(&self, text: &str) {
-        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        self.write(pasted(text, bracketed));
+        self.write(self.pasted(text));
+    }
+
+    /// What `paste` writes.
+    pub fn pasted(&self, text: &str) -> String {
+        pasted(text, self.term.lock().mode().contains(TermMode::BRACKETED_PASTE))
     }
 }
 
