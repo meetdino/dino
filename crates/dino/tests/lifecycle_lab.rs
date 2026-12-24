@@ -153,7 +153,8 @@ impl Lab {
         // Nothing started here registers with launchd.
         std::fs::write(dir.join("home/Library/LaunchAgents"), "").unwrap();
         std::fs::write(dir.join("home/.zshrc"), "").unwrap();
-        std::fs::write(dir.join("dino/settings.toml"), "[machine]\ncomputer_use = false\n").unwrap();
+        // No compiler cache: its server would outlive a dinod killed here.
+        std::fs::write(dir.join("dino/settings.toml"), "[machine]\ncomputer_use = false\n[machine.build_cache]\nenabled = false\n").unwrap();
         std::os::unix::fs::symlink(claude_bin(), dir.join("bin/claude")).unwrap();
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_dino"), dir.join("bin/dino")).unwrap();
         // Claude set up, signed in with a placeholder, trusting the project folders.
