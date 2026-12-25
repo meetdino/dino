@@ -1518,6 +1518,16 @@ fn a_message_never_answers_an_open_dialog() {
     lab.keys(&id, &["\u{1b}"]);
     wait(40, "it given once that's closed", || lab.pong(&id).filter(|(_, w)| w.starts_with("how is it going")));
 
+    // Its transcript, in place of its input.
+    lab.idle_on(&id);
+    lab.keys(&id, &["\u{f}"]);
+    wait(10, "its transcript", || lab.screen(&id).contains("Showing detailed transcript").then_some(()));
+    let r = lab.ask(json!({"type": "user_message", "id": id, "text": "and now", "from": "lab"}));
+    assert!(r["why"].as_str().is_some_and(|w| w.contains("Ctrl+O")), "{r}");
+    std::thread::sleep(Duration::from_secs(3));
+    lab.keys(&id, &["\u{f}"]);
+    wait(40, "it given once that's closed", || lab.pong(&id).filter(|(_, w)| w.starts_with("and now")));
+
     // Whether to make auto mode the default, asked once as it starts.
     std::fs::write(lab.dir.join("home/.claude/.claude.json"), fresh).unwrap();
     let settings = r#"{"permissions": {"defaultMode": "default", "allow": ["Bash"]}, "autoUpdates": false}"#;

@@ -350,6 +350,10 @@ pub trait Agent: Sync {
     fn input_empty(&self, _screen: &str) -> Option<bool> {
         None
     }
+    /// Its transcript is open in place of its input: what's typed there is lost.
+    fn shows_transcript(&self, _screen: &str) -> bool {
+        false
+    }
     /// Process `pid` hasn't written its record yet, for an agent that does so once it's at its
     /// input: it may be asking something it starts with.
     fn starting(&self, _pid: u32) -> bool {

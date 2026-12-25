@@ -163,6 +163,9 @@ fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     if let Some(what) = super::asking(d, s) {
         return busy(format!("{} is waiting on you at the Mac ({})", called(s), what.trim_end_matches(['.', '?', ':'])));
     }
+    if s.adapter().is_some_and(|a| a.shows_transcript(&s.pane.text(0))) {
+        return busy(format!("{} shows its transcript at the Mac (Ctrl+O closes it)", called(s)));
+    }
     // It may be asking something that isn't read here, about the folder or an MCP server.
     if s.no_word() && d.proxy.stats.session(&s.id).activity.is_none() {
         return busy(format!("{} hasn't got to its input yet", called(s)));
