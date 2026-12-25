@@ -373,6 +373,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case ([.command], "v"):
             guard let view = e.window?.firstResponder as? LinkTerminalView else { return false }
             return view.pasteClipboardImage()
+        // ⌃V is Claude Code's and Codex's own key for an image, read from the clipboard of the Mac
+        // they run on: from another Mac it's sent as ⌘V sends it. A shell or vim keeps its ⌃V.
+        case ([.control], "v"):
+            guard !Folders.here, let view = e.window?.firstResponder as? LinkTerminalView,
+                  let s = model.sessions.first(where: { $0.id == model.focusedTerminal }), s.agent_id != "shell" || s.inside != nil
+            else { return false }
+            return view.pasteClipboardImage()
         // The shell's AI line (`dino init`): ⌘I asks, ⌘⏎ hands the line to an agent. Only a shell
         // at its prompt gets them; an agent's own terminal keeps its keys.
         case ([.command], "i"), ([.command], "\r"):
@@ -688,8 +695,8 @@ struct Terminals: View {
                 let split = model.shownSplit
                 let layout = PaneLayout(split: split, selected: model.selected, size: geo.size)
                 ZStack(alignment: .topLeading) {
-                    // Every session stays mounted; only the selected one (and the rest of its split) draws.
-                    ForEach(model.sessions) { s in
+                    // Each stays mounted (see `keptSessions`); only the selected one (and the rest of its split) draws.
+                    ForEach(model.keptSessions) { s in
                         let rect = layout.surface(s.id)
                         let state = model.terminal(for: s.id)
                         TerminalPane(model: model, state: state, id: s.id, visible: rect != nil, focused: s.id == model.selected)
@@ -878,7 +885,6 @@ struct EmptyState: View {
     var body: some View {
         VStack(spacing: 18) {
             DinoMark(size: 34)
-            Text(DinoEnvironment.remote.map { "Every agent on \($0.host)" } ?? "One place for every agent on your Mac").foregroundStyle(.secondary)
             if let error = model.error {
                 Text(error).foregroundStyle(SessionStatus.exited.color).font(.callout)
             }
@@ -899,7 +905,6 @@ struct EmptyState: View {
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)
                 .tint(Brand.green)
-                Text("or start a new one").font(.caption).foregroundStyle(.tertiary)
             }
             if !model.daemonDown, !model.connectingRemote {
                 Button { model.startSession() } label: {

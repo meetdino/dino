@@ -97,6 +97,19 @@ extension DinoModel {
         return shown.filter { $0 == selected } + shown.filter { $0 != selected }
     }
 
+    /// The sessions whose terminals are kept, drawn or not: every one, so that any shows at once.
+    /// Connected to another Mac, what's on screen and the last few that were: each kept is its
+    /// session's whole output over the network, and its scrollback again with each reconnection,
+    /// which the one on screen, and its keys, waited behind. The rest load as they're shown.
+    var keptSessions: [SessionInfo] {
+        guard DinoEnvironment.isRemote else { return sessions }
+        let kept = Set(shownSessions + lastShown)
+        return sessions.filter { kept.contains($0.id) }
+    }
+
+    /// How many of those shown last are kept.
+    nonisolated static let keptTerminals = 6
+
     /// The session you're looking at, if it's a session (not a folder or a run).
     var selectedSession: SessionInfo? { sessions.first { $0.id == selected } }
 

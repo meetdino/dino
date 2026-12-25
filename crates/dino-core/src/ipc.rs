@@ -318,6 +318,12 @@ pub enum Request {
         id: String,
         text: String,
     },
+    /// Keep `data` (base64) as a file here, only the user's to read, for a day, and answer its path
+    /// (`Stored`): an image or file pasted in the app on another Mac, whose files agents can't read.
+    PutFile {
+        name: String,
+        data: String,
+    },
     /// Interrupt the agent's turn the way its own key does (Esc in most), leaving the session
     /// running: what Stop does while it uses the Mac.
     Interrupt {
@@ -704,6 +710,9 @@ pub enum Response {
         /// asked is given to it, and nothing is started. False from an older dinod, which doesn't say.
         #[serde(default)]
         given: bool,
+    },
+    Stored {
+        path: String,
     },
     ShellOutput {
         output: Option<String>,

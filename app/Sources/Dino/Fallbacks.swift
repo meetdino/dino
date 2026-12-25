@@ -152,7 +152,7 @@ struct FallbackSection: View {
             }
             let steps = setting.steps
             if steps.isEmpty {
-                Text("No fallbacks. Sessions stop at the limit, as they would without dino.")
+                Text("None. Sessions stop at the limit.")
                     .foregroundStyle(.secondary)
             }
             ForEach(Array(steps.enumerated()), id: \.offset) { i, step in
@@ -183,7 +183,7 @@ struct FallbackSection: View {
         } header: {
             Text("When \(launcher.label) Hits a Limit")
         } footer: {
-            Footnote("When \(launcher.label)'s provider hits a usage limit, such as a plan's usage window or an empty balance, dino sends its requests to these fallbacks in order. The session shows which one is answering. Once the limit resets, the original provider takes over again at the start of the next turn. Short rate limits don't count. Only providers that support \(launcher.label)'s API are offered. A Claude subscription is only ever used by Claude Code.")
+            Footnote("Used in order, until the limit resets.")
         }
         .disabled(locked)
     }

@@ -96,7 +96,7 @@ struct LidSection: View {
         } header: {
             Text("Lid Closed")
         } footer: {
-            Footnote("Your Mac sleeps normally again when the work is done, when it's unplugged (unless “Also on battery” is on), when the battery runs low, when it gets too hot, or when the time limit is reached. Sleep also turns back on if dino's background service stops, and whenever your Mac restarts. The display still turns off.\n\nThe first time, macOS asks for your password. It lets dino turn sleep off and on, and nothing else.")
+            Footnote("Your Mac still sleeps when the work is done, the battery runs low or it gets too hot. The first time, macOS asks for an administrator's password, so dino can turn sleep off and on, nothing else.")
         }
         .onAppear { power("status") }
     }

@@ -89,11 +89,16 @@ final class DinoModel: ObservableObject {
     @Published var selected: String? {
         // Remembered per dinod, so reopening the app comes back to the same session.
         didSet {
-            if let id = selected, !id.contains(":") { UserDefaults.standard.set(id, forKey: Self.lastSelectedKey) }
+            if let id = selected, !id.contains(":") {
+                UserDefaults.standard.set(id, forKey: Self.lastSelectedKey)
+                lastShown = [id] + lastShown.filter { $0 != id }.prefix(Self.keptTerminals - 1)
+            }
             // Something else shown: ⌘N starts where that is, not in a folder whose row was clicked before.
             if selected != oldValue { clickedFolder = nil }
         }
     }
+    /// The sessions selected last, newest first (see `keptSessions`).
+    private(set) var lastShown: [String] = []
     /// The folder whose row was clicked last, while the session shown stayed (see `startHere`):
     /// ⌘N starts there, the folder you chose, rather than where that session is.
     var clickedFolder: String?

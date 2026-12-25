@@ -569,20 +569,16 @@ private struct SettingsPage: View {
     }
 }
 
-/// The page's title and what it's for, over its sections, as Claude's and Codex's settings pages start.
+/// The page's title, over its sections, as Claude's and Codex's settings pages start.
 private struct SettingsPageHeader: View {
     let pane: SettingsPane
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(pane.title).font(.title2.weight(.semibold))
-            Text(pane.summary).font(.callout).foregroundStyle(.secondary)
-        }
+        Text(pane.title).font(.title2.weight(.semibold))
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 30)
         .padding(.top, 14)
         .padding(.bottom, 2)
-        .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
     }
 }
@@ -780,7 +776,6 @@ private struct GeneralPane: View {
                     Text("A new shell").tag(StartWith.shell.rawValue)
                 } label: {
                     Text("When dino opens")
-                    Text("If there's no last session to open, dino opens a new shell.")
                 }
                 .settingAnchor("start-with")
                 Picker(selection: $quitChoice) {
@@ -789,7 +784,7 @@ private struct GeneralPane: View {
                     Text("Stop them").tag(QuitChoice.stop.rawValue)
                 } label: {
                     Text("When you quit with agents running")
-                    Text("Quitting doesn't stop your agents unless you choose “Stop them”. Stopped agents resume their conversations the next time you open dino.")
+                    Text("Stopped agents resume when you open dino.")
                 }
                 .settingAnchor("on-quit")
             } header: {
@@ -820,7 +815,7 @@ private struct GeneralPane: View {
                     }
                 } label: {
                     Text("Default terminal")
-                    Text("Scripts (.command and .tool files), programs and man pages you open from the Finder or other apps open in dino. To open a shell in a folder, open the folder with dino, or choose “New dino Shell at Folder” from the Finder's Services menu.")
+                    Text("Scripts and man pages you open from other apps open in dino.")
                 }
                 .settingAnchor("default-terminal")
             } header: {
@@ -845,7 +840,6 @@ private struct GeneralPane: View {
                     }
                 } label: {
                     Text("Settings and keys folder")
-                    Text("Everything here is kept in settings.toml, which you can also edit by hand. Your API keys are in its keys folder.")
                 }
                 .settingAnchor("settings-folder")
             } header: {
@@ -889,7 +883,7 @@ private struct AppearancePane: View {
             } header: {
                 Text("Terminal")
             } footer: {
-                Footnote("Terminals use the font, colors, cursor and key bindings from your Ghostty config, and update when you save it. dino's own shortcuts keep working. Ghostty's command and working-directory options don't apply in dino.")
+                Footnote("Fonts, colors and key bindings come from your Ghostty config.")
             }
         }
         .formStyle(.grouped)
@@ -903,8 +897,6 @@ private struct NotificationsPane: View {
             Section {
                 NeedsYouNotifyToggle(form: true)
                     .settingAnchor("notify-needs-you")
-            } footer: {
-                Footnote("dino notifies you when an agent asks a question or for permission while you're looking elsewhere. How an agent using your Mac shows is in Computer Use.")
             }
         }
         .formStyle(.grouped)
@@ -926,7 +918,7 @@ private struct ShellPane: View {
                     set: { on in store.update { $0.machine.shell_integration = on } }
                 )) {
                     Text("Shell integration")
-                    Text("Lets dino see your prompts and current folder in zsh, bash, fish, elvish and nushell, as Ghostty does, so new tabs open in the same folder and you can jump between prompts. Follows shell-integration and shell-integration-features in your Ghostty config. Your shell startup files aren't changed. Applies to new shells.")
+                    Text("New tabs open in the same folder, and you can jump between prompts. Applies to new shells.")
                 }
                 .disabled(store.settings == nil)
                 .orgLocked("machine.shell_integration")
@@ -936,7 +928,7 @@ private struct ShellPane: View {
                     set: { on in store.update { $0.machine.shell_agents = on } }
                 )) {
                     Text("Show agents started in a shell in the sidebar")
-                    Text("When you run `claude`, `codex` or another agent in a dino shell, it's a session like any dino starts: in the sidebar with its turns, questions and tasks, and back on its conversation when dino restarts. When it exits, the shell is a plain shell again. Requires Shell integration. To keep a shell a plain terminal, choose Keep as Terminal from its menu.")
+                    Text("To keep a shell a plain terminal, choose Keep as Terminal from its menu.")
                 }
                 .disabled(store.settings?.machine.shell_integration == false)
                 .orgLocked("machine.shell_agents")
@@ -952,7 +944,7 @@ private struct ShellPane: View {
             } header: {
                 Text("zsh in tmux")
             } footer: {
-                Footnote("A tmux you start runs as in any terminal: its panes load only your own startup files, as in Ghostty. For zsh in tmux panes to tell dino their exit codes and pass on notifications too, add this line to your .zshrc. It also turns on tmux's allow-passthrough for those panes.")
+                Footnote("For zsh in tmux to pass on exit codes and notifications, add this line to your .zshrc.")
             }
         }
         .formStyle(.grouped)
@@ -990,7 +982,7 @@ private struct QuickTerminalPane: View {
                     .help(QuickTerminal.shared.place.autohide != nil ? "Set by quick-terminal-autohide in your Ghostty config" : "")
                     .settingAnchor("quick-autohide")
             } footer: {
-                Footnote("Press the shortcut in any app to drop down a terminal from the top of the screen. Its shell keeps running while it's hidden. To change where it appears and its size, use the quick-terminal settings in your Ghostty config. A global toggle_quick_terminal key binding there also opens it.")
+                Footnote("Set its size and position in your Ghostty config.")
             }
         }
         .formStyle(.grouped)
@@ -1083,7 +1075,7 @@ private struct ShellAISection: View {
                 }
             } label: {
                 Text("⌘I asks")
-                Text("Type what you want in plain English at a shell prompt; ⌘I turns it into a command and puts it on the line for you to check and run. It can't use tools, so it can't change anything. Only agents that support this are listed.")
+                Text("Turns plain English at a shell prompt into a command, for you to check and run.")
             }
             .orgLocked("terminal.ask_agent")
             .settingAnchor("ask-agent")
@@ -1101,12 +1093,12 @@ private struct ShellAISection: View {
                 }
             } label: {
                 Text("⌘⏎ sends to")
-                Text("Sends the line to an agent as a new session.")
+                Text("As a new session.")
             }
             .orgLocked("terminal.handoff_agent")
             .settingAnchor("handoff-agent")
         } footer: {
-            Footnote("In other terminals with dino's shell integration, use Alt+I and Alt+Enter. A small, fast model answers sooner.")
+            Footnote("In other terminals, use Alt+I and Alt+Enter.")
         }
         .disabled(store.settings == nil)
     }
@@ -1124,7 +1116,7 @@ private struct PowerPane: View {
                     set: { on in store.update { $0.machine.awake_while_working = on } }
                 )) {
                     Text("Keep your Mac awake while agents work")
-                    Text("Your Mac won't go to sleep on its own while any agent is working. The display can still turn off. Closing the lid still puts your Mac to sleep, unless you keep agents running with the lid closed.")
+                    Text("Closing the lid still puts it to sleep, unless you turn that off below.")
                 }
                 .disabled(store.settings == nil)
                 .orgLocked("machine.awake_while_working")
@@ -1139,7 +1131,7 @@ private struct PowerPane: View {
                     set: { on in store.update { $0.machine.keep_awake = on } }
                 )) {
                     Text("Keep your Mac awake while automations are scheduled")
-                    Text("So they run on time. Closing the lid still puts your Mac to sleep. An automation that was due while your Mac slept runs once when it wakes.")
+                    Text("One that was due while your Mac slept runs once when it wakes.")
                 }
                 .disabled(store.settings == nil)
                 .orgLocked("machine.keep_awake")
@@ -1175,7 +1167,7 @@ private struct TmuxSection: View {
         Section {
             Toggle(isOn: Binding(get: { tmux.show_agents }, set: { on in change { $0.show_agents = on } })) {
                 Text("Show agents in tmux")
-                Text("Each agent appears as a tmux window running `dino attach`, so you can reach it with `tmux attach` from anywhere. Closing the window or quitting tmux doesn't stop the agent, and its window comes back.")
+                Text("Reach them from anywhere with `tmux attach`.")
             }
             .settingAnchor("tmux-show")
             if tmux.show_agents {
@@ -1196,14 +1188,13 @@ private struct TmuxSection: View {
                 set: { on in change { $0.new_tabs = on ? (DinoSettings.Tmux.valid(tabs) ? tabs : "main") : "" } }
             )) {
                 Text("New tabs open in tmux")
-                Text("New tabs attach to the tmux session you name, and create it if needed.")
             }
             .settingAnchor("tmux-new-tabs")
             if !tmux.new_tabs.isEmpty {
                 name("Session", text: $tabs, field: .tabs)
             }
         } footer: {
-            Footnote("dino doesn't start tmux and never changes your tmux config or your own windows. To show your agents in the tmux status bar, add: set -g status-right '#(dino status --tmux)'")
+            Footnote("To show agents in the tmux status bar, add: set -g status-right '#(dino status --tmux)'")
         }
         .disabled(store.settings == nil)
         .onAppear {
@@ -1286,7 +1277,7 @@ private struct AgentChoiceSection: View {
         } header: {
             Text("Agents You Use")
         } footer: {
-            Footnote("Agents you turn off are hidden from menus and can't be started. Sessions already running keep going. Shells are always available.")
+            Footnote("Turning one off hides it from menus. Its running sessions keep going.")
         }
     }
 }
@@ -1314,7 +1305,7 @@ private struct BypassSection: View {
                 }
             )) {
                 Text("Allow bypass permissions mode")
-                Text("In bypass permissions mode, an agent edits files and runs any command without asking you. When this is on and you've accepted Claude Code's own warning about it, Claude Code starts with it in its Shift+Tab cycle, so you can switch to it there, and doesn't block edits in plan mode either. When this is off, the mode isn't offered, and no session starts in it or has it in its Shift+Tab cycle. Sessions already in it keep running.")
+                Text("In this mode, agents edit files and run any command without asking you. While it's allowed, Claude Code's plan mode doesn't block edits either. Turning this off doesn't stop sessions already in it.")
             }
             .orgLocked("policies.allow_bypass")
             .settingAnchor("allow-bypass")
@@ -1341,7 +1332,7 @@ private struct LimitsSection: View {
                 }
             } label: {
                 Text("Tokens per session")
-                Text("Counts input, cached and output tokens, as the sidebar does. Once a session goes over the limit, its next request to the model fails with an error. Applies to sessions whose traffic goes through dino (Settings → Providers), including ones already running.")
+                Text("Over the limit, a session's next request fails. Cached tokens count. Only for sessions routed through dino (Settings → Providers).")
             }
             .orgLocked("policies.session_token_budget")
             .settingAnchor("token-budget")
@@ -1375,7 +1366,7 @@ struct RoutingSections: View {
                 set: { on in store.update { $0.routing.proxy = on } }
             )) {
                 Text("Route agent traffic through dino")
-                Text("Lets dino count each session's tokens, apply token limits and fallbacks, and connect agents to the providers below and to the free models pool (Experimental). When this is off, agents connect to their providers directly. Applies to new sessions.")
+                Text("Token counts, limits, fallbacks and the providers below need this. Applies to new sessions.")
             }
             .disabled(store.settings == nil)
             .orgLocked("routing.proxy")
@@ -1398,12 +1389,12 @@ struct ExperimentalFeature: Identifiable {
         ExperimentalFeature(
             id: "free_models",
             title: "Free models pool",
-            summary: "Run agents on free NVIDIA models, with dino choosing a model for each turn. If you add a TypeSafe key, the first 8,000 characters of each turn's prompt are sent to api.typesafe.ai to choose the model. Nothing is sent while this is off."
+            summary: "Runs agents on free NVIDIA models. With a TypeSafe key, your latest messages (up to 8,000 characters) go to api.typesafe.ai to choose the model."
         ),
         ExperimentalFeature(
             id: "session_tools",
             title: "Cross-session communication",
-            summary: "Lets Claude sessions list and read your other dino sessions, whatever agent they run. With your permission, they can also message an idle session or start a new one. Applies to new sessions. To give other agents the same ability, add “dino mcp” as an MCP server in their settings."
+            summary: "Claude sessions can read your other dino sessions and, with your permission, message them or start new ones. Applies to new sessions, on your other Macs too."
         ),
     ]
 
@@ -1458,7 +1449,7 @@ private struct ExperimentalPane: View {
                     }
                 }
             } footer: {
-                Footnote("These features are still being tested. Each is off until you turn it on, and applies only to this Mac, except Cross-session communication, which syncs to your other Macs.")
+                Footnote("Still being tested.")
             }
         }
         .formStyle(.grouped)
@@ -1491,7 +1482,7 @@ private struct ManagedPane: View {
                 }
                 ForEach(items) { row($0) }
             } footer: {
-                Footnote("Your organization sets these, and they override your own choices. They appear locked throughout Settings. Your own choices are kept, and come back if your organization stops setting them.")
+                Footnote("Your own choices come back if your organization stops setting these.")
             }
         }
         .formStyle(.grouped)
@@ -1650,7 +1641,7 @@ private struct KeysPane: View {
                         row(key).settingAnchor(i == 0 ? "api-keys" : "key-\(key.name)")
                     }
                 } footer: {
-                    Footnote("Keys are stored \(DinoEnvironment.remote.map { "on \($0.host) in \($0.dinoFolder)" } ?? "on this Mac in \(NSString(string: DinoEnvironment.home).abbreviatingWithTildeInPath)")/keys, readable only by you. dino never shows a key again and never syncs it. Changes take effect immediately.")
+                    Footnote("Stored \(DinoEnvironment.remote.map { "on \($0.host)" } ?? "on this Mac"), readable only by you. Never synced.")
                 }
             }
             .formStyle(.grouped)
@@ -1773,7 +1764,7 @@ private struct AgentsPane: View {
             } header: {
                 Text("On This Mac")
             } footer: {
-                Footnote("Install and Sign In run the agent's own commands in a new shell, so you can watch them and answer any questions. dino never sees your sign-in details.")
+                Footnote("dino never sees your sign-in details.")
             }
             AgentChoiceSection()
         }
@@ -1854,7 +1845,7 @@ private struct AgentDefaultsPane: View {
                 .settingAnchor(i == 0 ? "agent-defaults" : "agent-defaults-\(l.agent_id)")
             }
             Section {} footer: {
-                Footnote("New sessions start with these unless you pick something else when you start one. Default uses the agent's own settings. To change a running session's, change them in the agent itself.")
+                Footnote("Default uses the agent's own settings.")
             }
         }
         .formStyle(.grouped)
@@ -1943,7 +1934,7 @@ private struct ComputerUsePane: View {
                     ComputerUseOptions()
                 }
             } footer: {
-                Footnote("Turning it off removes only what dino added. Be careful: anything on screen, such as a web page or a message, could tell an agent to do something you didn't ask for.")
+                Footnote("Anything on screen, such as a web page, could tell an agent to do something you didn't ask for.")
             }
             Section {
                 Picker("Show when an agent uses your Mac", selection: $usingDisplay) {
@@ -1951,7 +1942,7 @@ private struct ComputerUsePane: View {
                 }
                 .settingAnchor("computer-use-display")
             } footer: {
-                Footnote("The banner shows whenever an agent uses your screen, apps or browser, with Stop. Whichever you choose, the session's menu says so and has Stop.")
+                Footnote("The session's menu always has Stop.")
             }
         }
         .formStyle(.grouped)
@@ -2046,7 +2037,7 @@ private struct ReposPane: View {
             } header: {
                 Text("Repository Variables").settingAnchor("repo-env")
             } footer: {
-                Footnote("These variables are set for every session in the repo and its worktrees, from the next time a session starts or restarts. They're stored unencrypted, and when you're signed in they sync to your other Macs, matched by the repo's remote. Don't put passwords or tokens here.")
+                Footnote("Stored unencrypted, and synced to your other Macs when you're signed in. Don't put passwords or tokens here.")
             }
             ForEach(shown, id: \.self) { path in
                 let env = repos[path]?.env ?? [:]
@@ -2183,7 +2174,7 @@ private struct EnvironmentsPane: View {
                     Text("No hosts yet.").foregroundStyle(.secondary)
                 }
             } footer: {
-                Footnote("You can start new sessions on these machines. dino connects with ssh and starts the agent there, so the agent must be installed on that machine. Usernames, keys and ports come from your ~/.ssh/config. The folder is where sessions start if you don't choose one. Leave it empty to use the home folder.")
+                Footnote("The agent must be installed there. Usernames, keys and ports come from ~/.ssh/config.")
             }
             Section {
                 Menu("Add Host") {

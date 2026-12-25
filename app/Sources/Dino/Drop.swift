@@ -63,6 +63,46 @@ enum TerminalDrop {
         return escape(path)
     }
 
+    /// What ⌘V sends to the Mac dino is connected to, whose agents can't read this one's clipboard
+    /// or files.
+    enum Sent: Sendable {
+        case file(URL)
+        case image(Data, name: String)
+    }
+
+    /// The most one of them may be: some 5 s at 40 Mbps, in which the terminals wait their turn.
+    nonisolated static let sentLimit = 20_000_000
+
+    /// Files copied in the Finder, else an image on its own, as `clipboardImage` takes it; none
+    /// when the terminal pastes what's there itself.
+    static func toSend(_ pasteboard: NSPasteboard = .general) -> [Sent] {
+        let files = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        if !files.isEmpty { return files.map(Sent.file) }
+        guard pasteboard.string(forType: .string)?.isEmpty ?? true, pasteboard.availableType(from: [.URL]) == nil,
+              let (data, type) = image(on: pasteboard) else { return [] }
+        return [.image(data, name: "pasted.\(type.preferredFilenameExtension ?? "png")")]
+    }
+
+    /// Sends them to dinod at `socket`: their paths there, as text to paste.
+    nonisolated static func send(_ sent: [Sent], to socket: String) throws -> String {
+        // One of its own: the shared connection's other requests would wait for the whole file.
+        let dinod = try DinoConnection(path: socket)
+        return try sent.map { item in
+            let (name, data): (String, Data)
+            switch item {
+            case let .image(bytes, called): (name, data) = (called, bytes)
+            case let .file(url):
+                name = url.lastPathComponent
+                let about = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard about.isRegularFile == true else { throw DinoError.daemon("\(name) isn't a file. dino can send files to the other Mac, not folders.") }
+                // Before it's read: a disk image would fill the memory first.
+                data = about.fileSize ?? 0 > sentLimit ? Data(count: sentLimit + 1) : try Data(contentsOf: url)
+            }
+            guard data.count <= sentLimit else { throw DinoError.daemon("\(name) is too big to paste: over \(sentLimit / 1_000_000) MB.") }
+            return escape(try dinod.putFile(name: name, data))
+        }.joined(separator: " ")
+    }
+
     private static func image(on pasteboard: NSPasteboard) -> (Data, UTType)? {
         for (pbType, type) in images {
             guard let data = pasteboard.data(forType: pbType) else { continue }
@@ -136,7 +176,7 @@ enum TerminalDrop {
     /// prompt. The same set as Ghostty's `Shell.escape`. A name with a newline or other control
     /// character in it is ANSI-C quoted (`$'a\nb'`) instead: pasted as is, a newline would run
     /// what follows it in a shell without bracketed paste.
-    static func escape(_ s: String) -> String {
+    nonisolated static func escape(_ s: String) -> String {
         if s.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) {
             var out = "$'"
             for u in s.unicodeScalars {
