@@ -183,7 +183,7 @@ fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
 /// be told. Else a turn begun since took it: not so with Claude, whose subagents' reports begin some.
 pub(crate) fn unsent(d: &Daemon, s: &Session) -> bool {
     let mut draft = s.draft.lock().unwrap();
-    let Some(empty) = s.adapter().filter(|_| draft.is_pending()).and_then(|a| a.input_empty(&s.pane.text(0))) else {
+    let Some(empty) = s.adapter().filter(|_| draft.is_pending()).and_then(|a| a.input_empty(&s.pane.undimmed())) else {
         return draft.unsent(d.proxy.stats.session(&s.id).turns);
     };
     // Once it has had the time to draw what was typed.

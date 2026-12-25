@@ -110,6 +110,8 @@ fn answer(conn: TcpStream) -> std::io::Result<()> {
     let calling = msgs.first().is_some_and(|m| text_of(&m["content"]).contains("KEEP CALLING"));
     let results = msgs.iter().filter(|m| ends_on_a_result(&text_of(&m["content"]))).count();
     let (block, stop) = match sleep {
+        // What it's to suggest in its empty input (see `suggests`).
+        _ if last.contains("[SUGGESTION MODE") => (json!({"type": "text", "text": "run the tests again"}), "end_turn"),
         _ if !side && words == "ASK" => (json!({"type": "tool_use", "id": uid("toolu"), "name": "AskUserQuestion", "input": ask}), "tool_use"),
         _ if !side && words == "BACKGROUND AGENT" => (
             json!({"type": "tool_use", "id": uid("toolu"), "name": "Agent", "input": {"description": "lab agent", "prompt": "THINK 8", "subagent_type": "general-purpose", "run_in_background": true}}),
@@ -247,6 +249,7 @@ in_both_shells! {
     an_old_long_conversation_comes_back_in_full
     a_message_goes_in_while_subagents_work
     a_draft_is_one_until_its_sent_or_deleted
+    what_claude_suggests_in_its_input_is_no_draft
 }
 
 /// One at a time: each runs several Claudes, and measures what they do in seconds.
@@ -2530,5 +2533,43 @@ fn the_lab_stops_nothing_that_isnt_its_own() {
     for o in &mut others {
         o.kill().unwrap();
         o.wait().unwrap();
+    }
+}
+
+/// What Claude suggests in its empty input, in grey, isn't a draft: one typed over it and deleted, or
+/// an earlier prompt looked at, held back every message after it. What's typed there is one still.
+fn what_claude_suggests_in_its_input_is_no_draft() {
+    let Some(lab) = Lab::if_installed("grey") else { return };
+    let settings = json!({"permissions": {"allow": ["Bash"]}, "skipDangerousModePermissionPrompt": true, "autoUpdates": false, "promptSuggestionEnabled": true, "env": {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "", "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION": "1"}});
+    std::fs::write(lab.dir.join("home/.claude/settings.json"), settings.to_string()).unwrap();
+    for id in [lab.shell_with("claude"), lab.new_session("claude", &[])] {
+        for text in ["one", "two", "three"] {
+            lab.turn(&id, text);
+        }
+        let (c, _) = lab.idle_on(&id);
+        let grey = || wait(30, "its suggestion", || lab.screen(&id).lines().any(|l| l.starts_with('❯') && l.contains("run the tests again")).then_some(()));
+        for (n, keys) in [&["no", "\u{7f}", "\u{7f}"][..], &["word", "\u{15}"], &["\u{1b}[A", "\u{1b}[B"]].iter().enumerate() {
+            grey();
+            lab.keys(&id, keys);
+            grey();
+            if n == 0 {
+                lab.dino(&["restart"]);
+                std::thread::sleep(Duration::from_secs(4));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+            let text = format!("message {n}");
+            let r = lab.ask(json!({"type": "user_message", "id": id, "text": text, "from": "lab"}));
+            let given = within(15, || lab.prompts(&c).contains(&text).then_some(()));
+            assert!(given.is_some(), "{keys:?}: {r}\n{}", lab.screen(&id));
+            wait(20, "it answered", || lab.pong(&id).filter(|(_, w)| *w == text));
+        }
+        grey();
+        lab.keys(&id, &["r"]);
+        std::thread::sleep(Duration::from_secs(3));
+        let r = lab.ask(json!({"type": "user_message", "id": id, "text": "last", "from": "lab"}));
+        assert!(r["why"].as_str().is_some_and(|w| w.contains("unsent text")), "{r}\n{}", lab.screen(&id));
+        lab.keys(&id, &["\r"]);
+        wait(20, "both given", || lab.prompts(&c).ends_with(&["r".into(), "last".into()]).then_some(()));
+        lab.ask(json!({"type": "kill", "id": id}));
     }
 }

@@ -429,8 +429,8 @@ impl Agent for Claude {
 
     // Between the last two rules it draws, after its ❯.
     fn input_empty(&self, screen: &str) -> Option<bool> {
-        let mut parts = screen.lines().rev().map(str::trim).skip_while(|l| !l.starts_with("──")).skip(1).take_while(|l| !l.starts_with("──"));
-        Some(parts.next() == Some("❯") && parts.next().is_none())
+        let rows = screen.lines().rev().map(str::trim).skip_while(|l| !l.starts_with("──")).skip(1).take_while(|l| !l.starts_with("──"));
+        Some(rows.filter(|l| !l.is_empty()).eq(["❯"]))
     }
 
     fn starting(&self, pid: u32) -> bool {
@@ -779,7 +779,8 @@ mod tests {
             assert!(claude.asks(Some(pid), &format!("❯ 1. Yes\n  2. No\n  {footer} {how}\n\n")).is_some(), "{how}");
         }
         let box_ = |said: &str| format!("⏺ hi\n\n────\n{said}\n────\n  ⏵⏵ auto mode on\n");
-        assert_eq!(["❯\u{a0}", "❯ us", "❯\n  us", "! ls"].map(|s| claude.input_empty(&box_(s))), [true, false, false, false].map(Some));
+        assert_eq!(["❯\u{a0}", "❯ us", "❯\n  us", "! ls", "❯\n"].map(|s| claude.input_empty(&box_(s))), [true, false, false, false, true].map(Some));
+        assert_eq!(claude.input_empty("⏺ hi\n\n"), Some(false), "none on the screen");
         let open = "❯ us\n────\n  Showing detailed transcript · ctrl+o to toggle\n";
         assert_eq!(claude.input_empty(open), Some(false), "not to be seen");
         assert!(claude.shows_transcript(open) && !claude.shows_transcript(&box_("❯\n  Showing detailed transcript")));

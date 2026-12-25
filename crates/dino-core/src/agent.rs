@@ -346,7 +346,8 @@ pub trait Agent: Sync {
     fn asking(&self, _screen: &str) -> Option<String> {
         None
     }
-    /// Whether its input is empty, as its screen shows it; `None` when that can't be told.
+    /// Whether its input is empty, as its screen shows it but for what it suggests there (see
+    /// `Pane::undimmed`); `None` when that can't be told.
     fn input_empty(&self, _screen: &str) -> Option<bool> {
         None
     }

@@ -1056,6 +1056,31 @@ impl Pane {
         lines.join("\n")
     }
 
+    /// The screen without what's drawn dim, as an agent draws what it suggests in its empty input
+    /// (Claude); its first letter, under the cursor the agent draws there, is inverse instead.
+    pub fn undimmed(&self) -> String {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let row = |line| {
+            let mut row = grid[Line(line)].clone();
+            let mut dim_after = false;
+            for c in (0..cols).rev() {
+                let cell = &mut row[Column(c)];
+                let blank = cell.c.is_whitespace();
+                let dim = cell.flags.contains(Flags::DIM) || (dim_after && cell.flags.contains(Flags::INVERSE));
+                if dim {
+                    *cell = Cell::default();
+                }
+                if !blank {
+                    dim_after = dim;
+                }
+            }
+            plain_row(&row, cols)
+        };
+        (0..grid.screen_lines() as i32).map(row).collect::<Vec<_>>().join("\n")
+    }
+
     /// The screen's last `n` lines with something on them, top to bottom: a look at its bottom
     /// (an agent's footer) without the rest of it.
     pub fn last_lines(&self, n: usize) -> String {
@@ -1520,6 +1545,22 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none(), "it runs on");
         other.kill().unwrap();
         other.wait().unwrap();
+    }
+
+    /// Claude's input, as Claude Code 2.1.358 draws it: what it suggests isn't there, focused or not;
+    /// what's typed is, with the cursor on it too.
+    #[test]
+    fn what_an_agent_suggests_isnt_among_whats_typed() {
+        let shown = |bytes: &str| {
+            let pane = Pane::emulator(60, 4, false);
+            pane.feed(bytes.as_bytes());
+            pane.undimmed().trim_end().to_string()
+        };
+        assert_eq!(shown("❯\u{a0}\x1b[7mT\x1b[0;2mry\x1b[0m \x1b[2m\"edit\x1b[0m \x1b[2mit\"\x1b[0m"), "❯");
+        assert_eq!(shown("❯\u{a0}\x1b[2mTry \"edit it\"\x1b[0m"), "❯");
+        assert_eq!(shown("❯\u{a0}\x1b[7mA\x1b[0m \x1b[2mtest\x1b[0m"), "❯");
+        assert_eq!(shown("❯\u{a0}\x1b[7mx\x1b[0m"), "❯\u{a0}x");
+        assert_eq!(shown("❯\u{a0}/mod\x1b[7m \x1b[0m\x1b[2m[model]\x1b[0m"), "❯\u{a0}/mod");
     }
 
     /// What a program left running in its terminal still stops as that's closed, and what that has
