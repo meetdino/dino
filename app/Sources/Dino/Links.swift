@@ -9,6 +9,8 @@ final class LinkTerminalView: TerminalView {
     private let onOpen: (String) -> Void
     /// Whether the session runs on this Mac: a dropped path means nothing on an SSH host.
     private let local: () -> Bool
+    /// Whether it runs on the Mac dino is connected to, not on an SSH host of that one's.
+    private let there: () -> Bool
     /// What Ghostty calls: the state's callbacks plus link clicks. The view holds it; Ghostty's
     /// reference is weak.
     private var forwarder: LinkForwarder?
@@ -17,6 +19,7 @@ final class LinkTerminalView: TerminalView {
     /// Never on this Mac while dino is connected to another: its paths are that Mac's.
     init(local: @escaping () -> Bool, onOpen: @escaping (String) -> Void) {
         self.local = { Folders.here && local() }
+        there = { !Folders.here && local() }
         self.onOpen = onOpen
         super.init(frame: .zero)
         highlight.frame = bounds
@@ -69,10 +72,29 @@ final class LinkTerminalView: TerminalView {
     }
 
     /// ⌘V when the clipboard holds only an image: its staged path goes in through the paste path.
-    /// False to let the terminal paste as usual.
+    /// Connected to another Mac, the image is sent there first, as are files. False to let the
+    /// terminal paste as usual.
     func pasteClipboardImage() -> Bool {
+        if there() { return sendClipboard() }
         guard local(), let path = TerminalDrop.clipboardImage() else { return false }
         paste(text: path)
+        return true
+    }
+
+    /// The pane is outlined, as for a drop, until the paths are pasted.
+    private func sendClipboard() -> Bool {
+        let sent = TerminalDrop.toSend()
+        guard !sent.isEmpty else { return false }
+        highlight.isHidden = false
+        let socket = DinoEnvironment.socketPath
+        Task { [weak self] in
+            let paths = await Task.detached { Result { try TerminalDrop.send(sent, to: socket) } }.value
+            self?.highlight.isHidden = true
+            switch paths {
+            case let .success(text): self?.paste(text: text)
+            case let .failure(error): GhosttyActions.model?.error = error.localizedDescription
+            }
+        }
         return true
     }
 
@@ -220,12 +242,29 @@ final class LinkTerminalView: TerminalView {
         scroller?.update(bar)
     }
 
+    /// A ⌘-click from another Mac on a program that takes the mouse (Claude Code's fullscreen): a
+    /// terminal has no way to say ⌘ is down, and the program opens links on the Mac it runs on. With
+    /// ⇧ as well the click is Ghostty's, which opens the link here.
+    nonisolated static func linkClick(_ e: NSEvent, there: Bool, captured: Bool) -> NSEvent {
+        guard there, captured, e.modifierFlags.contains(.command) else { return e }
+        return NSEvent.mouseEvent(
+            with: e.type, location: e.locationInWindow, modifierFlags: e.modifierFlags.union(.shift), timestamp: e.timestamp,
+            windowNumber: e.windowNumber, context: nil, eventNumber: e.eventNumber, clickCount: e.clickCount, pressure: e.pressure) ?? e
+    }
+
+    private func linkClick(_ e: NSEvent) -> NSEvent {
+        Self.linkClick(e, there: there(), captured: terminalState?.surface?.isMouseCaptured == true)
+    }
+
+    override func mouseDown(with event: NSEvent) { super.mouseDown(with: linkClick(event)) }
+    override func mouseUp(with event: NSEvent) { super.mouseUp(with: linkClick(event)) }
+
     /// The pointer moved over this pane while another has the keyboard (Ghostty's
     /// `focus-follows-mouse`, in the key window only).
     var pointerEntered: (() -> Void)?
 
     override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
+        super.mouseMoved(with: linkClick(event))
         if SplitChrome.shared.followsMouse, window?.isKeyWindow == true, terminalState?.isFocused == false {
             pointerEntered?()
         }

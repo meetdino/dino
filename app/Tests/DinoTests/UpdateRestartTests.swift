@@ -133,8 +133,11 @@ final class UpdateRestartTests: XCTestCase {
 
     /// A socket that answers each request with `reply` as dinod frames it, or, with none, takes
     /// the connection and says nothing.
-    private final class FakeDinod: @unchecked Sendable {
+    final class FakeDinod: @unchecked Sendable {
         let path: String
+        /// What it was asked, as it came.
+        var asked: [Data] { lock.withLock { requests } }
+        private var requests: [Data] = []
         private let fd: Int32
         private var held: [Int32] = []
         private let lock = NSLock()
@@ -158,21 +161,28 @@ final class UpdateRestartTests: XCTestCase {
                     guard c >= 0 else { return }
                     lock.lock(); held.append(c); lock.unlock()
                     guard let reply else { continue }
-                    var head = [UInt8](repeating: 0, count: 5)
-                    guard read(c, &head, 5) == 5 else { continue }
-                    let n = Int(head[1]) << 24 | Int(head[2]) << 16 | Int(head[3]) << 8 | Int(head[4])
-                    var body = [UInt8](repeating: 0, count: n)
-                    var got = 0
-                    while got < n {
-                        let r = body.withUnsafeMutableBytes { read(c, $0.baseAddress! + got, n - got) }
-                        guard r > 0 else { break }
-                        got += r
-                    }
-                    let payload = Array(reply.utf8)
-                    let len = UInt32(payload.count)
-                    let frame = [0, UInt8(len >> 24), UInt8(len >> 16 & 0xff), UInt8(len >> 8 & 0xff), UInt8(len & 0xff)] + payload
-                    _ = frame.withUnsafeBytes { write(c, $0.baseAddress!, frame.count) }
+                    Thread.detachNewThread { [self] in answer(c, reply) }
                 }
+            }
+        }
+
+        private func answer(_ c: Int32, _ reply: String) {
+            while true {
+                var head = [UInt8](repeating: 0, count: 5)
+                guard read(c, &head, 5) == 5 else { break }
+                let n = Int(head[1]) << 24 | Int(head[2]) << 16 | Int(head[3]) << 8 | Int(head[4])
+                var body = [UInt8](repeating: 0, count: n)
+                var got = 0
+                while got < n {
+                    let r = body.withUnsafeMutableBytes { read(c, $0.baseAddress! + got, n - got) }
+                    guard r > 0 else { break }
+                    got += r
+                }
+                lock.withLock { requests.append(Data(body)) }
+                let payload = Array(reply.utf8)
+                let len = UInt32(payload.count)
+                let frame = [0, UInt8(len >> 24), UInt8(len >> 16 & 0xff), UInt8(len >> 8 & 0xff), UInt8(len & 0xff)] + payload
+                _ = frame.withUnsafeBytes { write(c, $0.baseAddress!, frame.count) }
             }
         }
 

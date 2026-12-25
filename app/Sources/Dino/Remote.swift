@@ -103,12 +103,13 @@ struct RemoteMac: Equatable {
 
     /// The connection that carries the forward, with its control socket at `control` (in the
     /// folder only you can open), and the forward it is given there readable by you alone; a dead
-    /// link noticed within 45 s. Not `-N`: the command there reads from this app, so the
+    /// link noticed within 45 s. Compressed: the sidebar's state comes whole with each change,
+    /// several times a second with many sessions at work, on the connection the keys wait on. Not `-N`: the command there reads from this app, so the
     /// connection ends with the app however it ends (a crash too), leaving no ssh behind.
     nonisolated static func tunnelArguments(host: String, control: String) -> [String] {
         options + [
             "-o", "ControlMaster=yes", "-o", "ControlPath=\(quoted(control))", "-o", "ControlPersist=no",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "Compression=yes",
             "-o", "StreamLocalBindUnlink=yes", "-o", "StreamLocalBindMask=0177",
             "--", host, "cat >/dev/null",
         ]

@@ -86,6 +86,7 @@ final class RemoteMacTests: XCTestCase {
         let tunnel = try config(RemoteMac.tunnelArguments(host: "dino-test.invalid", control: control))
         XCTAssertTrue(tunnel.contains("controlpath \(control)"), tunnel.filter { $0.hasPrefix("controlpath") }.joined())
         XCTAssertTrue(tunnel.contains("controlmaster true"))
+        XCTAssertTrue(tunnel.contains("compression yes"))
         XCTAssertTrue(tunnel.contains("clearallforwardings yes"))
         let forward = try config(RemoteMac.forwardArguments(control: control, local: local, remote: remote))
         XCTAssertTrue(forward.contains("controlpath \(control)"), forward.filter { $0.hasPrefix("controlpath") }.joined())

@@ -795,6 +795,8 @@ struct Response: Decodable {
     var launchers: [LauncherInfo]?
     var id: String?
     var message: String?
+    /// Where a file it was sent is.
+    var path: String?
     /// Tags a state reply to a `state_change` request: the `seen` of the next one.
     var version: UInt64?
     /// A version reply: which dino the running dinod is, and a newer one it installed.
@@ -1044,6 +1046,14 @@ final class DinoConnection: @unchecked Sendable {
 
     func sendKeys(session: String, text: String) throws {
         _ = try send(["type": "send_keys", "id": session, "text": text])
+    }
+
+    /// `data` as a file on the Mac dinod runs on, only the user's to read there, for a day: its path.
+    func putFile(name: String, _ data: Data) throws -> String {
+        guard let path = try request(["type": "put_file", "name": name, "data": data.base64EncodedString()]).path else {
+            throw DinoError.socket("dino's background service didn't say where it put \(name).")
+        }
+        return path
     }
 
     func prDraft(session: String) throws -> PrDraft {

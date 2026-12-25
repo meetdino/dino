@@ -373,6 +373,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case ([.command], "v"):
             guard let view = e.window?.firstResponder as? LinkTerminalView else { return false }
             return view.pasteClipboardImage()
+        // ⌃V is Claude Code's and Codex's own key for an image, read from the clipboard of the Mac
+        // they run on: from another Mac it's sent as ⌘V sends it. A shell or vim keeps its ⌃V.
+        case ([.control], "v"):
+            guard !Folders.here, let view = e.window?.firstResponder as? LinkTerminalView,
+                  let s = model.sessions.first(where: { $0.id == model.focusedTerminal }), s.agent_id != "shell" || s.inside != nil
+            else { return false }
+            return view.pasteClipboardImage()
         // The shell's AI line (`dino init`): ⌘I asks, ⌘⏎ hands the line to an agent. Only a shell
         // at its prompt gets them; an agent's own terminal keeps its keys.
         case ([.command], "i"), ([.command], "\r"):

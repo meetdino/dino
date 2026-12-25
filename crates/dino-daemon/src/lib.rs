@@ -56,6 +56,7 @@ mod lid;
 mod lifecycle;
 mod mode;
 mod network;
+mod pasted;
 mod peers;
 mod preview;
 mod procs;
@@ -561,6 +562,7 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
         std::thread::spawn(move || {
             loop {
                 refresh_prs(&d);
+                pasted::sweep_old();
                 lifecycle::sweep_merged(&d);
                 std::thread::sleep(std::time::Duration::from_secs(30));
             }
@@ -1360,6 +1362,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 | Request::ScheduleList
                 | Request::Archived
                 | Request::Settings
+                | Request::PutFile { .. }
         );
         // Until it's answered: asked again by a client whose answer never came, it'd go twice.
         let gives = matches!(req, Request::Message { .. } | Request::UserMessage { .. } | Request::SendInput { .. });
@@ -1812,6 +1815,13 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                     },
                     Some(_) => Response::Error { message: format!("{id} has exited") },
                     None => Response::Error { message: format!("no session {id}") },
+                }
+            }
+            Request::PutFile { name, data } => {
+                let stored = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data).map_err(io::Error::other).and_then(|d| pasted::store(&name, &d));
+                match stored {
+                    Ok(path) => Response::Stored { path: path.display().to_string() },
+                    Err(e) => Response::Error { message: format!("couldn't keep {name}: {e}") },
                 }
             }
             Request::SendKeys { id, text } => match d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned() {
