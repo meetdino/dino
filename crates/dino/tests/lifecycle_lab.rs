@@ -110,9 +110,9 @@ fn answer(conn: TcpStream) -> std::io::Result<()> {
     let calling = msgs.first().is_some_and(|m| text_of(&m["content"]).contains("KEEP CALLING"));
     let results = msgs.iter().filter(|m| ends_on_a_result(&text_of(&m["content"]))).count();
     let (block, stop) = match sleep {
-        // What it's to suggest in its empty input (see `suggests`).
+        // What it's to suggest in its empty input.
         _ if last.contains("[SUGGESTION MODE") => (json!({"type": "text", "text": "run the tests again"}), "end_turn"),
-        _ if !side && words == "ASK" => (json!({"type": "tool_use", "id": uid("toolu"), "name": "AskUserQuestion", "input": ask}), "tool_use"),
+        _ if !side && words.split(' ').next() == Some("ASK") => (json!({"type": "tool_use", "id": uid("toolu"), "name": "AskUserQuestion", "input": ask}), "tool_use"),
         _ if !side && words == "BACKGROUND AGENT" => (
             json!({"type": "tool_use", "id": uid("toolu"), "name": "Agent", "input": {"description": "lab agent", "prompt": "THINK 8", "subagent_type": "general-purpose", "run_in_background": true}}),
             "tool_use",
@@ -252,6 +252,8 @@ in_both_shells! {
     what_claude_suggests_in_its_input_is_no_draft
     a_message_waits_while_the_input_is_for_something_else
     what_an_agent_sends_another_is_a_message
+    a_message_from_a_phone_arrives_by_itself
+    a_slow_claude_is_given_a_message_once
 }
 
 /// One at a time: each runs several Claudes, and measures what they do in seconds.
@@ -2060,7 +2062,7 @@ fn a_message_is_given_once_and_told_of_if_it_may_not_have_arrived() {
                     let told = read
                         .split("This may not have")
                         .skip(1)
-                        .filter(|l| l.split_once("got it: ").is_some_and(|(_, t)| t.chars().filter(|c| !c.is_whitespace()).take(200).collect::<String>().contains(&tag)))
+                        .filter(|l| l.split_once("from its input: ").is_some_and(|(_, t)| t.chars().filter(|c| !c.is_whitespace()).take(200).collect::<String>().contains(&tag)))
                         .count();
                     let what = format!("{text:?} at {ms} ms: given {given}, ran {}, told {told}", ran(&tag));
                     assert!(given <= if command { 2 } else { 1 } && ran(&tag) <= 1 && told <= 1, "{what}");
@@ -2457,7 +2459,8 @@ fn a_message_goes_in_while_subagents_work() {
                     let r = lab.ask(json!({"type": "user_message", "id": id, "text": text, "from": "lab"}));
                     let given = within(8, || lab.pong(&id).filter(|(_, w)| w == text));
                     assert!(given.is_some(), "{doing:?}, {text}: {r} {}\n{}", lab.session(&id), lab.screen(&id));
-                    assert!(state().starts_with("waiting:"), "they go on: {}", state());
+                    // (Its answer is on screen a moment before its turn is over.)
+                    assert!(within(5, || state().starts_with("waiting:").then_some(())).is_some(), "they go on: {}", state());
                 }
                 assert_eq!(lab.prompts(&c).iter().filter(|p| ["first", "second"].contains(&p.as_str())).count(), 2);
             });
@@ -2674,4 +2677,83 @@ fn what_an_agent_sends_another_is_a_message() {
     let said = cli(&shell, &format!("!{}", touch(4)));
     wait(20, "it run", || file(4).exists().then_some(()));
     assert!(!said.contains("put a word"), "{said}");
+}
+
+/// A message as phones write them, with direction marks around names and numbers, or with something
+/// unseen Claude wants looked at before it sends it, arrives, once and by itself, before the next.
+fn a_message_from_a_phone_arrives_by_itself() {
+    let Some(lab) = Lab::if_installed("phone") else { return };
+    for id in [lab.shell_with("claude"), lab.new_session("claude", &[])] {
+        lab.turn(&id, "one");
+        let (c, _) = lab.idle_on(&id);
+        let long = format!("\u{200b}long {}", "a line of it\n".repeat(30));
+        let texts = [
+            "\u{200e}forwarded",
+            "call \u{2068}Lars\u{2069} on \u{202a}+47 22 22\u{202c} back",
+            "\u{feff}from a file",
+            "\u{200b}spaced",
+            "\u{2060}joined",
+            "\u{3164}filled",
+            "می\u{200c}خواهم 👨\u{200d}👩\u{200d}👧 ❤\u{fe0f}",
+            long.as_str(),
+        ];
+        for (n, text) in texts.iter().enumerate() {
+            let r = lab.ask(json!({"type": "user_message", "id": id, "text": format!("{text} {n}"), "from": "lab"}));
+            assert!(r["type"] == "ok" || r["type"] == "queued", "{text:?}: {r}");
+            let given = within(20, || (lab.prompts(&c).len() == n + 2).then_some(()));
+            assert!(given.is_some(), "{text:?}: {r}\n{}", lab.screen(&id));
+            lab.idle_on(&id);
+        }
+        let all = lab.prompts(&c);
+        assert!(all.iter().skip(1).enumerate().all(|(n, p)| p.trim_end().trim_end_matches("</pasted_content>").contains(&n.to_string())), "{all:?}");
+        assert!(all[2].contains("call Lars on +47 22 22 back") && all[7].contains("می\u{200c}خواهم 👨\u{200d}👩\u{200d}👧"), "{all:?}");
+        lab.ask(json!({"type": "kill", "id": id}));
+    }
+}
+
+/// Claude slow to take a message's Return (a busy Mac; here it's stopped a while as the words show):
+/// it's given the message once, nothing dino presses answers the question it leads to, and where the
+/// sender is told before it went, that it may not have arrived.
+fn a_slow_claude_is_given_a_message_once() {
+    let Some(lab) = Lab::if_installed("slow") else { return };
+    // One dino started: a shell takes a stopped one for suspended.
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    // Return goes 150 ms after the words are read: seen, and Claude stopped, before it as a rule.
+    let mut in_time = [false; 2];
+    for (n, stopped) in [2u64, 10, 3, 10, 4, 10].into_iter().enumerate() {
+        let (c, pid) = lab.idle_on(&id);
+        std::thread::sleep(Duration::from_secs(2));
+        let text = format!("ASK {n}");
+        let asked = Instant::now();
+        let r = std::thread::scope(|s| {
+            let r = s.spawn(|| lab.ask(json!({"type": "user_message", "id": id, "text": text, "from": "lab"})));
+            let since = Instant::now();
+            while !lab.screen(&id).contains(&text) {
+                assert!(since.elapsed().as_secs() < 10, "the words");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            signal(pid, libc::SIGSTOP);
+            std::thread::sleep(Duration::from_secs(stopped));
+            signal(pid, libc::SIGCONT);
+            r.join().unwrap()
+        });
+        let told = r["message"].as_str().unwrap_or_default().to_string();
+        in_time[usize::from(stopped == 10)] |= if stopped == 10 { told.contains("may not") } else { asked.elapsed().as_secs() >= stopped };
+        eprintln!("stopped {stopped} s, answered after {:?}: {r}", asked.elapsed());
+        assert!(r["type"] == "ok" || told.contains("may not have arrived"), "{r}");
+        let asks = || lab.claudes().iter().any(|x| x.0 == pid && x.2 == "waiting");
+        wait(20, "its question", || asks().then_some(()));
+        std::thread::sleep(Duration::from_secs(6));
+        assert!(asks(), "answered by nobody: {r}\n{}", lab.screen(&id));
+        assert_eq!(lab.prompts(&c).iter().filter(|p| **p == text).count(), 1, "{r}\n{}", lab.screen(&id));
+        lab.keys(&id, &["\u{1b}"]);
+        lab.idle_on(&id);
+        // What stood there has gone: the next goes in by itself, on its own.
+        let next = format!("after {n}");
+        std::thread::sleep(Duration::from_secs(2));
+        lab.ask(json!({"type": "user_message", "id": id, "text": next, "from": "lab"}));
+        wait(20, "the next", || (lab.prompts(&c).last() == Some(&next)).then_some(()));
+    }
+    assert_eq!(in_time, [true; 2], "stopped before Return, once at least for each");
 }

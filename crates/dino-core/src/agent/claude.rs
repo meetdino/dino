@@ -448,7 +448,12 @@ impl Agent for Claude {
     }
 
     fn input_empty(&self, screen: &str) -> Option<bool> {
-        Some(input(screen).is_some_and(|rows| rows.into_iter().filter(|l| !l.is_empty()).eq(["❯"])))
+        Some(self.input_text(screen).is_some_and(|t| t.trim().is_empty()))
+    }
+
+    fn input_text(&self, screen: &str) -> Option<String> {
+        let rows = input(screen)?.join("\n");
+        Some(rows.strip_prefix('❯').map(String::from).unwrap_or(rows))
     }
 
     fn starting(&self, pid: u32) -> bool {

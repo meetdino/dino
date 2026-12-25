@@ -472,6 +472,7 @@ impl Bot {
                     Ok(None) => vec![],
                     Ok(Some((_, why))) => reply(format!("Queued: {why}. The receiver gets it once it's ready.")),
                     Err(Error::Down) => reply("dino isn't running.".into()),
+                    Err(Error::Said(why)) if why.starts_with("it may not have arrived") => reply(format!("I{}", &why[1..])),
                     Err(Error::Said(why)) => reply(format!("Not sent: {why}")),
                 }
             }
@@ -529,7 +530,7 @@ impl Bot {
                     _ => continue,
                 };
                 let text = match s {
-                    _ if q.given => format!("{}: {name}'s agent was killed as it got it. dino doesn't send it again.\n\n{}", q.doubt(), q.text),
+                    _ if q.given => format!("{}: {name}'s agent was killed as it got it, or hadn't taken it from its input. dino doesn't send it again.\n\n{}", q.doubt(), q.text),
                     Some(s) if s.queued_sent >= q.n => format!("Sent to {name} now ({}): {}", waited(now_ms, q.at), snippet(&q.text)),
                     // Whole, to be sent again.
                     Some(s) => format!("Not sent, {name}'s agent being gone: it {}.\n\n{}", s.came_back.as_deref().unwrap_or("ended"), q.text),
@@ -2023,7 +2024,7 @@ mod tests {
         bot.cancelled.insert("1".into(), 5);
         fake.sessions[0].queued.clear();
         let told = state(&mut bot, &mut fake, t0);
-        let say = |what: &str, text: &str| Out::To(ME.into(), format!("{what}: api's agent was killed as it got it. dino doesn't send it again.\n\n{text}"));
+        let say = |what: &str, text: &str| Out::To(ME.into(), format!("{what}: api's agent was killed as it got it, or hadn't taken it from its input. dino doesn't send it again.\n\n{text}"));
         assert_eq!(told, [say("This may not have arrived", "run the tests"), say("This may not have run to its end", "!make")]);
         assert!(state(&mut bot, &mut fake, t0).is_empty(), "once");
     }

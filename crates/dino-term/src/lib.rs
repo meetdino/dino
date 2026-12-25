@@ -1211,9 +1211,11 @@ fn kitty(mode: TermMode) -> u8 {
 }
 
 /// What a paste of `text` sends: no control characters but tab and line breaks, so it can't end
-/// itself or press keys; bracketed, or with each line break as Return.
+/// itself or press keys, nor direction marks (a phone puts them around names and numbers), which
+/// Claude takes out itself and then doesn't send until Return is pressed again; bracketed, or with each line break as Return.
 fn pasted(text: &str, bracketed: bool) -> String {
-    let text: String = text.chars().filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control()).collect();
+    let mark = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+    let text: String = text.chars().filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control() && !mark(c)).collect();
     if bracketed { format!("\x1b[200~{text}\x1b[201~") } else { text.replace("\r\n", "\r").replace('\n', "\r") }
 }
 
@@ -1545,6 +1547,15 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none(), "it runs on");
         other.kill().unwrap();
         other.wait().unwrap();
+    }
+
+    /// What a phone puts around a name or a number isn't typed; what emoji and Persian are made of is.
+    #[test]
+    fn direction_marks_arent_typed() {
+        assert_eq!(pasted("\u{200e}call \u{2068}Lars\u{2069} \u{202a}+47 1\u{202c}\u{feff}\u{61c}", false), "call Lars +47 1");
+        for whole in ["👨\u{200d}👩\u{200d}👧", "می\u{200c}خواهم", "❤\u{fe0f}", "🏴\u{e0067}\u{e0062}\u{e007f}"] {
+            assert_eq!(pasted(whole, false), whole);
+        }
     }
 
     /// Claude's input, as Claude Code 2.1.358 draws it: what it suggests isn't there, focused or not;

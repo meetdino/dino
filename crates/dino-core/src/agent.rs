@@ -357,6 +357,10 @@ pub trait Agent: Sync {
     fn takes_no_message(&self, _screen: &str) -> Option<String> {
         None
     }
+    /// What stands in its input, as its screen shows it; `None` when that can't be told.
+    fn input_text(&self, _screen: &str) -> Option<String> {
+        None
+    }
     /// Process `pid` hasn't written its record yet, for an agent that does so once it's at its
     /// input: it may be asking something it starts with.
     fn starting(&self, _pid: u32) -> bool {
@@ -756,7 +760,7 @@ pub fn check_prompt(prompt: &str) -> anyhow::Result<()> {
 
 /// `c` shows as nothing: white space, a control character, or one of Unicode's
 /// Default_Ignorable_Code_Point (a zero-width space, a direction mark).
-fn unseen(c: char) -> bool {
+pub fn unseen(c: char) -> bool {
     let ignorable = matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
         | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}'
         | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}');

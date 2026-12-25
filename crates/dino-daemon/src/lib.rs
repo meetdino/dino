@@ -6247,7 +6247,6 @@ while (sysread(STDIN, my $c, 1)) {
         // Sent (its Enter): that turn, then the third.
         peers::keys(&d, &s, b"\r");
         turn(&d);
-        wait("idle", &|| idle(&d, &s));
         // (A moment after the key.)
         wait("the third given", &|| {
             peers::deliver(&d);
@@ -6647,6 +6646,51 @@ while (sysread(STDIN, my $c, 1)) {{
         assert!(!unsent());
         d.proxy.stats.end_turn(&id);
         s.pane.kill();
+    }
+
+    /// A message that stays in its agent's input, Return pressed twice, isn't said to be sent, nor given
+    /// again; what comes after waits rather than joining it.
+    #[test]
+    fn a_message_that_stands_in_the_input_isnt_sent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("fake-claude-keeps");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, got) = (dir.join("claude"), dir.join("got"));
+        let _ = std::fs::remove_file(&got);
+        let fake = r#"#!/usr/bin/perl
+system("stty raw -echo");
+binmode(STDOUT, ":utf8");
+$| = 1;
+my $rule = "\x{2500}" x 40;
+my $text = "";
+while (1) {
+    print "\e[2J\e[H$rule\r\n\x{276F}\x{a0}$text\r\n$rule\r\n  auto mode on\r\n";
+    sysread(STDIN, my $c, 1) or last;
+    open(my $f, ">>", "GOT"); print $f $c; close $f;
+    $text .= $c if $c =~ /[a-z ]/;
+}
+"#
+        .replace("GOT", &got.display().to_string());
+        std::fs::write(&program, fake).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = LauncherInfo { agent_id: "claude".into(), short: "claude".into(), label: "Claude Code".into(), program: program.display().to_string(), ..shell() };
+        let d = test_daemon(vec![claude]);
+        let id = spawn(&d, Launch::new("claude", vec![], Some(dir.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        d.proxy.stats.reports_turns(&id);
+        let file = dino_core::claude_config::home().join(format!("sessions/{}.json", s.pane.pid().unwrap()));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!(r#"{{"pid":{},"sessionId":"keeps","status":"idle"}}"#, s.pane.pid().unwrap())).unwrap();
+        wait_for("its input", || s.pane.reads_keys() && s.pane.text(0).contains("auto mode"));
+        let user = |text: &str| peers::user_message(&d, &id, text, None);
+        assert!(user("the first").unwrap_err().to_string().contains("may not have arrived"));
+        let typed = || std::fs::read_to_string(&got).unwrap();
+        assert_eq!((typed().matches("the first").count(), typed().matches('\r').count()), (1, 2));
+        assert!(user("the second").unwrap().unwrap().1.contains("unsent text"));
+        peers::deliver(&d);
+        assert!(!typed().contains("the second") && typed().matches("the first").count() == 1);
+        std::fs::remove_file(&file).unwrap();
+        kill(&d, &id);
     }
 
     /// Claude's question about Claude in Chrome is one for the user, before its hooks say anything

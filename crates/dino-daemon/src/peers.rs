@@ -83,7 +83,7 @@ pub(crate) fn read(d: &Daemon, id: &str, lines: Option<u32>) -> anyhow::Result<S
         out.push_str(&format!("\n## Conversation (latest last)\n{c}\n"));
     }
     for m in d.queues.lock().unwrap().get(id).iter().flat_map(|q| &q.doubtful) {
-        out.push_str(&format!("\n{}, the agent having been killed as it got it: {:?}\n", m.doubt(), m.text));
+        out.push_str(&format!("\n{}, the agent having been killed as it got it, or not having taken it from its input: {:?}\n", m.doubt(), m.text));
     }
     let lines = lines.unwrap_or(SCREEN_LINES).clamp(1, MAX_SCREEN_LINES) as usize;
     let screen = s.pane.text(lines);
@@ -356,7 +356,7 @@ fn hand(d: &Daemon, s: &Session, m: ipc::Queued) -> anyhow::Result<()> {
     let pid = s.agent_pid();
     let to = pid.and_then(procinfo::process).map(|p| (p.pid, p.started_us));
     edit_queue(d, s, |q| q.handed = Some(Handed { m: m.clone(), agent: s.agent_now(), to, file, from: at, at: now_ms(), requests: st.requests, turns: st.turns }));
-    let went = send_input(s, &m.text, true);
+    let went = send_input(s, &m.text, true).and_then(|()| if went_in(d, s, &m.text, st.turns) { Ok(()) } else { Err(anyhow::Error::msg(STANDS)) });
     let mut queues = d.queues.lock().unwrap();
     let q = queues.entry(s.id.clone()).or_default();
     q.typing = false;
@@ -364,6 +364,8 @@ fn hand(d: &Daemon, s: &Session, m: ipc::Queued) -> anyhow::Result<()> {
     q.deaf = went.is_err().then(|| (pid, Instant::now()));
     q.handed = q.handed.take().filter(|_| went.is_ok()).map(|h| Handed { at: now_ms(), ..h });
     if let Err(e) = went {
+        // In its input: typed in again, it would go twice.
+        q.items.retain(|x| *x != m || !stands(&e));
         // Kept too, or the next dinod would take it for given.
         save_queues(&d.home, &queues);
         return Err(e);
@@ -387,6 +389,44 @@ fn hand(d: &Daemon, s: &Session, m: ipc::Queued) -> anyhow::Result<()> {
     q.sent = q.sent.max(m.n);
     save_queues(&d.home, &queues);
     Ok(())
+}
+
+/// Said of a message that was in its agent's input still, a while after Return: it may go yet.
+const STANDS: &str = "it may not have arrived: a while after Return it was still in the input at the Mac. dino doesn't send it again";
+
+fn stands(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<&str>() == Some(&STANDS)
+}
+
+/// `text`, typed into `s` with Return, has gone: a turn began, or it has left the input. One its agent
+/// changed as it was sent (Claude takes out what it can't show) it leaves there to be looked at: Return
+/// again, once, if that's all there is as it's pressed. Not while the first is unread, by an agent slow
+/// to take it: the second would come after that, to whatever is there by then.
+fn went_in(d: &Daemon, s: &Session, text: &str, turns: u64) -> bool {
+    let plain = |t: &str| t.chars().filter(|c| !dino_core::agent::unseen(*c)).collect::<String>();
+    // (A long one stands there as "[Pasted text #1 +30 lines]".)
+    let pasted = |t: &str| t.trim().starts_with("[Pasted text #") && t.trim().ends_with(']');
+    let input = || s.adapter()?.input_text(&s.pane.undimmed());
+    let ours = || s.pane.unread() > 0 || input().is_some_and(|t| pasted(&t) || plain(&t) == plain(text));
+    let went = || s.agent_pid().is_none() || !idle(d, s) || d.proxy.stats.session(&s.id).turns > turns;
+    if input().is_none() {
+        return true;
+    }
+    for (again, most) in [(true, 1500), (false, 5000)] {
+        let since = Instant::now();
+        // The first a while in any case: its screen may not show the text yet.
+        while !went() && (ours() || again) && since.elapsed().as_millis() < most {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if went() || !ours() {
+            return true;
+        }
+        if again && s.pane.unread() == 0 && super::asking(d, s).is_none() {
+            s.pane.write(b"\r".to_vec());
+        }
+    }
+    s.draft.lock().unwrap().set(true);
+    false
 }
 
 impl Handed {
@@ -472,6 +512,7 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
         drop(queues);
         match hand(d, &s, queued.clone()) {
             Ok(()) => return Ok(None),
+            Err(e) if stands(&e) => return Err(e),
             Err(e) => why = Some(e.to_string()),
         }
         queues = d.queues.lock().unwrap();
@@ -560,7 +601,10 @@ fn next(d: &Daemon, id: &str) {
     q.typing = true;
     drop(queues);
     let own = m.n == 0;
-    if hand(d, &s, m).is_ok()
+    let went = hand(d, &s, m.clone());
+    if went.as_ref().is_err_and(stands) && !own {
+        edit_queue(d, &s, |q| q.doubtful.push(ipc::Queued { at: now_ms(), given: true, ..m }));
+    } else if went.is_ok()
         && own
         && let Some((why, _)) = s.came_back.lock().unwrap().as_mut()
     {
