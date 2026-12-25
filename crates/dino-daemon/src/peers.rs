@@ -340,7 +340,9 @@ pub(crate) fn deliver(d: &Daemon) {
 /// Session `id`'s next one. The queues are held to look, not while it's typed (see `hand`).
 fn next(d: &Daemon, id: &str) {
     let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned();
-    let s = s.filter(|s| (!s.pane.is_exited() && s.agent_now() != "shell") || s.waits || s.replaced.load(Ordering::Relaxed) || killed::comes_back(d, s));
+    let s = s.filter(|s| {
+        (!s.pane.is_exited() && s.agent_now() != "shell") || s.waits || s.replaced.load(Ordering::Relaxed) || killed::comes_back(d, s) || (!s.pane.is_exited() && s.left.lock().unwrap().is_some())
+    });
     let mut queues = d.queues.lock().unwrap();
     let Some(q) = queues.get_mut(id).filter(|q| !q.typing) else { return };
     let Some(m) = q.items.front().cloned() else { return };

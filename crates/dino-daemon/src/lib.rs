@@ -197,6 +197,9 @@ struct Session {
     since: Instant,
     /// How its agent died, once it has with nobody asking (see `killed`).
     died: Mutex<Option<killed::Died>>,
+    /// What became of the agent typed into it, which ended by itself and isn't on its way back (see
+    /// `killed::stays_gone`).
+    left: Mutex<Option<String>>,
     /// What it was started again after, and when (see `SessionInfo::came_back`).
     came_back: Mutex<Option<(String, Instant)>>,
     /// The agent last typed into this shell, as last saved: what Resume goes on with once it's gone.
@@ -2335,7 +2338,8 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
         waits,
         since: Instant::now(),
         died: Mutex::default(),
-        came_back: Mutex::new(why.map(|w| (w, Instant::now()))),
+        came_back: Mutex::new(why.or_else(|| restore.as_ref()?.left.clone()).map(|w| (w, Instant::now()))),
+        left: Mutex::new(restore.as_ref().and_then(|r| r.left.clone())),
         was: Mutex::new(restore.as_ref().and_then(|r| r.was.clone().or_else(|| r.typed.clone()))),
         back: Mutex::new(back),
         elsewhere: Mutex::new(elsewhere),
@@ -3654,6 +3658,9 @@ struct SavedSession {
     /// A shell's: the agent last typed into it, which has ended (see `Session::was`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     was: Option<typed::Typed>,
+    /// See `Session::left`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left: Option<String>,
 }
 
 fn saved_path(home: &Path) -> PathBuf {
@@ -3840,6 +3847,7 @@ fn snapshot(d: &Daemon, s: &Session) -> SavedSession {
         was: s.was.lock().unwrap().clone().filter(|_| typed.is_none()),
         typed,
         takes: s.takes.load(Ordering::Relaxed),
+        left: s.left.lock().unwrap().clone(),
     }
 }
 
@@ -4303,8 +4311,7 @@ fn watch_shells(d: &Daemon) {
             typed::left(d, &s);
         }
         if let Some(f) = &found {
-            // Not the one it's back in place of, on its way out.
-            s.back.lock().unwrap().take_if(|b| b.typed);
+            killed::there(d, &s);
             typed::seen(d, &s, f);
         }
     }

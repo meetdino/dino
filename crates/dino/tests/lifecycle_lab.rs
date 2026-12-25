@@ -200,6 +200,8 @@ in_both_shells! {
     a_typed_agent_killed_outright_comes_back_like_any_other
     a_suspended_agent_isnt_started_a_second_time
     of_two_suspended_in_a_shell_neither_is_started_again
+    a_message_outlives_a_command_that_doesnt_start_its_agent
+    a_row_says_what_became_of_a_suspended_agent_and_of_a_shell_that_draws_no_prompt
     a_message_whose_agent_dies_before_its_return_isnt_lost
 }
 
@@ -1122,7 +1124,7 @@ fn agents_killed_all_at_once_come_back_each_on_its_conversation() {
         let (now, new) = lab.idle_on(id);
         assert_eq!(&now, conversation);
         assert_ne!(new, *pid);
-        let said = lab.session(id)["came_back"].as_str().unwrap_or_default().to_string();
+        let said = wait(5, "its row to say so", || lab.session(id)["came_back"].as_str().map(String::from));
         assert!(said.starts_with("was killed by signal 15 at ") && said.ends_with("; resumed"), "session {id}: {said:?}");
         assert_eq!(lab.turn(id, &format!("still {n}")), 2, "on what it had said");
     }
@@ -1540,7 +1542,7 @@ fn a_killed_agent_comes_back_in_a_shell_slow_to_its_prompt() {
     std::fs::write(lab.dir.join("home/slow"), "").unwrap();
     signal(pid, libc::SIGKILL);
     wait(60, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
-    assert!(lab.session(&id)["came_back"].as_str().unwrap_or_default().ends_with("; resumed"), "{}", lab.session(&id));
+    wait(5, "its row to say so", || lab.session(&id)["came_back"].as_str().is_some_and(|w| w.ends_with("; resumed")).then_some(()));
 }
 
 /// dinod handing over while an agent is on its way back to its shell: the next one has it back, and
@@ -1670,6 +1672,55 @@ fn of_two_suspended_in_a_shell_neither_is_started_again() {
     let r = lab.ask(json!({"type": "resume", "id": id}));
     std::thread::sleep(Duration::from_secs(8));
     assert_eq!((lab.on(&first), lab.on(&second.1)), (vec![pid], vec![second.0]), "{r}\n{}", lab.screen(&id));
+}
+
+/// A command that doesn't start its agent again: the row doesn't say it did, and what waits for the
+/// agent waits on until it's there, under the next dinod too.
+fn a_message_outlives_a_command_that_doesnt_start_its_agent() {
+    let Some(lab) = Lab::if_installed("not-started") else { return };
+    let id = lab.shell_with("claude");
+    lab.turn(&id, "one");
+    let (conversation, pid) = lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(3));
+    let claude = lab.dir.join("bin/claude");
+    std::fs::rename(&claude, lab.dir.join("bin/away")).unwrap();
+    signal(pid, libc::SIGKILL);
+    std::thread::sleep(Duration::from_millis(300));
+    lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"}));
+    let row = wait(30, "what became of it", || Some(lab.session(&id)["came_back"].as_str().unwrap_or_default().to_string()).filter(|r| !r.is_empty()));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(lab.session(&id)["came_back"].as_str().unwrap_or_default().to_string(), row);
+    assert!(row.contains("was killed by signal 9") && !row.contains("resumed") && row.contains("Resume Agent"), "{row}");
+    let waits = || lab.session(&id)["queued"].as_array().map_or(0, |q| q.len());
+    assert_eq!(waits(), 1, "{}", lab.session(&id));
+    lab.dino(&["restart"]);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!((waits(), lab.session(&id)["came_back"].as_str().unwrap_or_default().to_string()), (1, row), "under the next dinod");
+    std::fs::rename(lab.dir.join("bin/away"), &claude).unwrap();
+    assert_eq!(lab.ask(json!({"type": "resume", "id": id}))["type"], "ok");
+    let answered = within(40, || lab.pong(&id).filter(|(_, w)| w.starts_with("from the phone")));
+    assert!(answered.is_some(), "{}\n{}", lab.session(&id), lab.screen(&id));
+    assert_eq!(lab.on(&conversation).len(), 1);
+}
+
+/// An agent killed while it's suspended isn't said to be suspended still; and in a shell that
+/// ignores an interrupt, its row says what to do rather than nothing.
+fn a_row_says_what_became_of_a_suspended_agent_and_of_a_shell_that_draws_no_prompt() {
+    let Some(lab) = Lab::if_installed("rows") else { return };
+    let id = lab.shell_with("claude");
+    lab.turn(&id, "one");
+    let (conversation, pid) = lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(3));
+    lab.keys(&id, &["\u{1a}"]);
+    wait(20, "it said to be suspended", || lab.session(&id)["came_back"].as_str().unwrap_or_default().to_string().contains("suspended").then_some(()));
+    signal(pid, libc::SIGKILL);
+    wait(10, "it said to be gone", || lab.session(&id)["came_back"].as_str().unwrap_or_default().to_string().contains("ended while it was suspended").then_some(()));
+    lab.keys(&id, &["trap '' INT", "\r"]);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(lab.ask(json!({"type": "resume", "id": id}))["type"], "ok");
+    let row = within(30, || Some(lab.session(&id)["came_back"].as_str().unwrap_or_default().to_string()).filter(|r| r.contains("no new prompt")));
+    let row = row.unwrap_or_else(|| panic!("what to do: {}\n{}", lab.session(&id), lab.screen(&id)));
+    assert!(row.contains("type claude ") && row.contains(&format!("--resume {conversation}")), "{row}");
 }
 
 /// An agent killed between a message's text and its Return, dinod held up just then: the message

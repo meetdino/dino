@@ -241,6 +241,7 @@ pub(crate) fn bring_back(d: &Daemon, s: &Session, t: Typed, prompts: u64, died: 
     *s.agent_session.lock().unwrap() = t.conversation.clone();
     *s.was.lock().unwrap() = Some(t.clone());
     *s.back.lock().unwrap() = Some(Back { agent: t, prompts, at: Instant::now(), ran: None, died, typed: false });
+    *s.left.lock().unwrap() = None;
     save(d);
 }
 
@@ -266,10 +267,19 @@ pub(crate) fn watch(d: &Daemon) {
         let user = *s.typed.lock().unwrap();
         let over = if b.typed { next } else { user.is_some_and(|t| t > b.at) };
         if over || s.pane.is_exited() {
+            // Its command ran, and it isn't there.
+            if b.typed && !s.pane.is_exited() {
+                let how = b.died.map(|how| how + "; ").unwrap_or_default();
+                killed::stays_gone(d, &s, &b.agent.agent, format!("{how}its command didn't start it again: see its shell, then choose Resume Agent"));
+            }
             *s.back.lock().unwrap() = None;
             left(d, &s);
             super::bump(d);
             continue;
+        }
+        if !b.typed && !next && in_front && b.at.elapsed() > Duration::from_secs(10) && s.left.lock().unwrap().is_none() {
+            let line = command_line(d, &b.agent).unwrap_or_default();
+            killed::stays_gone(d, &s, &b.agent.agent, format!("waits for its shell, which draws no new prompt: type {line} there"));
         }
         // Not as dinod ends: the next one types it then (see `handover`).
         let Ok(_on) = super::handover::ENDING.try_lock() else { return };
@@ -280,7 +290,7 @@ pub(crate) fn watch(d: &Daemon) {
         let Some(line) = command_line(d, &b.agent).filter(|_| there.is_none()) else { continue };
         eprintln!("{} dinod: session {}: {} starts again in its shell: {line}", super::stamp(), s.id, b.agent.agent);
         if let Some(how) = &b.died {
-            killed::row(d, &s, &b.agent.agent, format!("{how}; resumed"));
+            say(&s, &format!("{} {how}; starting it again", b.agent.agent));
         }
         *s.back.lock().unwrap() = Some(Back { prompts: drawn, typed: true, ..b });
         // What was typed there as it died, before dino saw that, isn't part of it (Ctrl-U).
