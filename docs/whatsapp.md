@@ -121,7 +121,9 @@ whatever the receiver is doing, in any case:
 
 Queued messages wait in dino, not in `dino whatsapp run`: they're still sent if it stops or
 restarts meanwhile, and they outlive dino restarting or updating too. A message queued for a
-session that ends is dropped, and you're told.
+session that ends is dropped, and you're told. So are you when a session's agent is killed as your
+message goes in: it may not have arrived, and dino never sends it twice, so send it again if it's
+still wanted.
 
 While not muted, each allowed number gets a message when a session's agent has waited on you for
 10 seconds (a permission prompt, a question only on its screen), with what it said last: at most one

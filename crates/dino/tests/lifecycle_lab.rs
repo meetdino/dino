@@ -223,7 +223,9 @@ in_both_shells! {
     a_suspended_agent_isnt_started_a_second_time
     of_two_suspended_in_a_shell_neither_is_started_again
     a_message_to_an_agent_that_doesnt_come_back_is_dropped_and_said
-    a_message_goes_once_whenever_its_agent_dies
+    a_message_is_given_once_and_told_of_if_it_may_not_have_arrived
+    a_command_that_ends_its_own_agent_runs_once
+    a_message_on_its_way_in_as_dinod_hands_over_is_given_whole_or_not_at_all
     an_agent_that_keeps_dying_is_left_and_its_row_says_so
     a_run_on_a_conversation_dino_has_open_goes_to_its_session
     an_agent_at_rest_isnt_told_to_go_on_for_an_earlier_cut
@@ -1940,29 +1942,102 @@ fn a_message_to_an_agent_that_doesnt_come_back_is_dropped_and_said() {
     assert_eq!(lab.prompts(&conversation), ["one"]);
 }
 
-/// An agent killed right after a message's Return: the message isn't lost, and doesn't go twice.
-fn a_message_goes_once_whenever_its_agent_dies() {
-    let Some(lab) = Lab::if_installed("once") else { return };
-    // Three to a session: dino leaves one that dies a fourth time within ten minutes.
-    for (typed, times) in [(true, [100u64, 150, 155]), (true, [160, 165, 170]), (true, [140, 180, 220]), (false, [100, 150, 155]), (false, [160, 170, 220])] {
-        let id = if typed { lab.shell_with("claude") } else { lab.new_session("claude", &[]) };
-        lab.turn(&id, "one");
-        for (n, ms) in times.into_iter().enumerate() {
-            let (conversation, pid) = lab.idle_on(&id);
-            std::thread::sleep(Duration::from_secs(4));
-            let words = format!("message {n}");
-            std::thread::scope(|s| {
-                s.spawn(|| lab.ask(json!({"type": "user_message", "id": id, "text": words, "from": "lab"})));
-                std::thread::sleep(Duration::from_millis(ms));
-                signal(pid, libc::SIGKILL);
+/// A message whose agent is killed as it's given is never given twice, however the agent wrote it
+/// down (a tab and an accent change; a `!` command is written once it has run). One that isn't in the
+/// conversation after is said to have maybe not arrived, to whoever reads the session.
+fn a_message_is_given_once_and_told_of_if_it_may_not_have_arrived() {
+    let Some(lab) = Lab::if_installed("given-once") else { return };
+    let runs = lab.dir.join("RUNS");
+    let ran = |tag: &str| std::fs::read_to_string(&runs).unwrap_or_default().lines().filter(|l| *l == tag).count();
+    std::thread::scope(|all| {
+        for w in 0..10usize {
+            let (lab, runs, ran) = (&lab, &runs, &ran);
+            all.spawn(move || {
+                let id = if w % 2 == 0 { lab.shell_with("claude") } else { lab.new_session("claude", &[]) };
+                lab.turn(&id, "one");
+                // Three to a session: dino leaves one that dies a fourth time within ten minutes.
+                for k in 0..3 {
+                    let (tag, ms) = (format!("T{w}x{k}"), [20, 100, 155, 170, 220, 350, 700, 1000, 1500, 2500][(w + 3 * k) % 10]);
+                    let text = [
+                        format!("{tag} plain"),
+                        format!("{tag}\tafter a tab"),
+                        format!("{tag} cafe\u{301}"),
+                        format!("!echo {tag} >> {}", runs.display()),
+                        format!("{tag} of\nthree\nlines"),
+                        format!("/nothing-{tag}"),
+                        format!("{tag} {}", "a long one ".repeat(300)),
+                    ][(w + k) % 7]
+                        .clone();
+                    let (conversation, pid) = lab.idle_on(&id);
+                    std::thread::sleep(Duration::from_secs(4));
+                    std::thread::scope(|s| {
+                        s.spawn(|| lab.ask(json!({"type": "user_message", "id": id, "text": text, "from": "lab"})));
+                        std::thread::sleep(Duration::from_millis(ms));
+                        signal(pid, libc::SIGKILL);
+                    });
+                    wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
+                    std::thread::sleep(Duration::from_secs(12));
+                    let given = lab.prompts(&conversation).iter().filter(|p| p.contains(&tag)).count();
+                    let command = text.starts_with('!');
+                    let read = lab.mcp("", &[("read_session", json!({"session": id}))]).remove(0);
+                    let told = read
+                        .split("This may not have")
+                        .skip(1)
+                        .filter(|l| l.split_once("got it: ").is_some_and(|(_, t)| t.chars().filter(|c| !c.is_whitespace()).take(200).collect::<String>().contains(&tag)))
+                        .count();
+                    let what = format!("{text:?} at {ms} ms: given {given}, ran {}, told {told}", ran(&tag));
+                    assert!(given <= if command { 2 } else { 1 } && ran(&tag) <= 1 && told <= 1, "{what}");
+                    assert!(told == 1 || given > 0 || text.starts_with('/'), "{what}\n{read}");
+                }
             });
-            wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
-            let got = || lab.prompts(&conversation).iter().filter(|p| **p == words).count();
-            assert!(within(25, || (got() > 0).then_some(())).is_some(), "{ms} ms: lost\n{}\n{}", lab.session(&id), lab.screen(&id));
-            std::thread::sleep(Duration::from_secs(2));
-            assert_eq!(got(), 1, "{ms} ms");
         }
-        lab.ask(json!({"type": "kill", "id": id}));
+    });
+}
+
+/// A command that ends the very agent it's run in runs once.
+fn a_command_that_ends_its_own_agent_runs_once() {
+    let Some(lab) = Lab::if_installed("ends-itself") else { return };
+    let runs = lab.dir.join("RUNS");
+    for (n, id) in [lab.shell_with("claude"), lab.new_session("claude", &[])].into_iter().enumerate() {
+        lab.turn(&id, "one");
+        let (conversation, pid) = lab.idle_on(&id);
+        std::thread::sleep(Duration::from_secs(4));
+        lab.ask(json!({"type": "user_message", "id": id, "text": format!("!echo {n} >> {}; kill -9 $PPID", runs.display()), "from": "lab"}));
+        wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
+        std::thread::sleep(Duration::from_secs(20));
+        assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().filter(|l| *l == n.to_string()).count(), 1);
+        assert!(lab.mcp("", &[("read_session", json!({"session": id}))]).remove(0).contains("may not have run to its end"));
+    }
+}
+
+/// dinod handing over as a message goes in: answered, it's given once; else not at all, to be sent
+/// again. Never left in the agent's input without its Return, where the next would wait for one.
+fn a_message_on_its_way_in_as_dinod_hands_over_is_given_whole_or_not_at_all() {
+    let Some(lab) = Lab::if_installed("mid-send") else { return };
+    for id in [lab.shell_with("claude"), lab.new_session("claude", &[])] {
+        lab.turn(&id, "one");
+        let (conversation, _) = lab.idle_on(&id);
+        let given = |words: &str| lab.prompts(&conversation).iter().filter(|p| **p == words).count();
+        for ms in [0u64, 40, 80, 120, 160, 200, 260, 340] {
+            lab.idle_on(&id);
+            std::thread::sleep(Duration::from_secs(4));
+            let (words, next) = (format!("given {ms}"), format!("next {ms}"));
+            let answer = std::thread::scope(|s| {
+                let over = s.spawn(|| lab.dino(&["restart"]));
+                std::thread::sleep(Duration::from_millis(ms));
+                let mut c = UnixStream::connect(lab.socket()).unwrap();
+                ipc::write_json(&mut c, &json!({"type": "user_message", "id": id, "text": words, "from": "lab"})).unwrap();
+                let answer = ipc::read_frame(&mut c).ok().and_then(|(_, b)| serde_json::from_slice::<Value>(&b).ok());
+                over.join().unwrap();
+                answer.filter(|a| a["type"] != "error")
+            });
+            let once = within(20, || (given(&words) > 0).then_some(())).is_some();
+            std::thread::sleep(Duration::from_secs(1));
+            assert_eq!((once, given(&words)), (answer.is_some(), usize::from(answer.is_some())), "+{ms} ms, {answer:?}\n{}\n{}", lab.session(&id), lab.screen(&id));
+            lab.idle_on(&id);
+            lab.ask(json!({"type": "user_message", "id": id, "text": next, "from": "lab"}));
+            assert!(within(20, || (given(&next) == 1).then_some(())).is_some(), "+{ms} ms: {}\n{}", lab.session(&id), lab.screen(&id));
+        }
     }
 }
 

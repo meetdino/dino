@@ -180,7 +180,7 @@ pub(crate) fn left_shell(d: &Daemon, s: &Session, f: &FoundSession, since: Insta
     drop(was);
     // A shell that marks no prompts never says how it ended.
     if known && (prompts > 0 || typed::marks(d, s)) {
-        *s.back.lock().unwrap() = Some(typed::Back { prompts, at: Instant::now(), ran: Some(since.elapsed()), died: None, cut, typed: false });
+        *s.back.lock().unwrap() = Some(typed::Back { agent: None, prompts, at: Instant::now(), ran: Some(since.elapsed()), died: None, cut, typed: false });
     }
 }
 
@@ -188,7 +188,14 @@ pub(crate) fn left_shell(d: &Daemon, s: &Session, f: &FoundSession, since: Insta
 /// shell is the user's again (something else runs there, or they type).
 pub(crate) fn in_shell(d: &Daemon, s: &Session) {
     let gone = s.back.lock().unwrap().clone().and_then(|b| b.ran.map(|ran| (b, ran)));
-    let (Some((b, ran)), Some(t)) = (gone, s.was.lock().unwrap().clone()) else { return };
+    let Some(t) = s.was.lock().unwrap().clone() else { return };
+    let Some((b, ran)) = gone else {
+        // Said to be suspended there, and ended since.
+        if s.agent_now() == "shell" && became(s).is_some_and(|w| w.starts_with("is suspended")) && typed::suspended(s, &t).is_none() {
+            gone_for_good(d, s, &t.agent, "ended while it was suspended: Resume Agent goes on with it".into());
+        }
+        return;
+    };
     let user = *s.typed.lock().unwrap();
     let said = s.pane.shared.prompts.load(Ordering::Relaxed) > b.prompts;
     let theirs = s.pane.is_exited() || user.is_some_and(|t| t > b.at);

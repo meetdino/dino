@@ -58,7 +58,9 @@ const USAGE: &str = "Sessions
   dino ls [--usage] [--json]        list sessions, the ones that need you first
   dino status [--tmux]              sum up agents in a line; --tmux for tmux's status bar
   dino new [--worktree] [--stay] <agent> [--on <provider> <model>] [args...]
-                                    start a session in the background and print its id
+                                    start a session in the background and print its id; `claude -p
+                                    --resume <id> \"…\"` on a conversation a session has open is given
+                                    to that session, only the prompt, and prints its id
   dino attach | resume | kill <id>  open a session here, resume an ended one, or close one into
                                     Archived, where the app and dino-tui bring it back
   dino tui [args...]                open dino-tui, dino's terminal UI, here (installed first if missing)

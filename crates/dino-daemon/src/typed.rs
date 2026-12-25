@@ -53,6 +53,10 @@ pub(crate) struct Typed {
 /// asked for, its command is typed.
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Back {
+    /// The agent (`Session::was`), only as it's handed over: a dino before this one reads it here,
+    /// and can't read the rest without.
+    #[serde(default)]
+    pub agent: Option<Typed>,
     /// How many prompts the shell had drawn as it went, or was asked for: at the next one its shell
     /// says how it ended, and its command is typed.
     pub prompts: u64,
@@ -92,10 +96,10 @@ impl Session {
         self.was.lock().unwrap().clone().filter(|_| coming)
     }
 
-    /// The same, or gone a moment ago, its shell still to say how.
+    /// The same, or gone a moment ago, its shell still to say how; or there still, for all a dinod
+    /// that has just taken over knows.
     pub(crate) fn leaving(&self) -> Option<Typed> {
-        self.back.lock().unwrap().as_ref()?;
-        self.was.lock().unwrap().clone()
+        self.was.lock().unwrap().clone().filter(|_| self.agent_id == "shell" && !self.pane.is_exited() && may_come_back(self))
     }
 
     /// The agent this session runs: its own, or the one typed into it.
@@ -257,7 +261,7 @@ pub(crate) fn bring_back(d: &Daemon, s: &Session, t: Typed, prompts: u64, died: 
     *s.agent_session.lock().unwrap() = t.conversation.clone();
     *s.was.lock().unwrap() = Some(t);
     let (died, cut) = died.unzip();
-    *s.back.lock().unwrap() = Some(Back { prompts, at: Instant::now(), ran: None, died, cut: cut == Some(true), typed: false });
+    *s.back.lock().unwrap() = Some(Back { agent: None, prompts, at: Instant::now(), ran: None, died, cut: cut == Some(true), typed: false });
     save(d);
 }
 

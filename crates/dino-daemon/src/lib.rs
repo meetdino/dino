@@ -1361,6 +1361,9 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 | Request::Archived
                 | Request::Settings
         );
+        // Until it's answered: asked again by a client whose answer never came, it'd go twice.
+        let gives = matches!(req, Request::Message { .. } | Request::UserMessage { .. } | Request::SendInput { .. });
+        let _giving = gives.then(|| handover::GIVING.read().unwrap());
         let resp = match req {
             Request::State => state(d),
             Request::StateChange { seen } => state_change(d, seen),
@@ -2067,6 +2070,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
             }
             // As any message of the user's: not into what's half typed there, nor a question.
             if let Some(p) = prompt {
+                let _giving = handover::GIVING.read().unwrap();
                 peers::user_message(d, &h.id, &p, None)?;
             }
             return Ok(h.id.clone());
@@ -3426,7 +3430,7 @@ fn state(d: &Daemon) -> Response {
                 usage_by_route,
                 instead_of: s.instead_of.clone(),
                 forked_from: s.forked_from.lock().unwrap().clone(),
-                queued: queues.get(&s.id).map(|q| q.items.iter().cloned().collect()).unwrap_or_default(),
+                queued: queues.get(&s.id).map(|q| q.untold().chain(&q.items).cloned().collect()).unwrap_or_default(),
                 queued_sent: queues.get(&s.id).map_or(0, |q| q.sent),
                 unsent: s.draft.lock().unwrap().unsent(st.turns),
                 asked: peers::asked(d, s, queues.get(&s.id)),
@@ -3900,7 +3904,9 @@ fn start_again(d: &Daemon, s: &Arc<Session>) -> anyhow::Result<Option<ipc::Runni
             anyhow::bail!("{} {there}", was.agent);
         }
         let there = was.conversation.as_deref().and_then(|c| runner::elsewhere(d, &was.agent, c, &s.id));
+        let agent = was.agent.clone();
         typed::bring_back(d, s, was, s.pane.shared.prompts.load(Ordering::Relaxed), None);
+        anyhow::ensure!(s.back.lock().unwrap().is_some(), "{agent} {}", killed::became(s).unwrap_or_default());
         // Whatever stands half typed at its prompt goes, and a new prompt is drawn.
         s.new_prompt();
         return Ok(there);
@@ -6154,8 +6160,11 @@ while (sysread(STDIN, my $c, 1)) {
         assert_eq!(user(&d, "fifth").unwrap().0.n, 5);
         s.pane.kill();
         wait("it exited", &|| s.pane.is_exited());
-        peers::deliver(&d);
-        assert_eq!(queue(&d), (vec![], 3));
+        wait("it dropped", &|| {
+            peers::deliver(&d);
+            queue(&d).0.is_empty()
+        });
+        assert_eq!(queue(&d).1, 3);
         assert!(peers::user_message(&d, &id, "sixth", None).unwrap_err().to_string().contains("exited"));
 
         let sh = spawn(&d, Launch::new("shell", vec![], None)).unwrap();
@@ -8390,7 +8399,7 @@ while (1) {
         *s.was.lock().unwrap() = Some(a_view());
         let gone = |ago: u64| {
             let at = Instant::now() - std::time::Duration::from_secs(ago);
-            *s.back.lock().unwrap() = Some(typed::Back { prompts: drawn(), at, ran: Some(std::time::Duration::from_secs(60)), died: None, cut: false, typed: false });
+            *s.back.lock().unwrap() = Some(typed::Back { agent: None, prompts: drawn(), at, ran: Some(std::time::Duration::from_secs(60)), died: None, cut: false, typed: false });
             killed::in_shell(&d, &s);
             s.back.lock().unwrap().is_some()
         };
@@ -8571,7 +8580,7 @@ while (1) {
     fn a_message_for_a_typed_agent_waits_for_the_first_look_at_its_shell() {
         let d = shell_daemon();
         let id = own_shell(&d, "9621", test_home());
-        let queued = ipc::Queued { n: 1, text: "go on".into(), from: None, at: 0 };
+        let queued = ipc::Queued { n: 1, text: "go on".into(), from: None, at: 0, given: false };
         d.queues.lock().unwrap().entry(id.clone()).or_default().items.push_back(queued);
         let waiting = || d.queues.lock().unwrap()[&id].items.len();
         peers::deliver(&d);

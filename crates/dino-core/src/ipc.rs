@@ -1387,6 +1387,18 @@ pub struct Queued {
     pub from: Option<String>,
     /// When it was queued, in ms since the epoch.
     pub at: u64,
+    /// It was given, to an agent killed just then: that may have it or not. Never given again; listed
+    /// a moment, for whoever sent it to be told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given: bool,
+}
+
+impl Queued {
+    /// What's said of one `given`, that may have got there or not.
+    pub fn doubt(&self) -> &'static str {
+        // An agent writes a command down once it has run.
+        if self.text.starts_with(['!', '/']) { "This may not have run to its end" } else { "This may not have arrived" }
+    }
 }
 
 /// The session a fork was made from.

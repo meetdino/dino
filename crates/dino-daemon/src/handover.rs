@@ -23,7 +23,7 @@ use std::ffi::OsStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dino_term::Pane;
@@ -128,6 +128,9 @@ struct Taken {
 /// for good). A stop asked while it was becoming another dino was answered, its sessions closed,
 /// and dinod went on as the new dino all the same.
 pub(crate) static ENDING: Mutex<()> = Mutex::new(());
+/// Held (shared) while something is typed into an agent, and until whoever asked has their answer:
+/// `go` waits for those. The next dinod would leave its text in there without its Return.
+pub(crate) static GIVING: RwLock<()> = RwLock::new(());
 /// A stop is waiting for `ENDING`: `go` gives way to it.
 pub(crate) static STOPPING: AtomicBool = AtomicBool::new(false);
 
@@ -262,6 +265,7 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         return anyhow::anyhow!("{} doesn't take over from this dino (its record's form: {theirs:?}, this one's: {FORMAT})", exe.display());
     }
     let Some((socket, lock)) = *OWN.lock().unwrap() else { return anyhow::anyhow!("no socket to hand over") };
+    let _giving = GIVING.write().unwrap();
     // As for a stop: what a dinod started afresh resumes from, should the one taking over end.
     crate::save(d);
     crate::save_live_screens(d, true);
@@ -292,9 +296,9 @@ pub(crate) fn go(d: &Daemon, exe: &Path) -> anyhow::Error {
         let (cols, rows) = s.pane.size();
         let shell_cwd = s.pane.shared.cwd.lock().unwrap().clone();
         let draft = s.draft.lock().unwrap().is_pending();
-        let back = s.back.lock().unwrap().clone().map(|b| {
+        let back = s.back.lock().unwrap().clone().zip(s.was.lock().unwrap().clone()).map(|(b, was)| {
             let seen = s.pane.shared.prompts.load(Ordering::Relaxed) > b.prompts;
-            (b, seen)
+            (crate::typed::Back { agent: Some(was), ..b }, seen)
         });
         terminals.push(Terminal { id: s.id.clone(), master, pid, cols, rows, cwd: s.cwd.clone(), server: s.server.clone(), reach: s.reach.clone(), shell_cwd, draft, back });
     }
@@ -546,5 +550,30 @@ mod tests {
             "session at left_ms",
         ];
         assert_eq!(now, known);
+    }
+
+    /// An agent on its way back is written as the dinos before this one read it, `agent` and all: one
+    /// field of it missing, they can't read any of the record, and every session ends.
+    #[test]
+    fn an_agent_on_its_way_back_is_read_by_the_dino_before() {
+        #[derive(Deserialize)]
+        #[allow(dead_code, reason = "read, as 0.1.14 did")]
+        struct Back {
+            agent: crate::typed::Typed,
+            prompts: u64,
+            ran: Option<Duration>,
+            died: Option<String>,
+            #[serde(default)]
+            cut: bool,
+            typed: bool,
+        }
+        let agent = crate::typed::Typed { agent: "claude".into(), conversation: Some("c".into()), ..Default::default() };
+        let back = crate::typed::Back { agent: Some(agent), prompts: 3, at: Instant::now(), ran: Some(Duration::from_secs(1)), died: None, cut: true, typed: false };
+        let written = serde_json::to_string(&(back, true)).unwrap();
+        let (read, _): (Back, bool) = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.agent.conversation.as_deref(), Some("c"));
+        // And theirs by this one.
+        let theirs = r#"[{"agent":{"agent":"claude"},"prompts":3,"ran":null,"died":null,"typed":true},false]"#;
+        assert!(serde_json::from_str::<(crate::typed::Back, bool)>(theirs).unwrap().0.typed);
     }
 }

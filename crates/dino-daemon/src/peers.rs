@@ -80,6 +80,9 @@ pub(crate) fn read(d: &Daemon, id: &str, lines: Option<u32>) -> anyhow::Result<S
     if let Some(c) = conversation {
         out.push_str(&format!("\n## Conversation (latest last)\n{c}\n"));
     }
+    for m in d.queues.lock().unwrap().get(id).iter().flat_map(|q| &q.doubtful) {
+        out.push_str(&format!("\n{}, the agent having been killed as it got it: {:?}\n", m.doubt(), m.text));
+    }
     let lines = lines.unwrap_or(SCREEN_LINES).clamp(1, MAX_SCREEN_LINES) as usize;
     let screen = s.pane.text(lines);
     let screen: Vec<&str> = screen.lines().collect();
@@ -112,7 +115,14 @@ pub(crate) fn message(d: &Daemon, id: &str, text: &str, by: Option<String>) -> a
         Some(NotReady::Draft) => anyhow::bail!("{} has unsent text at the Mac; message it once that's sent", called(&s)),
         None => {}
     }
-    send_input(&s, text.trim(), true)?;
+    let m = {
+        let mut queues = d.queues.lock().unwrap();
+        let q = queues.entry(s.id.clone()).or_default();
+        anyhow::ensure!(q.items.is_empty() && !q.busy(d, &s), "{} hasn't started on the last message yet; message it once it has", called(&s));
+        q.typing = true;
+        q.numbered(text.trim(), None)
+    };
+    hand(d, &s, m)?;
     *s.messaged_by.lock().unwrap() = by;
     Ok(())
 }
@@ -202,10 +212,15 @@ pub(crate) struct Queue {
     /// The `n` of the last one queued: numbers aren't used again, dropped ones' neither.
     #[serde(default)]
     pub(crate) last: u64,
-    /// The last message typed in, until the agent is seen taking it: the next waits for that, and
-    /// it's put back should the agent be gone first.
-    #[serde(skip)]
+    /// The last message typed in, until it's seen to have got there: the next waits for the agent to
+    /// start on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     handed: Option<Handed>,
+    /// The last few that may not have (`Queued::given`), and the `n` of the last the bot has seen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    doubtful: Vec<ipc::Queued>,
+    #[serde(default)]
+    shown: u64,
     /// One is being typed in now.
     #[serde(skip)]
     typing: bool,
@@ -240,7 +255,7 @@ pub(crate) fn go_on(d: &Daemon, id: &str, how: &str) {
     // Whoever it was answering is still who it answers.
     let from = q.owed.last().filter(|_| q.answering == Some(turn)).map(|o| o.from.clone());
     // Numbered below the user's own: they're told by number which of theirs went.
-    q.items.push_front(ipc::Queued { n: 0, text, from, at: super::now_secs() * 1000 });
+    q.items.push_front(ipc::Queued { n: 0, text, from, at: super::now_secs() * 1000, given: false });
     save_queues(&d.home, &queues);
 }
 
@@ -250,7 +265,7 @@ const DEAF: std::time::Duration = std::time::Duration::from_secs(30);
 /// At most this many are owed: an answer older than all those is given up on.
 const OWED_KEPT: usize = 50;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Handed {
     m: ipc::Queued,
     /// The agent's process, and when that started.
@@ -258,7 +273,8 @@ struct Handed {
     /// Its conversation's file, and where that ended.
     file: Option<PathBuf>,
     from: u64,
-    at: Instant,
+    /// When its Return went in, in ms since the epoch.
+    at: u64,
     /// Its model calls and turns by then.
     requests: u64,
     turns: u64,
@@ -269,13 +285,18 @@ fn queues_path(home: &Path) -> PathBuf {
 }
 
 pub(crate) fn load_queues(home: &Path) -> HashMap<String, Queue> {
-    std::fs::read(queues_path(home)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut queues: HashMap<String, Queue> = std::fs::read(queues_path(home)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    for q in queues.values_mut() {
+        // Given, for all this dinod knows, as the one before ended.
+        q.items.retain(|m| q.handed.as_ref().is_none_or(|h| h.m != *m));
+    }
+    queues
 }
 
 /// Written whole through a rename, private: they're the user's words.
 fn save_queues(home: &Path, queues: &HashMap<String, Queue>) {
     use std::os::unix::fs::OpenOptionsExt;
-    let kept: HashMap<&String, &Queue> = queues.iter().filter(|(_, q)| !q.items.is_empty() || q.sent > 0 || q.owed_last > 0).collect();
+    let kept: HashMap<&String, &Queue> = queues.iter().filter(|(_, q)| !q.items.is_empty() || q.last > 0 || q.sent > 0 || q.owed_last > 0).collect();
     let tmp = home.join(".queued.json.tmp");
     let wrote = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| {
         use std::io::Write;
@@ -290,19 +311,24 @@ fn save_queues(home: &Path, queues: &HashMap<String, Queue>) {
 /// receiver for someone (its `from`), its answer is owed to them: its prompt comes after where its
 /// conversation ends now. dino's own (told to go on), it's the same answer still, from there. The
 /// queues aren't held meanwhile (its own says `typing`): that takes seconds with an agent that isn't
-/// reading. An error, and nothing of it done, when it doesn't read, or isn't there.
+/// reading. An error, and nothing of it done, when it doesn't read, or isn't there. Written down as
+/// given before it is: should dinod end meanwhile, it isn't given again.
 fn hand(d: &Daemon, s: &Session, m: ipc::Queued) -> anyhow::Result<()> {
     let from = m.from.clone().filter(|_| is_receiver(d, &s.id));
     let conversation = conversation_now(s);
     let file = conversation.as_ref().and_then(|c| s.adapter()?.transcript(c));
     let at = file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len());
     let st = d.proxy.stats.session(&s.id);
-    let to = s.agent_pid().and_then(procinfo::process).map(|p| (p.pid, p.started_us));
+    let pid = s.agent_pid();
+    let to = pid.and_then(procinfo::process).map(|p| (p.pid, p.started_us));
+    edit_queue(d, s, |q| q.handed = Some(Handed { m: m.clone(), to, file, from: at, at: now_ms(), requests: st.requests, turns: st.turns }));
     let went = send_input(s, &m.text, true);
     let mut queues = d.queues.lock().unwrap();
     let q = queues.entry(s.id.clone()).or_default();
     q.typing = false;
-    q.deaf = went.is_err().then(|| (s.agent_pid(), Instant::now()));
+    // (The one asked: another in its place by now may read.)
+    q.deaf = went.is_err().then(|| (pid, Instant::now()));
+    q.handed = q.handed.take().filter(|_| went.is_ok()).map(|h| Handed { at: now_ms(), ..h });
     went?;
     *s.messaged_by.lock().unwrap() = None;
     forget(d, s, q);
@@ -319,33 +345,64 @@ fn hand(d: &Daemon, s: &Session, m: ipc::Queued) -> anyhow::Result<()> {
             eprintln!("{} dinod: the answer to message {} to WhatsApp's receiver isn't sent: {OWED_KEPT} came after it", super::stamp(), gone.n);
         }
     }
+    q.items.retain(|x| *x != m);
     q.sent = q.sent.max(m.n);
-    q.handed = Some(Handed { m, to, file, from: at, at: Instant::now(), requests: st.requests, turns: st.turns });
     save_queues(&d.home, &queues);
     Ok(())
 }
 
-/// How long an agent has to write what it took into its conversation: until then it's lost with it.
-const WRITTEN: std::time::Duration = std::time::Duration::from_secs(1);
+impl Handed {
+    /// Its agent runs still.
+    fn alive(&self) -> bool {
+        self.to.is_some_and(|(pid, started)| procinfo::alive(pid, started))
+    }
 
-/// What was typed in at `h` is lost: its agent is dead, and its conversation doesn't have it. (One
-/// that keeps no such file doesn't say: it's never sent twice.)
-fn lost(h: &Handed) -> bool {
-    let Some(file) = h.file.as_ref().filter(|_| h.to.is_some_and(|(pid, started)| !procinfo::alive(pid, started))) else { return false };
-    let mut said = String::new();
-    let read = std::fs::File::open(file).and_then(|mut f| {
-        f.seek(io::SeekFrom::Start(h.from))?;
-        f.read_to_string(&mut said)
-    });
-    let text = serde_json::json!(h.m.text).to_string();
-    read.is_ok() && !said.contains(text.trim_matches('"'))
+    /// Its conversation has something new of the user's: this, however the agent wrote it down.
+    fn arrived(&self) -> bool {
+        let mut new = String::new();
+        let read = self.file.as_ref().and_then(|f| std::fs::File::open(f).ok()).is_some_and(|mut f| f.seek(io::SeekFrom::Start(self.from)).is_ok() && f.read_to_string(&mut new).is_ok());
+        read && new.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|v| v["type"] == "user" || v["payload"]["type"] == "user_message")
+    }
 }
+
+impl Queue {
+    /// `text` from `from`, as the next message.
+    fn numbered(&mut self, text: &str, from: Option<String>) -> ipc::Queued {
+        self.last = self.last.max(self.sent) + 1;
+        ipc::Queued { n: self.last, text: text.to_string(), from, at: now_ms(), given: false }
+    }
+
+    /// Those of `doubtful` whoever sent them is to be told of still.
+    pub(crate) fn untold(&self) -> impl Iterator<Item = &ipc::Queued> {
+        self.doubtful.iter().filter(|m| m.n > self.shown)
+    }
+
+    /// The next message waits for the last: its agent hasn't started on it, or is gone.
+    fn busy(&self, d: &Daemon, s: &Session) -> bool {
+        self.typing || self.handed.as_ref().is_some_and(|h| !h.alive() || !taken(d, s, h))
+    }
+}
+
+/// Change `s`'s queue, kept.
+fn edit_queue(d: &Daemon, s: &Session, change: impl FnOnce(&mut Queue)) {
+    let mut queues = d.queues.lock().unwrap();
+    change(queues.entry(s.id.clone()).or_default());
+    save_queues(&d.home, &queues);
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() as u64)
+}
+
+/// How long one that may not have arrived is listed, for the bot to see: it takes a few seconds to
+/// find a dinod that has just taken over.
+const LISTED: u64 = 6000;
 
 /// The agent has started on what was typed in at `h`: a turn began since (its hooks or its record
 /// say so, however short it was), it called its model, or it wrote something.
 fn taken(d: &Daemon, s: &Session, h: &Handed) -> bool {
     let st = d.proxy.stats.session(&s.id);
-    st.turns > h.turns || st.in_flight > 0 || st.requests > h.requests || s.last_output.lock().unwrap().is_some_and(|t| t > h.at)
+    st.turns > h.turns || st.in_flight > 0 || st.requests > h.requests || s.last_output.lock().unwrap().is_some_and(|t| (t.elapsed().as_millis() as u64) < now_ms().saturating_sub(h.at))
 }
 
 /// A message from the user to session `id`: typed in now when it's ready for one (`None`), else
@@ -357,7 +414,7 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
     let mut queues = d.queues.lock().unwrap();
     let q = queues.entry(s.id.clone()).or_default();
     let mut why = match q.items.len() {
-        0 if q.typing || q.handed.as_ref().is_some_and(|h| !taken(d, &s, h)) => Some(format!("{} hasn't started on the last message yet", called(&s))),
+        0 if q.busy(d, &s) => Some(format!("{} hasn't started on the last message yet", called(&s))),
         0 => not_ready(d, &s).map(|n| match n {
             NotReady::Busy(why) => why,
             NotReady::Draft => format!("there's unsent text in {}'s input at the Mac; it goes once something is sent there (Enter)", called(&s)),
@@ -365,10 +422,7 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
         1 => Some("a message before it waits too".to_string()),
         n => Some(format!("{n} messages before it wait too")),
     };
-    let n = q.last.max(q.sent) + 1;
-    q.last = n;
-    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() as u64);
-    let queued = ipc::Queued { n, text: text.to_string(), from, at };
+    let queued = q.numbered(text, from);
     if why.is_none() {
         q.typing = true;
         drop(queues);
@@ -378,7 +432,10 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
         }
         queues = d.queues.lock().unwrap();
     }
-    queues.entry(s.id.clone()).or_default().items.push_back(queued.clone());
+    // Before any that came while it was tried.
+    let q = queues.entry(s.id.clone()).or_default();
+    let at = q.items.iter().take_while(|m| m.n < queued.n).count();
+    q.items.insert(at, queued.clone());
     save_queues(&d.home, &queues);
     Ok(why.map(|why| (queued, why)))
 }
@@ -387,7 +444,8 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
 /// before. Dropped when the session ends or is gone; kept while its conversation runs elsewhere, or
 /// its agent is started again.
 pub(crate) fn deliver(d: &Daemon) {
-    let waiting: Vec<String> = d.queues.lock().unwrap().iter().filter(|(_, q)| !q.items.is_empty() || q.handed.is_some()).map(|(id, _)| id.clone()).collect();
+    let _giving = super::handover::GIVING.read().unwrap();
+    let waiting: Vec<String> = d.queues.lock().unwrap().iter().filter(|(_, q)| !q.items.is_empty() || q.handed.is_some() || q.untold().next().is_some()).map(|(id, _)| id.clone()).collect();
     waiting.iter().for_each(|id| next(d, id));
 }
 
@@ -399,17 +457,33 @@ fn next(d: &Daemon, id: &str) {
     drop(looking);
     let mut queues = d.queues.lock().unwrap();
     let Some(q) = queues.get_mut(id).filter(|q| !q.typing) else { return };
-    if let Some(h) = q.handed.take_if(|h| lost(h)) {
-        // For the one that comes back, or to be told of.
-        if h.m.n > 0 {
-            q.sent = q.sent.min(h.m.n - 1);
-            q.owed.pop_if(|_| h.m.from.is_some() && is_receiver(d, id));
-        }
-        q.items.push_front(h.m);
-        save_queues(&d.home, &queues);
-        return;
+    let listed = q.untold().next().cloned();
+    if let Some(m) = listed.filter(|m| m.from.is_none() || (now_ms() > m.at + LISTED && super::whatsapp::listens())) {
+        q.shown = m.n;
+        return save_queues(&d.home, &queues);
     }
-    q.handed.take_if(|h| h.at.elapsed() > WRITTEN && s.as_ref().is_none_or(|s| taken(d, s, h)));
+    if let Some(h) = &q.handed {
+        // Asked before its conversation is read, which it then no longer writes.
+        let alive = h.alive();
+        let arrived = h.arrived();
+        let rests = || now_ms() > h.at + 1000 && s.as_ref().is_some_and(|s| taken(d, s, h) && (h.file.is_none() || idle(d, s)));
+        // Dead before it's seen in there, it may have arrived or not: what an agent keeps of a message
+        // isn't always its words, nor at once. So it's told of, and never given again.
+        if !alive && !arrived && h.m.n > 0 {
+            let m = ipc::Queued { at: now_ms(), given: true, ..h.m.clone() };
+            q.handed = None;
+            q.owed.pop_if(|_| m.from.is_some() && is_receiver(d, id));
+            q.doubtful.push(m);
+            q.doubtful.drain(..q.doubtful.len().saturating_sub(10));
+            save_queues(&d.home, &queues);
+            return super::bump(d);
+        }
+        if !alive || arrived || rests() {
+            q.handed = None;
+            save_queues(&d.home, &queues);
+            return;
+        }
+    }
     let Some(m) = q.items.front().cloned() else { return };
     let Some(s) = s.filter(|_| there) else {
         // Its agent is gone: said here, and on WhatsApp by the bot, which goes by what it saw queued.
@@ -427,7 +501,7 @@ fn next(d: &Daemon, id: &str) {
     };
     // One that didn't read the last try isn't asked again at once; another in its place is.
     let deaf = q.deaf.is_some_and(|(pid, at)| pid == s.agent_pid() && at.elapsed() < DEAF);
-    if deaf || s.agent_pid().is_none() || s.pane.is_exited() || q.handed.as_ref().is_some_and(|h| !taken(d, &s, h)) {
+    if deaf || s.agent_pid().is_none() || s.pane.is_exited() || q.busy(d, &s) {
         return;
     }
     // Told to go on, but the user has typed to it since it's back: what it does now is theirs.
@@ -439,28 +513,15 @@ fn next(d: &Daemon, id: &str) {
     if not_ready(d, &s).is_some() {
         return;
     }
-    // dino's own goes at most once: off the list first, whatever becomes of dinod meanwhile.
-    let own = m.n == 0;
     q.typing = true;
-    if own {
-        q.items.pop_front();
-        save_queues(&d.home, &queues);
-    }
     drop(queues);
-    let went = hand(d, &s, m.clone()).is_ok();
-    let mut queues = d.queues.lock().unwrap();
-    let q = queues.entry(id.into()).or_default();
-    match (own, went) {
-        (true, true) => {
-            if let Some((why, _)) = s.came_back.lock().unwrap().as_mut() {
-                *why += " and told to go on";
-            }
-        }
-        (true, false) => q.items.push_front(m),
-        (false, true) => q.items.retain(|x| x.n != m.n),
-        (false, false) => {}
+    let own = m.n == 0;
+    if hand(d, &s, m).is_ok()
+        && own
+        && let Some((why, _)) = s.came_back.lock().unwrap().as_mut()
+    {
+        *why += " and told to go on";
     }
-    save_queues(&d.home, &queues);
 }
 
 /// What's owed of session `s`'s answers (see `hand`): none once it isn't the receiver, nor from a

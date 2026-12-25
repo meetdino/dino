@@ -512,8 +512,8 @@ impl Bot {
             let s = sessions.iter().find(|s| &s.id == id);
             let dropped = self.cancelled.get(id).copied().unwrap_or(0);
             for q in waiting.iter().filter(|q| !s.is_some_and(|s| s.queued.iter().any(|o| o.n == q.n))) {
-                let sent = s.is_some_and(|s| s.queued_sent >= q.n);
-                if !sent && q.n <= dropped {
+                let sent = !q.given && s.is_some_and(|s| s.queued_sent >= q.n);
+                if !sent && !q.given && q.n <= dropped {
                     continue;
                 }
                 let mine = self.receiver.as_deref() == Some(id.as_str());
@@ -529,6 +529,7 @@ impl Bot {
                     _ => continue,
                 };
                 let text = match s {
+                    _ if q.given => format!("{}: {name}'s agent was killed as it got it. dino doesn't send it again.\n\n{}", q.doubt(), q.text),
                     Some(s) if s.queued_sent >= q.n => format!("Sent to {name} now ({}): {}", waited(now_ms, q.at), snippet(&q.text)),
                     // Whole, to be sent again.
                     Some(s) => format!("Not sent, {name}'s agent being gone: it {}.\n\n{}", s.came_back.as_deref().unwrap_or("ended"), q.text),
@@ -1618,7 +1619,7 @@ mod tests {
             }
             self.last += 1;
             let n = self.last;
-            let q = Queued { n, text: text.into(), from: Some(from.into()), at: (NOW_MS - 3 * 60_000) as u64 };
+            let q = Queued { n, text: text.into(), from: Some(from.into()), at: (NOW_MS - 3 * 60_000) as u64, given: false };
             s.queued.push(q.clone());
             Ok(Some((q, format!("{} is working", s.name))))
         }
@@ -1925,7 +1926,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        fake.sessions[1].queued = vec![Queued { n: 1, text: "x".into(), from: None, at: 0 }];
+        fake.sessions[1].queued = vec![Queued { n: 1, text: "x".into(), from: None, at: 0, given: false }];
         fake.sessions[0].unsent = true;
         let mut bot = Bot::default();
         assert_eq!(
@@ -2000,6 +2001,26 @@ mod tests {
         fake.sessions[0].queued.clear();
         let told = state(&mut bot, &mut fake, t0);
         assert!(matches!(told.as_slice(), [Out::To(n, t)] if n == ME && t.starts_with("Not sent, shell-1's agent being gone: it was killed by signal 9") && t.ends_with(&long)), "{told:?}");
+        assert!(state(&mut bot, &mut fake, t0).is_empty(), "once");
+    }
+
+    /// One given as its agent was killed, that may have got there or not: whoever sent it hears that
+    /// once, whole, not that it was sent; /cancel, which drops what waits, doesn't keep it from them.
+    #[test]
+    fn a_message_that_may_not_have_arrived_is_told() {
+        let mut fake = Fake { sessions: vec![session("1", "api", "claude", Some("done"))], ..Default::default() };
+        let mut bot = Bot::default();
+        let t0 = Instant::now();
+        let given = |n: u64, text: &str| Queued { n, text: text.into(), from: Some(ME.into()), at: 0, given: true };
+        fake.sessions[0].queued = vec![given(4, "run the tests"), given(5, "!make")];
+        fake.sessions[0].queued_sent = 5;
+        fake.last = 5;
+        assert!(state(&mut bot, &mut fake, t0).is_empty());
+        bot.cancelled.insert("1".into(), 5);
+        fake.sessions[0].queued.clear();
+        let told = state(&mut bot, &mut fake, t0);
+        let say = |what: &str, text: &str| Out::To(ME.into(), format!("{what}: api's agent was killed as it got it. dino doesn't send it again.\n\n{text}"));
+        assert_eq!(told, [say("This may not have arrived", "run the tests"), say("This may not have run to its end", "!make")]);
         assert!(state(&mut bot, &mut fake, t0).is_empty(), "once");
     }
 
@@ -2137,7 +2158,7 @@ mod tests {
     fn an_answer_cut_off_isnt_over_until_its_gone_on_with() {
         let mut s = session("1", "claude", "claude", Some("done"));
         assert!(over(&s));
-        s.queued = vec![Queued { n: 0, text: "From dino: this agent was killed".into(), from: Some(ME.into()), at: 0 }];
+        s.queued = vec![Queued { n: 0, text: "From dino: this agent was killed".into(), from: Some(ME.into()), at: 0, given: false }];
         assert!(!over(&s));
         s.queued[0].n = 1;
         assert!(over(&s), "one of the user's waits for it to be");
@@ -2203,7 +2224,7 @@ mod tests {
         fake.turn();
         fake.sessions[0].activity = Some("working".into());
         fake.last = 1;
-        fake.sessions[0].queued = vec![Queued { n: 1, text: "Q1".into(), from: Some(OTHER.into()), at: (NOW_MS - 1000) as u64 }];
+        fake.sessions[0].queued = vec![Queued { n: 1, text: "Q1".into(), from: Some(OTHER.into()), at: (NOW_MS - 1000) as u64, given: false }];
         let mut bot = Bot::default();
         assert!(state(&mut bot, &mut fake, t0).is_empty());
         fake.answer = "answer Q0".into();
@@ -2579,7 +2600,7 @@ mod tests {
         assert!(from(&mut bot, &mut fake, ME, "look into it", NOW_MS).is_empty());
         fake.turn();
         // Killed, and about to be told to go on.
-        fake.sessions[0].queued = vec![Queued { n: 0, text: "From dino: this agent was killed".into(), from: Some(ME.into()), at: 0 }];
+        fake.sessions[0].queued = vec![Queued { n: 0, text: "From dino: this agent was killed".into(), from: Some(ME.into()), at: 0, given: false }];
         assert!(state(&mut bot, &mut fake, t0).is_empty());
         assert!(tick(&mut bot, &mut fake, t0 + GIVE_UP * 2).is_empty());
         assert_eq!(fake.sessions[0].asked.len(), 1, "owed still");

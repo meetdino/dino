@@ -879,6 +879,12 @@ pub(crate) fn check_trust(l: &LauncherInfo, dir: &Path, worktree: bool) -> anyho
     Ok(())
 }
 
+/// Type `text` into `s`'s agent and submit it, whole though dinod be handing over.
+fn give(s: &crate::Session, text: &str) -> anyhow::Result<()> {
+    let _giving = crate::handover::GIVING.read().unwrap();
+    send_input(s, text, true)
+}
+
 /// Type `text` into a new session once it waits for it: a shell's command, once the shell has drawn
 /// its prompt and gone quiet; the first message of an agent that takes none on its command line,
 /// once it reads keys (see `Pane::reads_keys`: starting up, it can go quiet for a while, and what's
@@ -917,7 +923,7 @@ pub(crate) fn type_when_ready(d: &Daemon, id: &str, text: &str) {
         }
         if shell {
             type_line(&s, &text);
-        } else if let Err(e) = send_input(&s, &text, true) {
+        } else if let Err(e) = give(&s, &text) {
             eprintln!("{} dinod: session {}: its first message: {e}", crate::stamp(), s.id);
         }
     });
@@ -1002,7 +1008,7 @@ fn follow(d: &Daemon) {
                 Some(s) if s.agent_now() == "shell" && !crate::killed::comes_back(d, &s) => finish(d, &t, &run_id, false, Some("the agent it continues has quit; Resume it first".into())),
                 Some(s) if !s.pane.is_exited() && s.agent_pid().is_some() && idle(d, &s) && s.last_write.lock().unwrap().is_some_and(|w| w.elapsed() > Duration::from_secs(2)) => {
                     // Its agent has just gone: seen at the next look, as above.
-                    if send_input(&s, &prompt, true).is_err() {
+                    if give(&s, &prompt).is_err() {
                         continue;
                     }
                     let mut live = d.schedule.live.lock().unwrap();
