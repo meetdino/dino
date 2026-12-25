@@ -296,16 +296,16 @@ struct ComputerUseOptions: View {
 
     private var permissionsText: String {
         guard let info, let ax = info.accessibility, let sr = info.screen_recording else {
-            return "open-computer-use needs its own Accessibility and Screen Recording permissions, separate from dino's. Check opens its setup if any are missing."
+            return "open-computer-use needs Accessibility and Screen Recording of its own."
         }
-        if ax, sr { return "open-computer-use has Accessibility and Screen Recording permissions." }
+        if ax, sr { return "Accessibility and Screen Recording are allowed." }
         let missing = [ax ? nil : "Accessibility", sr ? nil : "Screen Recording"].compactMap { $0 }.joined(separator: " and ")
-        return "open-computer-use still needs \(missing) permission. Follow its setup window, then click Check Again."
+        return "Still needs \(missing)."
     }
 
     @ViewBuilder private func agentRow(_ a: ComputerUseAgent) -> some View {
         if a.theirs == true {
-            LabeledContent(a.name) { Text("Already set up with your own open-computer-use. dino leaves it as is.").font(.caption).foregroundStyle(.secondary) }
+            LabeledContent(a.name) { Text("Uses your own open-computer-use.").font(.caption).foregroundStyle(.secondary) }
         } else {
             Toggle(isOn: Binding(get: { a.on }, set: { on in
                 act(a.id, ["type": "computer_use_agent", "agent": a.id, "on": on])

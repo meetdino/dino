@@ -26,9 +26,9 @@ enum Permission: String, CaseIterable, Identifiable {
     /// What it's for, in a terminal.
     var use: String {
         switch self {
-        case .screenRecording: "Screenshots (screencapture) and agents' computer use seeing your screen"
-        case .accessibility: "Agents' computer use clicking and typing in your apps"
-        case .fullDiskAccess: "Reading Mail, Messages, Safari and other folders macOS protects"
+        case .screenRecording: "Screenshots, and agents seeing your screen"
+        case .accessibility: "Agents clicking and typing in your apps"
+        case .fullDiskAccess: "Mail, Messages, Safari and other protected folders"
         }
     }
 
@@ -179,7 +179,7 @@ struct PermissionsSection: View {
         if let remote = DinoEnvironment.remote {
             // What runs in the terminals has that Mac's permissions, given there.
             Section {
-                Text("Programs in dino's terminals run on \(remote.host) and have the permissions dino has there. Set them on that Mac: dino → Settings → Permissions.")
+                Text("Set these in dino on \(remote.host).")
                     .foregroundStyle(.secondary)
                     .settingAnchor("permissions")
             }
@@ -195,9 +195,9 @@ struct PermissionsSection: View {
             }
         } footer: {
             if let other = permissions.dinodApp {
-                Footnote("Programs and agents in dino's terminals use the permissions of the app running dinod, not their own. Here that's \(other), not \(Permissions.appName), so they need allowing for \(other) too.")
+                Footnote("Here dino's terminals run under \(other), so allow these for \(other) too.")
             } else {
-                Footnote("Programs and agents in dino's terminals use the permissions you give \(Permissions.appName) here, not their own. Allowed, they apply to what starts next; a program that already asked may need starting again.")
+                Footnote("Everything in dino's terminals uses these. A program that already asked may need starting again.")
             }
         }
         .onAppear { permissions.refresh() }

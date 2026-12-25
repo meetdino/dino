@@ -225,7 +225,7 @@ struct ProvidersPane: View {
             } header: {
                 Text("Providers")
             } footer: {
-                Footnote("Connect signs you in to OpenRouter in your browser and creates a key in your account (see openrouter.ai/keys). The key stays on this Mac. Sign in with ChatGPT lets your agents use your ChatGPT plan, up to the weekly cap you set for dino in ChatGPT. Nothing is billed beyond that cap. Model servers running on this Mac are found automatically. Their models are in Models.")
+                Footnote("Your OpenRouter key stays on this Mac. ChatGPT use stops at the weekly cap you set in ChatGPT.")
             }
             CodingPlans(store: store, editing: $editingPlan)
                 .settingAnchor("coding-plans")
@@ -499,7 +499,7 @@ private struct CodingPlans: View {
             } header: {
                 Text("Coding Plans")
             } footer: {
-                Footnote("Add a plan's key, and any agent that speaks an API the plan supports can use it: Claude Code with Anthropic's API, Codex with the Responses API. Keys stay on this Mac and never sync. When you reach the plan's limit, the agent shows the plan's message and dino says so. dino never switches you to other billing. Claude subscriptions work only with Claude Code, so they can't be added here.")
+                Footnote("Keys stay on this Mac. Claude subscriptions work only with Claude Code, so they can't be added here.")
             }
         }
     }

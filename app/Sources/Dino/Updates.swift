@@ -936,7 +936,7 @@ struct UpdatesSection: View {
             }
         } footer: {
             Footnote(updates.available
-                ? "dino checks once a day. Updates include the dino command-line tool. Where the new version can take your sessions over, they keep running; otherwise installing restarts them: agents resume their conversations, and shells start fresh. If anything is working, dino asks first."
+                ? "Installing can restart your sessions. If anything is working, dino asks first."
                 : "This build isn't a release, so it doesn't update itself.")
         }
         .alert("Restart dino's background service?", isPresented: $confirming) {

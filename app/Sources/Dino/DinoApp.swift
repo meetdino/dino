@@ -878,7 +878,6 @@ struct EmptyState: View {
     var body: some View {
         VStack(spacing: 18) {
             DinoMark(size: 34)
-            Text(DinoEnvironment.remote.map { "Every agent on \($0.host)" } ?? "One place for every agent on your Mac").foregroundStyle(.secondary)
             if let error = model.error {
                 Text(error).foregroundStyle(SessionStatus.exited.color).font(.callout)
             }
@@ -899,7 +898,6 @@ struct EmptyState: View {
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)
                 .tint(Brand.green)
-                Text("or start a new one").font(.caption).foregroundStyle(.tertiary)
             }
             if !model.daemonDown, !model.connectingRemote {
                 Button { model.startSession() } label: {

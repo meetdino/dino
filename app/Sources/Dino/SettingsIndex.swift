@@ -96,37 +96,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         }
     }
 
-    /// What the page is for, under its title.
-    var summary: String {
-        switch self {
-        case .account: "Sync your settings across your Macs."
-        case .general: "How dino starts, quits and closes, and where its files are."
-        case .appearance: "How dino and its terminals look."
-        case .notifications: "When dino tells you an agent needs you."
-        case .updates: "Keeping dino and its background service up to date."
-        case .shell: "What dino's shells tell it, and agents you start in them."
-        case .ai: "Plain English at a shell prompt: ⌘I for a command, ⌘⏎ for an agent."
-        case .quick: "A terminal that drops down from the top of the screen in any app."
-        case .tmux: "Your agents as tmux windows, and new tabs in tmux."
-        case .agents: "Every agent dino knows, which ones you use, and the one ⌘N starts."
-        case .defaults: "What each agent's new sessions start with."
-        case .limits: "How much a session may use, and where an agent goes at its limit."
-        case .claude: "Your Claude accounts, and the one Claude Code uses. When one reaches its usage limit, Claude Code goes on with the next."
-        case .computer: "Agents using your Mac's apps, and how dino shows it."
-        case .providers: "Where models come from besides the agents' own accounts."
-        case .models: "Every model your providers serve, and the agents it works in."
-        case .keys: "Provider keys, kept on this Mac only."
-        case .git: "Branch names, and what happens when a pull request closes."
-        case .worktrees: "Where dino's worktrees go, trust, and the ones on disk."
-        case .repos: "Variables for each repo's sessions, and a build cache shared by worktrees."
-        case .ssh: "Machines to start sessions on over SSH."
-        case .power: "Keeping your Mac awake for agents and automations."
-        case .permissions: "macOS permissions for programs in dino's terminals."
-        case .experimental: "Features still being tested. Each is off until you turn it on."
-        case .managed: "Settings your organization sets for you."
-        }
-    }
-
     /// Open Settings at this page next time it shows.
     func select() {
         UserDefaults.standard.set(rawValue, forKey: SettingsPane.storageKey)

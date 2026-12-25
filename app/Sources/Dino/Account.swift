@@ -304,7 +304,7 @@ private struct Ready: View {
                 Button("Sync Now") { sync.act("now") }
             }
         } footer: {
-            Footnote("Settings sync is on. Settings you change from their defaults sync to your other Macs. API keys and tokens, sessions, terminal content and your agents' sign-ins never leave this Mac.")
+            Footnote("API keys, sessions and your agents' sign-ins never leave this Mac.")
         }
         Section {
             if (status?.snapshots ?? 0) > 0 {
