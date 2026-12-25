@@ -107,15 +107,28 @@ fn answer(conn: TcpStream) -> std::io::Result<()> {
     let usage = json!({"input_tokens": 100, "output_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0});
     let model = req["model"].as_str().unwrap_or("claude-lab").to_string();
     let ask = json!({"questions": [{"question": "Which one?", "header": "Pick", "multiSelect": false, "options": [{"label": "Red", "description": "r"}, {"label": "Blue", "description": "b"}]}]});
+    let calling = msgs.first().is_some_and(|m| text_of(&m["content"]).contains("KEEP CALLING"));
+    let results = msgs.iter().filter(|m| ends_on_a_result(&text_of(&m["content"]))).count();
     let (block, stop) = match sleep {
         _ if !side && words == "ASK" => (json!({"type": "tool_use", "id": uid("toolu"), "name": "AskUserQuestion", "input": ask}), "tool_use"),
         _ if !side && words == "BACKGROUND AGENT" => (
             json!({"type": "tool_use", "id": uid("toolu"), "name": "Agent", "input": {"description": "lab agent", "prompt": "THINK 8", "subagent_type": "general-purpose", "run_in_background": true}}),
             "tool_use",
         ),
-        _ if !side && words == "BACKGROUND COMMAND" => {
-            (json!({"type": "tool_use", "id": uid("toolu"), "name": "Bash", "input": {"command": "sleep 8", "description": "lab", "run_in_background": true}}), "tool_use")
+        // Subagents in the background: one always at its model, one on a long command.
+        _ if !side && matches!(words.as_str(), "CALLING AGENT" | "SLEEPING AGENT") => {
+            let prompt = if words == "CALLING AGENT" { "KEEP CALLING" } else { "SLEEP 45" };
+            let input = json!({"description": words, "prompt": prompt, "subagent_type": "general-purpose", "run_in_background": true});
+            (json!({"type": "tool_use", "id": uid("toolu"), "name": "Agent", "input": input}), "tool_use")
         }
+        _ if calling && results < 25 => {
+            std::thread::sleep(Duration::from_millis(1500));
+            (json!({"type": "tool_use", "id": uid("toolu"), "name": "Bash", "input": {"command": "true", "description": "lab"}}), "tool_use")
+        }
+        _ if !side && matches!(words.as_str(), "BACKGROUND COMMAND" | "LONG COMMAND LINE") => (
+            json!({"type": "tool_use", "id": uid("toolu"), "name": "Bash", "input": {"command": format!("sleep {}", if words.ends_with("COMMAND") { 8 } else { 40 }), "description": "lab", "run_in_background": true}}),
+            "tool_use",
+        ),
         Some(secs) => (json!({"type": "tool_use", "id": uid("toolu"), "name": "Bash", "input": {"command": format!("sleep {secs}"), "description": "lab sleep"}}), "tool_use"),
         None if ends_on_a_result(&last) => (json!({"type": "text", "text": "tool done"}), "end_turn"),
         None if side => (json!({"type": "text", "text": "lab conversation"}), "end_turn"),
@@ -232,6 +245,7 @@ in_both_shells! {
     an_agent_never_comes_back_without_the_users_own_settings
     a_message_whose_agent_dies_before_its_return_isnt_lost
     an_old_long_conversation_comes_back_in_full
+    a_message_goes_in_while_subagents_work
 }
 
 /// One at a time: each runs several Claudes, and measures what they do in seconds.
@@ -2392,4 +2406,34 @@ fn an_old_long_conversation_comes_back_in_full() {
             lab.ask(json!({"type": "kill", "id": id}));
         }
     }
+}
+
+/// A message goes in once the agent's own turn is over, whatever its subagents and background commands
+/// still do: always at their model, or on a long command with a line that never stops moving.
+fn a_message_goes_in_while_subagents_work() {
+    let Some(lab) = Lab::if_installed("subagents") else { return };
+    std::thread::scope(|all| {
+        for (n, doing) in [["CALLING AGENT", "CALLING AGENT"], ["LONG COMMAND LINE", "SLEEPING AGENT"]].into_iter().cycle().take(4).enumerate() {
+            let lab = &lab;
+            all.spawn(move || {
+                let mode = "acceptEdits";
+                let id = if n < 2 { lab.shell_with(&format!("claude --permission-mode {mode}")) } else { lab.new_session("claude", &["--permission-mode", mode]) };
+                lab.turn(&id, "one");
+                let (c, _) = lab.idle_on(&id);
+                let state = || lab.session(&id)["activity"].as_str().unwrap_or_default().to_string();
+                for what in doing {
+                    lab.send(&id, what);
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                wait(20, "it waiting on them", || ["waiting:2 agents", "waiting:1 agent, 1 command"].contains(&state().as_str()).then_some(()));
+                for text in ["first", "second"] {
+                    let r = lab.ask(json!({"type": "user_message", "id": id, "text": text, "from": "lab"}));
+                    let given = within(8, || lab.pong(&id).filter(|(_, w)| w == text));
+                    assert!(given.is_some(), "{doing:?}, {text}: {r} {}\n{}", lab.session(&id), lab.screen(&id));
+                    assert!(state().starts_with("waiting:"), "they go on: {}", state());
+                }
+                assert_eq!(lab.prompts(&c).iter().filter(|p| ["first", "second"].contains(&p.as_str())).count(), 2);
+            });
+        }
+    });
 }

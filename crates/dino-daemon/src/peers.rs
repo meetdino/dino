@@ -268,7 +268,9 @@ const OWED_KEPT: usize = 50;
 #[derive(Clone, Serialize, Deserialize)]
 struct Handed {
     m: ipc::Queued,
-    /// The agent's process, and when that started.
+    /// The agent, its process, and when that started.
+    #[serde(default)]
+    agent: String,
     to: Option<(u32, u64)>,
     /// Its conversation's file, and where that ended.
     file: Option<PathBuf>,
@@ -321,7 +323,7 @@ fn hand(d: &Daemon, s: &Session, m: ipc::Queued) -> anyhow::Result<()> {
     let st = d.proxy.stats.session(&s.id);
     let pid = s.agent_pid();
     let to = pid.and_then(procinfo::process).map(|p| (p.pid, p.started_us));
-    edit_queue(d, s, |q| q.handed = Some(Handed { m: m.clone(), to, file, from: at, at: now_ms(), requests: st.requests, turns: st.turns }));
+    edit_queue(d, s, |q| q.handed = Some(Handed { m: m.clone(), agent: s.agent_now(), to, file, from: at, at: now_ms(), requests: st.requests, turns: st.turns }));
     let went = send_input(s, &m.text, true);
     let mut queues = d.queues.lock().unwrap();
     let q = queues.entry(s.id.clone()).or_default();
@@ -361,11 +363,13 @@ impl Handed {
         self.to.is_some_and(|(pid, started)| procinfo::alive(pid, started))
     }
 
-    /// Its conversation has something new of the user's: this, however the agent wrote it down.
+    /// Its conversation has something new of the user's: this, however the agent wrote it down. Not
+    /// what a tool or a subagent reported.
     fn arrived(&self) -> bool {
         let mut new = String::new();
-        let read = self.file.as_ref().and_then(|f| std::fs::File::open(f).ok()).is_some_and(|mut f| f.seek(io::SeekFrom::Start(self.from)).is_ok() && f.read_to_string(&mut new).is_ok());
-        read && new.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|v| v["type"] == "user" || v["payload"]["type"] == "user_message")
+        let Some(f) = &self.file else { return false };
+        let read = std::fs::File::open(f).is_ok_and(|mut f| f.seek(io::SeekFrom::Start(self.from)).is_ok() && f.read_to_string(&mut new).is_ok());
+        read && dino_core::agent::agent(&self.agent).is_some_and(|a| a.turns(&new, f, self.from).iter().any(|t| t.role == "user"))
     }
 }
 
@@ -402,9 +406,13 @@ fn now_ms() -> u64 {
 /// find a dinod that has just taken over.
 const LISTED: u64 = 6000;
 
-/// The agent has started on what was typed in at `h`: a turn began since (its hooks or its record
-/// say so, however short it was), it called its model, or it wrote something.
+/// The agent has started on what was typed in at `h`: it's in its conversation, or, where dino can't
+/// read that, a turn began since (its hooks or its record say so, however short it was), it called its
+/// model, or it wrote something.
 fn taken(d: &Daemon, s: &Session, h: &Handed) -> bool {
+    if h.file.is_some() {
+        return h.arrived();
+    }
     let st = d.proxy.stats.session(&s.id);
     st.turns > h.turns || st.in_flight > 0 || st.requests > h.requests || s.last_output.lock().unwrap().is_some_and(|t| (t.elapsed().as_millis() as u64) < now_ms().saturating_sub(h.at))
 }
@@ -470,7 +478,7 @@ fn next(d: &Daemon, id: &str) {
         // Asked before its conversation is read, which it then no longer writes.
         let alive = h.alive();
         let arrived = h.arrived();
-        let rests = || now_ms() > h.at + 1000 && s.as_ref().is_some_and(|s| taken(d, s, h) && (h.file.is_none() || idle(d, s)));
+        let rests = || now_ms() > h.at + 1000 && s.as_ref().is_some_and(|s| if h.file.is_some() { idle(d, s) } else { taken(d, s, h) });
         // Dead before it's seen in there, it may have arrived or not: what an agent keeps of a message
         // isn't always its words, nor at once. So it's told of, and never given again.
         if !alive && !arrived && h.m.n > 0 {

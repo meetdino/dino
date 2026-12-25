@@ -137,6 +137,7 @@ pub struct SessionStats {
     /// Its turn began with dino telling it to go on (`GO_ON`).
     pub told: bool,
     pub requests: u64,
+    /// Model calls out now, but for its subagents' (Claude's say which are): those go on between turns.
     pub in_flight: u32,
     pub errors: u64,
     pub usage: Usage,
@@ -1432,10 +1433,11 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
     // A Claude account's refusal counts for the model it refused (see `Limited::model`).
     let scope: Option<String> = model.clone().filter(|_| provider == "anthropic");
     let spare = |s: &Signer| st.stats.limited_for(&key_of(s), scope.as_deref()).is_none();
+    let own = is_model_call && who.subagent.is_none();
     if is_model_call {
         st.stats.update(&session, |s| {
             s.requests += 1;
-            s.in_flight += 1;
+            s.in_flight += u32::from(own);
             s.last_request = Some(Instant::now());
             if let Some(m) = &model {
                 s.last_model = Some(m.clone());
@@ -1447,7 +1449,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
             }
         });
     }
-    let mut guard = is_model_call.then(|| InFlight { stats: st.stats.clone(), session: session.clone() });
+    let mut guard = own.then(|| InFlight { stats: st.stats.clone(), session: session.clone() });
 
     // What the session falls back to, if anything: only for the APIs that answer a turn, and not
     // for an agent that wanted the ChatGPT plan's stream put together.
@@ -2263,8 +2265,7 @@ fn on_hook(st: &AppState, session: &str, body: &[u8]) -> StatusCode {
         "Stop" | "StopFailure" => st.stats.tools_done(session),
         _ => {}
     }
-    // A subagent's own tool calls: the parent's turn may be over (background agents), and the
-    // subagent's model calls show as the session thinking anyway.
+    // A subagent's own tool calls: the parent's turn may be over (background agents).
     let from_subagent = v["agent_id"].is_string();
     let activity = match event {
         "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure" if from_subagent => None,
@@ -3000,7 +3001,11 @@ mod tests {
     #[test]
     fn a_call_says_whose_it_is_and_which_answer() {
         use std::io::{Read, Write};
-        let (up, _from_up) = stand_in(|_| {
+        let stats: Arc<Mutex<Option<Arc<Stats>>>> = Default::default();
+        let out_now: Arc<Mutex<Vec<u32>>> = Default::default();
+        let (seen, watched) = (out_now.clone(), stats.clone());
+        let (up, _from_up) = stand_in(move |_| {
+            seen.lock().unwrap().extend(watched.lock().unwrap().as_ref().map(|s| s.session("9").in_flight));
             let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01A\",\"model\":\"claude-haiku-5-5\",\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}\n\n\
                         event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n\
                         event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
@@ -3008,6 +3013,7 @@ mod tests {
         });
         let proxy = Proxy::start(HashMap::new()).unwrap();
         proxy.set_plans(HashMap::from([("a".to_string(), plan::Plan { name: "Plan A".into(), anthropic: Some(up.clone()), openai: None, key: "key-a".into() })]));
+        *stats.lock().unwrap() = Some(proxy.stats.clone());
         let here = format!("127.0.0.1:{}", proxy.port);
         let send = |headers: &str| {
             let path = proxy.base_url("9", "plan/a").strip_prefix(&format!("http://{here}")).unwrap().to_string() + "/v1/messages?beta=true";
@@ -3036,6 +3042,7 @@ mod tests {
         let s = proxy.stats.session("9");
         assert_eq!((s.usage.total_input(), s.usage.output), (309, 21));
         assert_eq!((s.subagent_usage.total_input(), s.subagent_usage.output), (103, 7), "one subagent call");
+        assert_eq!((out_now.lock().unwrap().clone(), s.in_flight), (vec![1, 0, 1], 0), "the session's own calls");
         // And the live rate: 21 tokens in a few ms, over its 10 s, once their second is over.
         let mut rate = 0;
         while rate < 2 && since.elapsed() < std::time::Duration::from_secs(5) {

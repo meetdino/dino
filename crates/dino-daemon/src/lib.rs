@@ -3222,14 +3222,14 @@ fn waiting_words(agents: usize, commands: usize) -> String {
     [n(agents, "agent"), n(commands, "command")].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
-/// Between turns: not working, not waiting on the user, and quiet, or its own record saying it rests
-/// (see `Agent::says`): an animation (Claude's seasonal snow on its welcome screen) never goes
-/// quiet, and would hold a message back for good.
+/// Between turns, whatever its subagents and background commands still do: not working, not waiting on
+/// the user, and quiet, or with a record of its own that says so (see `stats`): an animation (Claude's
+/// line on the agents it waits for, its seasonal snow) never goes quiet, and would hold a message back
+/// for good.
 fn idle(d: &Daemon, s: &Session) -> bool {
     let st = stats(d, s);
     let quiet = || s.last_output.lock().unwrap().is_none_or(|t| t.elapsed() > TURN_OVER_QUIET);
-    let rests = || says(s) == Some(Says::Rests);
-    !s.pane.is_exited() && st.in_flight == 0 && !matches!(st.activity, Some(Activity::Working | Activity::NeedsPermission(_))) && (quiet() || rests())
+    !s.pane.is_exited() && st.in_flight == 0 && !matches!(st.activity, Some(Activity::Working | Activity::NeedsPermission(_))) && (quiet() || says(s).is_some())
 }
 
 /// Idle, and not waiting on subagents or background commands its last turn left running.

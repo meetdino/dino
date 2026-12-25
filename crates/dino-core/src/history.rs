@@ -588,6 +588,9 @@ pub struct Turn {
     /// which turn it is, however the conversation has grown since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
+    /// The first of what it did because a subagent or background command reported, not a prompt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reported: bool,
 }
 
 /// Part of a conversation, oldest first. `start` is where it begins in the file: pass it as
@@ -632,7 +635,7 @@ pub(crate) fn is_subagent(path: &Path) -> bool {
 }
 
 pub(crate) fn turn(role: &str, text: impl Into<String>) -> Turn {
-    Turn { role: role.into(), text: text.into(), at: None }
+    Turn { role: role.into(), text: text.into(), at: None, reported: false }
 }
 
 /// Longer lines are tool results carrying images or files, never something shown.
@@ -652,6 +655,7 @@ pub(crate) fn claude_turns_at(jsonl: &str, subagent: Option<bool>, start: Option
     let mut out: Vec<Turn> = vec![];
     let mut tasked = subagent != Some(true);
     let mut offset = 0u64;
+    let mut reported = false;
     for raw in jsonl.split_inclusive('\n') {
         let (line, at) = (raw.trim_end_matches(['\n', '\r']), start.map(|s| s + offset));
         offset += raw.len() as u64;
@@ -664,8 +668,14 @@ pub(crate) fn claude_turns_at(jsonl: &str, subagent: Option<bool>, start: Option
             continue;
         }
         let content = &v["message"]["content"];
+        let put_in = &v["attachment"];
         match v["type"].as_str() {
+            // Typed while it worked, and taken in at its next step.
+            Some("attachment") if put_in["type"] == "queued_command" && put_in["commandMode"] == "prompt" => {
+                out.extend(put_in["prompt"].as_str().and_then(|p| claude_typed(put_in, p)).map(|t| turn("user", t)));
+            }
             Some("user") => {
+                reported |= v["origin"]["kind"] == "task-notification" && v["queueTranscriptOnly"] != true;
                 let blocks = content.as_array().into_iter().flatten().filter(|b| b["type"] == "text");
                 for text in content.as_str().into_iter().chain(blocks.filter_map(|b| b["text"].as_str())) {
                     let text = text.trim();
@@ -703,6 +713,7 @@ pub(crate) fn claude_turns_at(jsonl: &str, subagent: Option<bool>, start: Option
         }
         for t in &mut out[before..] {
             t.at = at;
+            t.reported = std::mem::take(&mut reported);
         }
     }
     out.retain(|t| !t.text.is_empty());
@@ -978,6 +989,29 @@ mod tests {
         assert_eq!(said(Some("human"), "look: <pasted_content id=\"a\">\none\n</pasted_content id=\"a\"> ok"), prompt("look: \none\n ok"));
         assert_eq!(said(Some("task-notification"), "<task-notification>done</task-notification>"), vec![]);
         assert_eq!(said(None, "<local-command-stdout>x</local-command-stdout>"), vec![]);
+        // Taken in mid-turn, as Claude Code 2.1.358 writes it down; and a subagent's report, which
+        // has it say more.
+        let put_in = |mode: &str, text: &str| {
+            serde_json::json!({"type": "attachment", "attachment": {"type": "queued_command", "commandMode": mode, "prompt": text, "origin": {"kind": if mode == "prompt" { "human" } else { mode }}}})
+                .to_string()
+        };
+        let answer = |t: &str| format!("\n{}\n", serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}}));
+        let report = "<task-notification>done</task-notification>";
+        let all = user(Some("human"), "go")
+            + &answer("on it")
+            + &put_in("prompt", "and this")
+            + "\n"
+            + &put_in("task-notification", report)
+            + &answer("both")
+            + &user(Some("task-notification"), report)
+            + &answer("one is done")
+            + &answer("so");
+        let got = claude_turns(&all, None);
+        assert_eq!(
+            got.iter().map(|t| (t.text.as_str(), t.reported)).collect::<Vec<_>>(),
+            [("go", false), ("on it", false), ("and this", false), ("both", false), ("one is done", true), ("so", false)]
+        );
+        assert_eq!(got[2].role, "user");
         let meta = claude_meta_in(&user(Some("human"), pasted));
         assert_eq!((meta.title.as_deref(), meta.hidden), (Some("yeah, a long one"), false));
         let last = serde_json::json!({ "type": "last-prompt", "lastPrompt": pasted }).to_string();

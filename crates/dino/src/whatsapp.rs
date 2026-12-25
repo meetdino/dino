@@ -853,10 +853,11 @@ impl Bot {
     }
 }
 
-/// Whether a session's turn is over: done or idle, nothing out to its model, and dino not about to
-/// have it go on with that turn (its own message, numbered 0).
+/// Whether a session's turn is over: done or idle, or waiting on its subagents, nothing out to its
+/// model, and dino not about to have it go on with that turn (its own message, numbered 0).
 fn over(s: &SessionInfo) -> bool {
-    matches!(Status::of(s), Status::Done | Status::Idle) && s.in_flight == 0 && s.queued.first().is_none_or(|q| q.n > 0)
+    let waits = s.activity.as_deref().is_some_and(|a| a.starts_with("waiting:"));
+    (waits || matches!(Status::of(s), Status::Done | Status::Idle)) && s.in_flight == 0 && s.queued.first().is_none_or(|q| q.n > 0)
 }
 
 /// A part of the receiver's answer not sent is tried again after each of these, then given up on.
@@ -1208,13 +1209,16 @@ impl Dinod {
 }
 
 /// The first prompt at or after byte `from` and the last of what was said to it, before the next
-/// prompt. Several text blocks of one message (one line of its file, one `at`) are one prompt.
+/// prompt, or before a subagent's report had it say more. Several text blocks of one message (one line of its file, one `at`) are one prompt.
 fn reply_in(turns: &[dino_core::history::Turn], from: u64) -> Option<Reply> {
     let k = turns.iter().position(|t| t.role == "user" && t.at.is_some_and(|at| at >= from))?;
     let at = turns[k].at?;
-    let to = turns[k..].iter().position(|t| t.role == "user" && t.at.is_some_and(|other| other != at)).map(|i| k + i);
+    let speaks = |t: &dino_core::history::Turn| t.role == "assistant" && !t.text.trim().is_empty();
+    let answered = turns[k..].iter().position(speaks);
+    let ends = |i: usize, t: &dino_core::history::Turn| t.role == "user" && t.at.is_some_and(|other| other != at) || t.reported && answered.is_some_and(|a| a < i);
+    let to = turns[k..].iter().enumerate().position(|(i, t)| ends(i, t)).map(|i| k + i);
     let said = &turns[k..to.unwrap_or(turns.len())];
-    let text = said.iter().rev().find(|t| t.role == "assistant" && !t.text.trim().is_empty()).map_or(String::new(), |t| t.text.trim().to_string());
+    let text = said.iter().rev().find(|t| speaks(t)).map_or(String::new(), |t| t.text.trim().to_string());
     Some(Reply { prompt: at, asked: turns[k].text.trim().to_string(), text, next: to.is_some() })
 }
 
@@ -2162,6 +2166,10 @@ mod tests {
         assert!(!over(&s));
         s.queued[0].n = 1;
         assert!(over(&s), "one of the user's waits for it to be");
+        s.activity = Some("waiting:2 agents".into());
+        assert!(over(&s), "its own turn, not its subagents'");
+        s.in_flight = 1;
+        assert!(!over(&s));
     }
 
     /// A Claude typed into a shell that asked and was quit: the shell isn't waiting on anyone.
@@ -2617,12 +2625,17 @@ mod tests {
     /// The prompt at or after a place, its blocks one prompt, and what was said to it.
     #[test]
     fn one_message_in_several_blocks_is_one_prompt() {
-        let t = |role: &str, text: &str, at: u64| dino_core::history::Turn { role: role.into(), text: text.into(), at: Some(at) };
+        let t = |role: &str, text: &str, at: u64| dino_core::history::Turn { role: role.into(), text: text.into(), at: Some(at), reported: false };
         let turns = [t("user", "look at this", 10), t("user", "and this", 10), t("assistant", "looked", 20), t("user", "next", 30)];
         assert_eq!(reply_in(&turns, 0), Some(Reply { prompt: 10, asked: "look at this".into(), text: "looked".into(), next: true }));
         assert_eq!(reply_in(&turns, 10).map(|r| r.prompt), Some(10));
         assert_eq!(reply_in(&turns, 11).map(|r| (r.prompt, r.next)), Some((30, false)));
         assert_eq!(reply_in(&turns, 31), None);
+        // What it says once its subagents report isn't said to that, unless it's all it says.
+        let on = |text: &str, at: u64| dino_core::history::Turn { reported: true, ..t("assistant", text, at) };
+        let looks = [t("user", "look at this", 10), t("assistant", "two agents are on it", 20), on("one is done", 30)];
+        assert_eq!(reply_in(&looks, 0).map(|r| (r.text, r.next)), Some(("two agents are on it".into(), true)));
+        assert_eq!(reply_in(&[looks[0].clone(), looks[2].clone()], 0).map(|r| (r.text, r.next)), Some(("one is done".into(), false)));
     }
 
     /// /mute outlives the bot: one started again (an update, a restart) is still muted, until
