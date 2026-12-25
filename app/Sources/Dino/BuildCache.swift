@@ -100,7 +100,6 @@ struct BuildCacheSection: View {
                         }
                     } label: {
                         Text("sccache isn't installed")
-                        Text("The cache starts working once you install it.")
                     }
                 } else if let info {
                     if let why = info.unused {
@@ -134,7 +133,7 @@ struct BuildCacheSection: View {
         } header: {
             Text("Build Cache")
         } footer: {
-            Footnote("Rust builds in your sessions and shells share one cache, so a new worktree compiles only what no other worktree has compiled yet. Each worktree still has its own target folder. If the cache is missing, broken or full, builds still work without it. A compiler wrapper that you or the repo set up takes priority. Turning the cache on applies to new sessions; turning it off applies right away.")
+            Footnote("A new worktree compiles only what no other has yet.")
         }
         .task(id: current) {
             // Hits come in as sessions build; asking sccache is a quick local call.

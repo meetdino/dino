@@ -35,7 +35,7 @@ struct WorktreesPane: View {
                 .orgLocked("worktrees.location")
                 .settingAnchor("worktree-location")
             } footer: {
-                Footnote("A relative location is created inside each repo and kept out of git status. An absolute location gets one folder per repo. Changes apply to new worktrees.")
+                Footnote("A relative location is created inside each repo.")
             }
             Section {
                 Toggle(isOn: Binding(
@@ -43,7 +43,7 @@ struct WorktreesPane: View {
                     set: { on in store.update { $0.policies.worktree_trust = on } }
                 )) {
                     Text("Trust worktrees when the repo is trusted")
-                    Text("Claude Code asks whether to trust every new folder. It takes a worktree's trust from its repo, but not a trusted folder inside the repo: dino marks that same folder trusted in each worktree it makes, and removes the mark when the worktree is removed. Codex handles this itself.")
+                    Text("Otherwise Claude Code can ask again in each new worktree.")
                 }
                 .orgLocked("policies.worktree_trust")
                 .settingAnchor("worktree-trust")
@@ -105,7 +105,7 @@ struct GitPane: View {
                 .orgLocked("worktrees.branch_prefix")
                 .settingAnchor("branch-prefix")
             } footer: {
-                Footnote("Branches dino makes for worktrees are named like \(prefixShown)claude-3f2a; an automation's runs are named after the automation. Applies to new worktrees.")
+                Footnote("Such as \(prefixShown)claude-3f2a.")
             }
             Section {
                 Toggle(isOn: Binding(
@@ -113,7 +113,7 @@ struct GitPane: View {
                     set: { on in store.update { $0.policies.close_merged = on } }
                 )) {
                     Text("Archive sessions after their PR merges or closes")
-                    Text("Once its agent is idle. After a merge, dino also removes the session's worktree if nothing in it would be lost; after a close, the worktree is kept. Unarchive a session to pick up where it left off, worktree included. Sessions outside a dino worktree aren't archived.")
+                    Text("After a merge, its worktree goes too, unless something in it would be lost.")
                 }
                 .orgLocked("policies.close_merged")
                 .settingAnchor("close-merged")
@@ -186,7 +186,7 @@ private struct WorktreeStorageSection: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     if let freed { Text(freed).font(.callout).foregroundStyle(.secondary) }
-                    Footnote("Lists only worktrees dino made. dino never removes a worktree with uncommitted changes, and keeps branches that aren't merged. When you restart an ended or archived session, dino recreates its worktree from its branch.")
+                    Footnote("Uncommitted changes and unmerged branches are always kept.")
                 }
             }
             if let error {

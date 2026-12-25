@@ -208,9 +208,9 @@ struct AccountsSection: View {
                 }
                 HStack(alignment: .firstTextBaseline) {
                     if let c = chosenByYou {
-                        Footnote("\(kind.agent) uses \(c.label), as you chose. When it reaches its usage limit, \(kind.agent) switches to the accounts after it, then the ones above it, until the limit resets.")
+                        Footnote("\(kind.agent) uses \(c.label). At its limit, it switches to the next account.")
                     } else {
-                        Footnote("When an account reaches its usage limit, \(kind.agent) switches to the next account in the list until the limit resets.")
+                        Footnote("At an account's limit, \(kind.agent) switches to the next one.")
                     }
                     Button("Add Account…") { adding = true }
                         .disabled(info == nil)
@@ -470,7 +470,7 @@ private struct AddClaudeAccountSheet: View {
 
     private var start: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Your browser opens on claude.ai. Sign in with the account you want to add, and it shows up in the list.")
+            Text("Sign in with the account you want to add.")
                 .fixedSize(horizontal: false, vertical: true)
             failure(error)
             HStack {
@@ -489,7 +489,7 @@ private struct AddClaudeAccountSheet: View {
             progress("Signing in… Finish in your browser.")
             if otherBrowser, let url = current?.url {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Open this sign-in in a browser that's on the right account, or a private window, then paste the code claude.ai shows at the end.")
+                    Text("Open this in a browser that's on the right account, then paste the code claude.ai shows.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -550,7 +550,7 @@ private struct AddClaudeAccountSheet: View {
         let which = n == 1 ? "\(name), the one Claude Code is signed in with" : name
         return VStack(alignment: .leading, spacing: 14) {
             outcome("person.crop.circle.badge.checkmark", .secondary, "Already added", "You signed in to \(which).")
-            Text("To add another account, switch to it on claude.ai in your browser first (or sign out there), then sign in again.")
+            Text("To add another, switch accounts on claude.ai first, then sign in again.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -728,7 +728,7 @@ private struct AddCodexAccountSheet: View {
 
     private var start: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Your browser opens on ChatGPT. Sign in with the account you want to add, and Codex switches to it when the one it's on reaches its usage limit.")
+            Text("Sign in with the account you want to add.")
                 .fixedSize(horizontal: false, vertical: true)
             if let error { Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             HStack {
@@ -780,7 +780,6 @@ private struct AddCodexAccountSheet: View {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.title2)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Signed in to \(added?.label ?? "Account \(n)") again")
-                        Text("It's back in its place in the list.").font(.callout).foregroundStyle(.secondary)
                     }
                 }
                 HStack {
@@ -873,10 +872,10 @@ struct NameClaudeAccount: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title).font(.headline)
             Text(account?.isOwn == true
-                 ? "Shown in the account list, the sidebar and when sessions switch accounts. Leave it empty to use \(kind.agent)'s email."
+                 ? "Leave it empty to use \(kind.agent)'s email."
                  : kind == .claude
-                 ? "Shown in the account list, the sidebar and when sessions switch accounts. Anthropic doesn't tell dino whose account a sign-in is, so name it while you know."
-                 : "Shown in the account list, the sidebar and when sessions switch accounts. Leave it empty to use the account's email.")
+                 ? "Anthropic doesn't say whose account this is, so name it now."
+                 : "Leave it empty to use the account's email.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

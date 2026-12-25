@@ -520,7 +520,7 @@ struct ConnectToMacSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Connect to Another Mac").font(.title3.weight(.semibold))
-            Text("Work with the sessions on another Mac that runs dino. They keep running there; dino connects over SSH, so `ssh <host>` has to work from this Mac without a password (Remote Login on there).")
+            Text("`ssh <host>` has to work from this Mac without a password. dino quits and opens again, connected to it.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 TextField("Host or user@host", text: $host)
@@ -536,8 +536,6 @@ struct ConnectToMacSheet: View {
             if !host.isEmpty, !RemoteMac.valid(host.trimmingCharacters(in: .whitespaces)) {
                 Text("That isn't a host name ssh takes.").font(.callout).foregroundStyle(.red)
             }
-            Text("dino opens again, connected to it. File → Use This Mac comes back.")
-                .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
@@ -593,27 +591,23 @@ struct RemoteChip: View {
     }
 }
 
-/// The empty window while the other Mac isn't reached: why, and that dino keeps trying.
+/// The empty window while the other Mac isn't reached: that dino is connecting, or why it can't.
 struct RemoteState: View {
     @ObservedObject private var tunnel = Tunnel.shared
+    /// SSH is up and dino there has said nothing for a while.
+    @State private var silent = false
 
     var body: some View {
         if let remote = DinoEnvironment.remote {
             VStack(spacing: 10) {
                 switch tunnel.state {
                 case .connecting, .up:
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        // Up, and still waiting: SSH is there, dinod hasn't answered.
-                        Text(tunnel.state == .up ? "Connected to \(remote.host), waiting for dino there to answer…" : "Connecting to \(remote.host)…")
-                    }
-                    .foregroundStyle(.secondary)
+                    ProgressView().controlSize(.small)
+                        .accessibilityLabel("Connecting to \(remote.host)")
+                    if silent { Text("dino on \(remote.host) isn't answering").foregroundStyle(.secondary) }
                 case .down(let why):
-                    Text("Not connected to \(remote.host)").font(.headline)
                     Text(why).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("Your sessions there keep running. dino tries again by itself.")
-                        .font(.caption).foregroundStyle(.tertiary)
                     HStack {
                         Button("Reconnect Now") { tunnel.reconnectNow() }
                         if !RemoteMac.fixed { Button("Use This Mac") { SwitchMac.to(nil) } }
@@ -621,6 +615,11 @@ struct RemoteState: View {
                 }
             }
             .frame(maxWidth: 460)
+            .task(id: tunnel.state) {
+                silent = false
+                guard tunnel.state == .up, (try? await Task.sleep(for: .seconds(10))) != nil else { return }
+                silent = true
+            }
         }
     }
 }
