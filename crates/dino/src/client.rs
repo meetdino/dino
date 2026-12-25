@@ -40,10 +40,13 @@ pub fn connect() -> io::Result<UnixStream> {
     // late one from launchd from being a second dinod.
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("daemon").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-    // Own session, so it outlives this terminal.
+    // Own session, so it outlives this terminal. No signal held back, as an attach has them (`relay`).
     unsafe {
         cmd.pre_exec(|| {
             libc_setsid();
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
             Ok(())
         });
     }
@@ -308,43 +311,97 @@ fn closed(e: io::Error) -> io::Error {
     }
 }
 
+/// This terminal as attach has it: 0 as it was found, 1 raw, 2 showing the session too.
+static TERMINAL: AtomicU8 = AtomicU8::new(0);
+
+/// This terminal in raw mode, until dropped or, where nothing is dropped, a panic (a release build
+/// aborts on one) or an exit that says so (`leave`).
+struct Raw;
+
+impl Raw {
+    fn on() -> io::Result<Raw> {
+        crossterm::terminal::enable_raw_mode()?;
+        TERMINAL.store(1, Ordering::SeqCst);
+        let said = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = leave();
+            said(info);
+        }));
+        Ok(Raw)
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        let _ = leave();
+    }
+}
+
+/// The terminal as it was found, once: out of raw mode, and, once it showed the session, the modes
+/// that left on undone.
+fn leave() -> io::Result<()> {
+    match TERMINAL.swap(0, Ordering::SeqCst) {
+        0 => Ok(()),
+        1 => crossterm::terminal::disable_raw_mode(),
+        _ => restore_terminal(&mut Screen(io::stdout())),
+    }
+}
+
+/// The way to dinod: none until it has answered, what's typed meanwhile kept for then.
+#[derive(Default)]
+struct Link {
+    to: Option<UnixStream>,
+    typed: Vec<u8>,
+}
+
+impl Link {
+    fn send(&mut self, kind: u8, payload: &[u8]) {
+        match &mut self.to {
+            // A failed write means the socket dropped; the reader reconnects, so keep going.
+            Some(s) => drop(ipc::write_frame(s, kind, payload)),
+            None if kind == ipc::DATA => self.typed.extend_from_slice(payload),
+            None => {}
+        }
+    }
+}
+
+/// How long after Ctrl-C an attach dinod hasn't answered ends: one that's only slow (another Mac's)
+/// answers sooner, and Ctrl-C is the program's then.
+const GIVES_UP: Duration = Duration::from_secs(2);
+
 fn relay(id: &str, fresh: bool) -> anyhow::Result<()> {
-    // Size changes come as SIGWINCH, taken by a thread of its own below: blocked here, before any
-    // other thread starts, so none of those gets it. A handler of its own keeps it from being
-    // dropped as ignored.
+    // Raw before anything else: what's typed as this starts is the program's too, and until then the
+    // terminal makes Enter a line feed and takes Ctrl-C and Ctrl-Z for itself. An error is only one
+    // once there's something to attach to.
+    let raw = Raw::on();
+    // What was typed before that, in a line of the terminal's own.
+    let mut cooked: libc::c_int = 0;
+    if raw.is_ok() && io::stdin().is_terminal() {
+        // SAFETY: FIONREAD writes one int.
+        unsafe { libc::ioctl(0, libc::FIONREAD, &mut cooked) };
+    }
+    // Size changes come as SIGWINCH, and what ends this as the others, taken by a thread of its own
+    // below: blocked here, before any other thread starts, so none of those gets them. A handler of
+    // its own keeps SIGWINCH from being dropped as ignored.
     extern "C" fn winched(_: libc::c_int) {}
     let winch = unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGWINCH);
+        for sig in [libc::SIGWINCH, libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+            libc::sigaddset(&mut set, sig);
+        }
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         libc::signal(libc::SIGWINCH, winched as extern "C" fn(libc::c_int) as libc::sighandler_t);
         set
     };
     let (cols, rows) = crossterm::terminal::size()?;
-    let stream = attach_retrying(|| attach_connection(fresh), id, cols, rows)?;
-    let mut reader = stream.try_clone()?;
-    let writer = Arc::new(Mutex::new(stream));
-    crossterm::terminal::enable_raw_mode()?;
-    // In a dino pane (`--fresh`), what ran before attach (login(1)'s "Last login: …") isn't the
-    // session's: start from a clean screen and scrollback, then its own replay. In someone's own
-    // terminal, their scrollback stays.
-    let mut stdout = Screen(io::stdout());
-    if fresh {
-        let _ = stdout.write_all(dino_daemon::START_OVER);
-        let _ = stdout.flush();
-    }
-    // This terminal reports its focus (mode 1004) to dinod, not to the program: the session's size
-    // follows the client the user is looking at, and dinod tells the program if it asked. Kept on
-    // whatever the program turns off. The terminal answers at once with the focus it has.
-    stdout.write_all(FOCUS_ON)?;
-    stdout.flush()?;
     // As this terminal last reported it: 0 not yet, 1 lost, 2 gained. Told again after a reattach.
     let focus = Arc::new(AtomicU8::new(0));
     // The session's program has ended: keys don't go to it, Enter resumes it.
     let ended = Arc::new(AtomicBool::new(false));
 
-    let (w, end, sid, fo) = (writer.clone(), ended.clone(), id.to_string(), focus.clone());
+    let link = Arc::new(Mutex::new(Link::default()));
+    let (w, end, sid, fo) = (link.clone(), ended.clone(), id.to_string(), focus.clone());
     std::thread::spawn(move || {
         let mut stdin = io::stdin();
         let mut buf = [0u8; 8192];
@@ -356,23 +413,30 @@ fn relay(id: &str, fresh: bool) -> anyhow::Result<()> {
                 // The terminal has gone: nothing comes from it again, nor goes to it.
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EIO | libc::ENXIO)) => std::process::exit(0),
                 Err(e) => {
-                    let _ = restore_terminal(&mut Screen(io::stdout()));
+                    let _ = leave();
                     crate::out::error(&anyhow::anyhow!("couldn't read this terminal: {e}"));
                     std::process::exit(1);
                 }
             };
             if n == 0 {
                 // Input from elsewhere (a pipe, /dev/null) ended: the terminal is still there, and
-                // left as it was found.
+                // left as it was found, once dinod has what came of it, or has said no.
+                while w.lock().unwrap().to.is_none() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 if !stdin.is_terminal() {
-                    let _ = restore_terminal(&mut Screen(io::stdout()));
+                    let _ = leave();
                 }
                 std::process::exit(0);
             }
+            // Enter, as that line has it.
+            let line = n.min(cooked as usize);
+            buf[..line].iter_mut().filter(|b| **b == b'\n').for_each(|b| *b = b'\r');
+            cooked -= line as libc::c_int;
             let (keys, focused) = take_focus(&buf[..n]);
             if let Some(on) = focused {
                 fo.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-                let _ = ipc::write_frame(&mut *w.lock().unwrap(), ipc::FOCUS, &[on as u8]);
+                w.lock().unwrap().send(ipc::FOCUS, &[on as u8]);
             }
             if keys.is_empty() {
                 continue;
@@ -388,11 +452,22 @@ fn relay(id: &str, fresh: bool) -> anyhow::Result<()> {
                 }
                 continue;
             }
-            // A failed write means the socket dropped; the reader below reconnects, so keep going.
-            let _ = ipc::write_frame(&mut *w.lock().unwrap(), ipc::DATA, &keys);
+            let mut link = w.lock().unwrap();
+            link.send(ipc::DATA, &keys);
+            if link.to.is_none() && keys.contains(&3) && stdin.is_terminal() {
+                let w = w.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(GIVES_UP);
+                    let link = w.lock().unwrap();
+                    if link.to.is_none() {
+                        let _ = leave();
+                        std::process::exit(130);
+                    }
+                });
+            }
         }
     });
-    let w = writer.clone();
+    let w = link.clone();
     std::thread::spawn(move || {
         // A run of size changes (a window dragged, the sidebar sliding in, a split moving) reaches
         // the program as its first and its settled size, not every frame between: an inline TUI
@@ -407,10 +482,19 @@ fn relay(id: &str, fresh: bool) -> anyhow::Result<()> {
             {
                 last = size;
                 sent = Instant::now();
-                let _ = ipc::write_frame(&mut *w.lock().unwrap(), ipc::RESIZE, &ipc::resize_payload(size.0, size.1));
+                w.lock().unwrap().send(ipc::RESIZE, &ipc::resize_payload(size.0, size.1));
             }
             let mut sig = 0;
             unsafe { libc::sigwait(&winch, &mut sig) };
+            if sig != libc::SIGWINCH {
+                // Ended by it, as it would have been, the terminal left as it was found.
+                let _ = leave();
+                unsafe {
+                    libc::signal(sig, libc::SIG_DFL);
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &winch, std::ptr::null_mut());
+                    libc::raise(sig);
+                }
+            }
             if sent.elapsed() < SETTLE {
                 let mut seen = crossterm::terminal::size().ok();
                 let mut still = Instant::now();
@@ -425,6 +509,38 @@ fn relay(id: &str, fresh: bool) -> anyhow::Result<()> {
             }
         }
     });
+
+    let stream = attach_retrying(|| attach_connection(fresh), id, cols, rows)?;
+    let mut reader = stream.try_clone()?;
+    let _raw = raw?;
+    TERMINAL.store(2, Ordering::SeqCst);
+    // In a dino pane (`--fresh`), what ran before attach (login(1)'s "Last login: …") isn't the
+    // session's: start from a clean screen and scrollback, then its own replay. In someone's own
+    // terminal, their scrollback stays.
+    let mut stdout = Screen(io::stdout());
+    if fresh {
+        let _ = stdout.write_all(dino_daemon::START_OVER);
+        let _ = stdout.flush();
+    }
+    // This terminal reports its focus (mode 1004) to dinod, not to the program: the session's size
+    // follows the client the user is looking at, and dinod tells the program if it asked. Kept on
+    // whatever the program turns off. The terminal answers at once with the focus it has.
+    stdout.write_all(FOCUS_ON)?;
+    stdout.flush()?;
+    {
+        let mut link = link.lock().unwrap();
+        link.to = Some(stream);
+        // Resized since dinod was told its size.
+        if let Ok(size) = crossterm::terminal::size()
+            && size != (cols, rows)
+        {
+            link.send(ipc::RESIZE, &ipc::resize_payload(size.0, size.1));
+        }
+        let typed = std::mem::take(&mut link.typed);
+        if !typed.is_empty() {
+            link.send(ipc::DATA, &typed);
+        }
+    }
 
     // After a reattach: what's arrived so far, held back (with the old screen left up) until the
     // agent has drawn something, so a restart doesn't blank the pane while it starts.
@@ -486,14 +602,14 @@ fn relay(id: &str, fresh: bool) -> anyhow::Result<()> {
             }
         };
         reader = stream.try_clone()?;
-        *writer.lock().unwrap() = stream;
+        link.lock().unwrap().to = Some(stream);
         if let f @ 1..=2 = focus.load(Ordering::Relaxed) {
-            let _ = ipc::write_frame(&mut *writer.lock().unwrap(), ipc::FOCUS, &[(f == 2) as u8]);
+            link.lock().unwrap().send(ipc::FOCUS, &[(f == 2) as u8]);
         }
         ended.store(false, Ordering::Relaxed);
         held = Some((Vec::new(), Instant::now()));
     }
-    Ok(restore_terminal(&mut stdout)?)
+    Ok(leave()?)
 }
 
 /// Leave the terminal usable: out of raw mode, and modes the session's program may have left on
@@ -547,6 +663,40 @@ mod tests {
         assert!(!visible(b"\r\n\r\n\x1b[?2026h\x1b[H\x1b[2J\x1b[>4m\x1b]0;\xe2\x9c\xb3 Pelican\x07\x1b]2;x\x1b\\\x1b7\x1b8"));
         assert!(visible(b"\x1b[1m\xe2\x96\x90\xe2\x96\x9b Claude Code"));
         assert!(visible(b"\x1b[31m$ "));
+    }
+
+    /// A panic leaves the terminal as it was, a release build's too, which ends there with nothing
+    /// dropped: this test again, in a terminal of its own.
+    #[test]
+    fn a_panic_leaves_the_terminal_as_it_was() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os("DINO_TEST_PANICS").is_some() {
+            std::mem::forget(super::Raw::on().unwrap());
+            println!("raw: {}", crossterm::terminal::is_raw_mode_enabled().unwrap());
+            panic!("as it should");
+        }
+        let modes = |fd: &OwnedFd| unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(fd.as_raw_fd(), &mut t), 0);
+            // (PENDIN is the system's own mark, on a terminal back from raw.)
+            (t.c_iflag, t.c_oflag, t.c_lflag & !libc::PENDIN)
+        };
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: two descriptors out, owned here.
+        let (_master, slave) = unsafe {
+            assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+        };
+        let before = modes(&slave);
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        again.args(["--exact", "client::tests::a_panic_leaves_the_terminal_as_it_was", "--nocapture"]).env("DINO_TEST_PANICS", "1").stdin(slave.try_clone().unwrap());
+        // SAFETY: only setsid between fork and exec.
+        unsafe { again.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+        let out = again.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("raw: true") && said.contains("as it should"), "{said}");
+        assert_eq!(modes(&slave), before);
     }
 
     /// dinod let the first two connections go unanswered (stopping, then starting): the third,
