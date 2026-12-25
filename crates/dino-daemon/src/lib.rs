@@ -8739,8 +8739,8 @@ while (1) {
         s.pane.write(b"clear; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do printf .; sleep 0.1; done\r".to_vec());
         wait_for("the dialog to go", || !s.pane.text(0).contains("Esc to cancel"));
         assert_eq!(question_answered(&s, "claude", "Run: ls?", 1, false), Answer::Waiting, "just gone");
-        std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(question_answered(&s, "claude", "Run: ls?", 1, false), Answer::Approved);
+        // Once something is drawn a moment after: as late as a busy Mac has it, asked again as dinod does.
+        wait_for("it approved", || question_answered(&s, "claude", "Run: ls?", 1, false) == Answer::Approved);
         std::thread::sleep(Duration::from_millis(1200));
         // The same words asked again are another question; Esc'd, it goes quiet.
         dialog(&s);
