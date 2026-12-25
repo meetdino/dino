@@ -2479,3 +2479,22 @@ fn a_draft_is_one_until_its_sent_or_deleted() {
         lab.ask(json!({"type": "kill", "id": id}));
     }
 }
+
+/// A Claude typed in csh, which takes no `NAME=value` before a command, comes back there all the same.
+#[test]
+fn a_typed_claude_comes_back_in_csh() {
+    SHELL.set("/bin/csh");
+    let Some(mut lab) = Lab::if_installed("csh") else { return };
+    let path = format!("setenv PATH {}:$PATH\nsetenv ANTHROPIC_BASE_URL http://127.0.0.1:{}\n", lab.dir.join("bin").display(), lab.port);
+    std::fs::write(lab.dir.join("home/.cshrc"), path).unwrap();
+    let id = lab.new_session("shell", &[]);
+    std::thread::sleep(Duration::from_secs(5));
+    lab.send(&id, "claude");
+    lab.turn(&id, "one");
+    let (c, _) = lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(5));
+    lab.stop();
+    lab.start();
+    wait(60, "it back", || (lab.on(&c).len() == 1).then_some(()));
+    assert_eq!(lab.turn(&id, "back"), 2);
+}

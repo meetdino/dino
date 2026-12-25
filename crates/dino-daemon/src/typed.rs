@@ -227,12 +227,17 @@ fn lost(t: &Typed) -> bool {
 /// What starts `t` at a shell's prompt, as a person would type it: its command, the flags it was
 /// typed with (a prompt among them was its first message, given once) and its controls, on its
 /// conversation. One showing conversations that run elsewhere (see `Agent::view`) is typed as it
-/// was: nothing of it is this shell's to resume or to set. None for one that's `lost`.
-pub(crate) fn command_line(d: &Daemon, t: &Typed) -> Option<String> {
+/// was: nothing of it is this shell's to resume or to set. None for one that's `lost`. `shell` is the
+/// shell's program: csh, for one, takes no `NAME=value` before a command.
+pub(crate) fn command_line(d: &Daemon, shell: &str, t: &Typed) -> Option<String> {
     let a = agent(&t.agent)?;
     let bin = dino_core::KNOWN_AGENTS.iter().find(|k| k.id == t.agent)?.bin;
-    let in_full = a.in_full().filter(|_| t.conversation.is_some());
-    let config: String = t.config.iter().map(|(k, v)| (k.as_str(), v.as_str())).chain(in_full).map(|(k, v)| format!("{k}={} ", dino_core::ssh::quote(v))).collect();
+    let config = t.config.as_ref().map(|(k, v)| format!("{k}={} ", dino_core::ssh::quote(v))).unwrap_or_default();
+    let in_full = a.in_full().filter(|_| t.conversation.is_some()).map(|(k, v)| match shell.rsplit('/').next() {
+        Some("zsh" | "bash" | "sh" | "dash" | "ksh" | "fish" | "nu") => format!("{k}={v} "),
+        _ => String::new(),
+    });
+    let config = config + &in_full.unwrap_or_default();
     let line = |words: Vec<String>| config.clone() + &std::iter::once(bin.to_string()).chain(words).map(|w| dino_core::ssh::quote(&w)).collect::<Vec<_>>().join(" ");
     if let Some(view) = a.view(&t.args) {
         return Some(line(view));
@@ -251,7 +256,7 @@ pub(crate) fn command_line(d: &Daemon, t: &Typed) -> Option<String> {
 /// command is typed at the first prompt the shell draws after it had drawn `prompts` (see `watch`).
 /// One that's `lost` isn't: said in its terminal.
 pub(crate) fn bring_back(d: &Daemon, s: &Session, t: Typed, prompts: u64, died: Option<(String, bool)>) {
-    if command_line(d, &t).is_none() {
+    if command_line(d, "", &t).is_none() {
         let why = if lost(&t) { "it found no conversation of its to resume" } else { "its settings were on its command line, which dino doesn't keep: they may hold keys" };
         eprintln!("{} dinod: session {}: {} isn't started again in its shell: {why}", super::stamp(), s.id, t.agent);
         return killed::gone_for_good(d, s, &t.agent, format!("was running here; dino didn't start it again: {why}"));
@@ -303,7 +308,7 @@ pub(crate) fn watch(d: &Daemon) {
             continue;
         }
         let there = t.conversation.as_deref().and_then(|c| runner::elsewhere(d, &t.agent, c, &s.id));
-        let Some(line) = command_line(d, &t).filter(|_| there.is_none()) else { continue };
+        let Some(line) = command_line(d, &d.launcher(&s.launcher).map(|l| l.program).unwrap_or_default(), &t).filter(|_| there.is_none()) else { continue };
         eprintln!("{} dinod: session {}: {} starts again in its shell", super::stamp(), s.id, t.agent);
         if let Some(how) = &b.died {
             say(&s, &format!("{} {how}; starting it again", t.agent));

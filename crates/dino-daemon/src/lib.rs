@@ -8145,9 +8145,9 @@ while (1) {
         let t = saved.typed.clone().unwrap();
         assert_eq!((t.agent.as_str(), t.conversation.as_deref(), t.controls.model.as_deref()), ("codex", Some(conversation), Some("gpt-5.5")));
         // What it said it's on, which `codex` alone wouldn't start it on.
-        assert_eq!(typed::command_line(&d, &t).unwrap(), format!("codex resume -m gpt-5.5 {conversation}"));
+        assert_eq!(typed::command_line(&d, "/bin/zsh", &t).unwrap(), format!("codex resume -m gpt-5.5 {conversation}"));
         assert_eq!(
-            typed::command_line(&d, &typed::Typed { args: vec!["--search".into(), "go on".into()], ..t.clone() }).unwrap(),
+            typed::command_line(&d, "/bin/zsh", &typed::Typed { args: vec!["--search".into(), "go on".into()], ..t.clone() }).unwrap(),
             format!("codex resume --search -m gpt-5.5 {conversation}"),
             "a prompt it was typed with isn't given again"
         );
@@ -8229,18 +8229,20 @@ while (1) {
         let saved = snapshot(&d, &s);
         let t = saved.typed.clone().unwrap();
         assert_eq!((t.agent.as_str(), t.conversation.as_deref()), ("claude", None));
-        assert_eq!(typed::command_line(&d, &t).as_deref(), Some("claude attach 79c1e57a"));
+        assert_eq!(typed::command_line(&d, "/bin/zsh", &t).as_deref(), Some("claude attach 79c1e57a"));
         let agents = typed::Typed { args: words(&["agents", "--permission-mode", "bypassPermissions"]), ..t.clone() };
-        assert_eq!(typed::command_line(&d, &agents).as_deref(), Some("claude agents --permission-mode bypassPermissions"));
+        assert_eq!(typed::command_line(&d, "/bin/zsh", &agents).as_deref(), Some("claude agents --permission-mode bypassPermissions"));
         // As dino kept such a view before (its flags, no conversation), and any Claude it finds no
         // conversation for: no line to type, where `claude --permission-mode bypassPermissions`
         // started an empty one.
         let lost = typed::Typed { args: words(&["--permission-mode", "bypassPermissions"]), ..t.clone() };
-        assert_eq!(typed::command_line(&d, &lost), None);
+        assert_eq!(typed::command_line(&d, "/bin/zsh", &lost), None);
         // On its conversation: in full, with no question about it first.
         let known = typed::Typed { conversation: Some("0b9f".into()), config: Some(("CLAUDE_CONFIG_DIR".into(), "/x y".into())), ..lost.clone() };
-        let line = typed::command_line(&d, &known).unwrap();
+        let line = typed::command_line(&d, "/bin/zsh", &known).unwrap();
         assert!(line.starts_with("CLAUDE_CONFIG_DIR='/x y' CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=1000000000 claude "), "{line}");
+        let plain = typed::Typed { config: None, ..known };
+        assert!(typed::command_line(&d, "/bin/tcsh", &plain).unwrap().starts_with("claude "));
 
         // dinod restarts: the view is typed again in its shell.
         save_live_screens(&d, true);
