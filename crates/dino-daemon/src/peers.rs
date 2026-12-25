@@ -173,10 +173,21 @@ fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     if s.attached.load(Ordering::Relaxed) > 0 && s.poked.lock().unwrap().is_some_and(|t| t.elapsed() < USER_TYPING) {
         return busy(format!("someone is typing in {}", called(s)));
     }
-    if s.draft.lock().unwrap().unsent(d.proxy.stats.session(&s.id).turns) {
-        return Some(NotReady::Draft);
+    unsent(d, s).then_some(NotReady::Draft)
+}
+
+/// Whether something typed into `s` may still be in its input: as its screen shows it, where that can
+/// be told. Else a turn begun since took it: not so with Claude, whose subagents' reports begin some.
+pub(crate) fn unsent(d: &Daemon, s: &Session) -> bool {
+    let mut draft = s.draft.lock().unwrap();
+    let Some(empty) = s.adapter().filter(|_| draft.is_pending()).and_then(|a| a.input_empty(&s.pane.text(0))) else {
+        return draft.unsent(d.proxy.stats.session(&s.id).turns);
+    };
+    // Once it has had the time to draw what was typed.
+    if empty && s.pane.unread() == 0 && draft.at.is_none_or(|t| t.elapsed().as_secs() > 0) {
+        draft.submitted();
     }
-    None
+    draft.is_pending()
 }
 
 enum NotReady {
@@ -598,6 +609,8 @@ pub(crate) struct Draft {
     /// The session's turns (`SessionStats::turns`) when it was typed, if known: one started since
     /// took what was in the input. Not known for a draft carried over from the dinod before.
     turns: Option<u64>,
+    /// When it was last typed at.
+    at: Option<Instant>,
 }
 
 impl Draft {
@@ -622,6 +635,7 @@ impl Draft {
     fn text(&mut self, turns: u64) {
         self.pending = true;
         self.turns = Some(turns);
+        self.at = Some(Instant::now());
     }
 
     pub(crate) fn submitted(&mut self) {

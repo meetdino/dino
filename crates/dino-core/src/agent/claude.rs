@@ -422,6 +422,12 @@ impl Agent for Claude {
         (screen.contains("esc to cancel") || screen.contains("enter to confirm · esc to")).then(|| "Claude asks".into())
     }
 
+    // Between the last two rules it draws, after its ❯.
+    fn input_empty(&self, screen: &str) -> Option<bool> {
+        let mut parts = screen.lines().rev().map(str::trim).skip_while(|l| !l.starts_with("──")).skip(1).take_while(|l| !l.starts_with("──"));
+        Some(parts.next() == Some("❯") && parts.next().is_none())
+    }
+
     fn starting(&self, pid: u32) -> bool {
         session_file(pid).is_none()
     }
@@ -767,6 +773,9 @@ mod tests {
         for how in ["cancel", "decline", "resume"] {
             assert!(claude.asks(Some(pid), &format!("❯ 1. Yes\n  2. No\n  {footer} {how}\n\n")).is_some(), "{how}");
         }
+        let box_ = |said: &str| format!("⏺ hi\n\n────\n{said}\n────\n  ⏵⏵ auto mode on\n");
+        assert_eq!(["❯\u{a0}", "❯ us", "❯\n  us", "! ls"].map(|s| claude.input_empty(&box_(s))), [true, false, false, false].map(Some));
+        assert_eq!(claude.input_empty("❯ us\n────\n  Showing detailed transcript"), Some(false), "not to be seen");
         assert_eq!(claude.asks(Some(pid), &format!("It says {footer} cancel\n────\n❯ \n────\n  ⏵⏵ auto mode on\n")), None);
         std::fs::remove_dir_all(&config).unwrap();
     }

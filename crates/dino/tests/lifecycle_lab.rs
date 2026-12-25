@@ -246,6 +246,7 @@ in_both_shells! {
     a_message_whose_agent_dies_before_its_return_isnt_lost
     an_old_long_conversation_comes_back_in_full
     a_message_goes_in_while_subagents_work
+    a_draft_is_one_until_its_sent_or_deleted
 }
 
 /// One at a time: each runs several Claudes, and measures what they do in seconds.
@@ -2436,4 +2437,35 @@ fn a_message_goes_in_while_subagents_work() {
             });
         }
     });
+}
+
+/// Words left in Claude's input are seen there until they're sent or deleted: a subagent's report
+/// starts a turn that doesn't take them, and a message sent then was put behind them ("us/reload").
+fn a_draft_is_one_until_its_sent_or_deleted() {
+    let Some(lab) = Lab::if_installed("draft") else { return };
+    let mode = ["--permission-mode", "acceptEdits"];
+    for id in [lab.shell_with(&format!("claude {}", mode.join(" "))), lab.new_session("claude", &mode)] {
+        lab.turn(&id, "one");
+        let (c, _) = lab.idle_on(&id);
+        lab.send(&id, "BACKGROUND AGENT");
+        std::thread::sleep(Duration::from_secs(3));
+        lab.keys(&id, &["us"]);
+        wait(30, "its report answered", || lab.pong(&id).filter(|p| p.0 > 2));
+        lab.idle_on(&id);
+        lab.dino(&["restart"]);
+        std::thread::sleep(Duration::from_secs(5));
+        let say = |text: &str| lab.ask(json!({"type": "user_message", "id": id, "text": text, "from": "lab"}));
+        let r = say("hello");
+        assert!(r["why"].as_str().is_some_and(|w| w.contains("unsent text")), "{r}\n{}", lab.screen(&id));
+        std::thread::sleep(Duration::from_secs(4));
+        lab.keys(&id, &["\r"]);
+        wait(20, "both given", || (lab.prompts(&c).ends_with(&["us".into(), "hello".into()])).then_some(()));
+        lab.idle_on(&id);
+        // Deleted by hand: nothing's left for a message to wait for.
+        lab.keys(&id, &["no", "\u{7f}", "\u{7f}"]);
+        std::thread::sleep(Duration::from_secs(2));
+        say("again");
+        wait(10, "it given", || lab.prompts(&c).last().is_some_and(|p| p == "again").then_some(()));
+        lab.ask(json!({"type": "kill", "id": id}));
+    }
 }

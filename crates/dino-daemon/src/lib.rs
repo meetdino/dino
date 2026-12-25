@@ -3441,7 +3441,7 @@ fn state(d: &Daemon) -> Response {
                 forked_from: s.forked_from.lock().unwrap().clone(),
                 queued: queues.get(&s.id).map(|q| q.untold().chain(&q.items).cloned().collect()).unwrap_or_default(),
                 queued_sent: queues.get(&s.id).map_or(0, |q| q.sent),
-                unsent: s.draft.lock().unwrap().unsent(st.turns),
+                unsent: peers::unsent(d, s),
                 asked: peers::asked(d, s, queues.get(&s.id)),
                 receiver: peers::is_receiver(d, &s.id),
                 headless: headless(&s.agent_id, &s.args, s.pane.is_exited(), s.pane.exit_code()),

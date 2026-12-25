@@ -346,6 +346,10 @@ pub trait Agent: Sync {
     fn asking(&self, _screen: &str) -> Option<String> {
         None
     }
+    /// Whether its input is empty, as its screen shows it; `None` when that can't be told.
+    fn input_empty(&self, _screen: &str) -> Option<bool> {
+        None
+    }
     /// Process `pid` hasn't written its record yet, for an agent that does so once it's at its
     /// input: it may be asking something it starts with.
     fn starting(&self, _pid: u32) -> bool {
