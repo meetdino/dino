@@ -44,6 +44,10 @@ impl Dir {
             .env("PATH", "/usr/bin:/bin")
             .env("SHELL", "/bin/sh")
             .env("TERM", "xterm-256color")
+            // Neither the internet nor this Mac's Ollama: whether dinod's connections to those are
+            // up yet was one open file more or less.
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("OLLAMA_HOST", "127.0.0.1:9")
             .current_dir(self.0.join("home"))
             .stdin(Stdio::null());
         if let Some(test) = self.1 {
