@@ -1377,7 +1377,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             Request::AgentAction { id, action } => match agent_action(d, &id, &action) {
                 Ok(id) => {
                     save(d);
-                    Response::Created { id }
+                    Response::Created { id, given: false }
                 }
                 Err(e) => Response::Error { message: e.to_string() },
             },
@@ -1402,7 +1402,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             Request::BuildCacheInstall => match install_sccache(d) {
                 Ok(id) => {
                     save(d);
-                    Response::Created { id }
+                    Response::Created { id, given: false }
                 }
                 Err(e) => Response::Error { message: e.to_string() },
             },
@@ -1486,7 +1486,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 Err(e) => Response::Error { message: e.to_string() },
             },
             Request::ScheduleRun { id } => match schedule::run_now(d, &id) {
-                Ok(id) => Response::Created { id },
+                Ok(id) => Response::Created { id, given: false },
                 Err(e) => Response::Error { message: e.to_string() },
             },
             Request::ScheduleTick { now } => {
@@ -1578,8 +1578,8 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 let tmux = tmux.filter(|t| shell && host.is_none() && dino_core::settings::Tmux::valid_name(t));
                 let (prompt, line) = if shell { (None, prompt.filter(|_| tmux.is_none())) } else { (prompt, None) };
                 let launch = Launch { cols, rows, controls, host, prompt, started_by: by, route, stay, ..Launch::new(&launcher, args, cwd) };
-                match if worktree { spawn_in_worktree(d, launch) } else { spawn(d, launch) } {
-                    Ok(id) => {
+                match if worktree { spawn_in_worktree(d, launch) } else { spawn_or_give(d, launch) } {
+                    Ok((id, given)) => {
                         let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned();
                         if let Some(s) = s {
                             if reveal {
@@ -1593,7 +1593,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                             }
                         }
                         save(d);
-                        Response::Created { id }
+                        Response::Created { id, given }
                     }
                     Err(e) => Response::Error { message: e.to_string() },
                 }
@@ -1668,7 +1668,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 }
             }
             Request::Fork { id, name, worktree, prompt } => match fork::fork(d, &id, name, worktree, prompt) {
-                Ok(id) => Response::Created { id },
+                Ok(id) => Response::Created { id, given: false },
                 Err(e) => Response::Error { message: e.to_string() },
             },
             Request::StopLeftovers { pids } => {
@@ -1732,7 +1732,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             Request::Adopt { session, cwd } => match adopt(d, session, cwd) {
                 Ok(id) => {
                     save(d);
-                    Response::Created { id }
+                    Response::Created { id, given: false }
                 }
                 Err(e) => Response::Error { message: e.to_string() },
             },
@@ -1751,7 +1751,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 Err(e) => Response::Error { message: e.to_string() },
             },
             Request::Start { launcher, cwd, prompt, worktree, by } => match peers::start(d, &launcher, cwd, prompt, worktree, by) {
-                Ok(id) => Response::Created { id },
+                Ok(id) => Response::Created { id, given: false },
                 Err(e) => Response::Error { message: e.to_string() },
             },
             Request::ReadSession { id, lines } => match peers::read(d, &id, lines) {
@@ -1772,7 +1772,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             Request::Message { id, text, by } => peers::message_request(d, &id, &text, by),
             Request::UserMessage { id, text, from } => peers::queued_result(peers::user_message(d, &id, &text, from)),
             Request::Receiver { new } => match peers::receiver(d, new) {
-                Ok(id) => Response::Created { id },
+                Ok(id) => Response::Created { id, given: false },
                 Err(e) => Response::Error { message: e.to_string() },
             },
             Request::ReceiverOff => {
@@ -2039,6 +2039,11 @@ impl Launch {
 }
 
 fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
+    spawn_or_give(d, launch).map(|(id, _)| id)
+}
+
+/// The same, and whether it's a session that was there already (`Response::Created`).
+fn spawn_or_give(d: &Daemon, launch: Launch) -> anyhow::Result<(String, bool)> {
     let Launch { launcher, mut args, cwd, cols, rows, restore, name, mut prompt, mut controls, scheduled, started_by, host, route, stay, receiver, why } = launch;
     // A prompt typed among the agent's arguments (`dino new claude … "fix it"`) is given once, as
     // the session starts, and kept apart from them: a session resuming its conversation (dinod
@@ -2073,7 +2078,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
                 let _giving = handover::GIVING.read().unwrap();
                 peers::user_message(d, &h.id, &p, None)?;
             }
-            return Ok(h.id.clone());
+            return Ok((h.id.clone(), true));
         }
         if let Some(e) = runner::elsewhere(d, &l.agent_id, &c, "").filter(|e| once || e.session.is_none()) {
             anyhow::bail!("that conversation runs {}", e.place);
@@ -2383,7 +2388,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     if let Some(p) = typed_prompt {
         schedule::type_when_ready(d, &id, &p);
     }
-    Ok(id)
+    Ok((id, false))
 }
 
 /// The variable a dino shell's integration reads for an agent's dino settings (`dino-agents.*`).
@@ -3377,7 +3382,8 @@ fn state(d: &Daemon) -> Response {
                 agent_id: s.agent_id.clone(),
                 title,
                 exited,
-                exit_code: s.pane.exit_code().filter(|_| exited),
+                // A run that answers one prompt, cut short with the dinod that ran it, failed.
+                exit_code: s.pane.exit_code().or_else(|| agent(&s.agent_id)?.is_one_shot(&s.args).then_some(1)).filter(|_| exited),
                 output_ms_ago,
                 bells: s.pane.shared.bells.load(Ordering::Relaxed),
                 requests: st.requests,
@@ -5392,7 +5398,7 @@ fn save_worktrees(home: &Path, worktrees: &[SessionWorktree]) {
     let _ = write_private(&worktrees_path(home), &serde_json::to_vec_pretty(worktrees).unwrap_or_default());
 }
 
-fn spawn_in_worktree(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
+fn spawn_in_worktree(d: &Daemon, launch: Launch) -> anyhow::Result<(String, bool)> {
     anyhow::ensure!(launch.host.is_none(), "worktrees are made on this Mac; for a session on {}, start it in a folder there", launch.host.as_deref().unwrap_or_default());
     let l = d.allowed_launcher(&launch.launcher)?;
     let dir = work_dir(launch.cwd.as_deref());
@@ -5406,12 +5412,12 @@ fn spawn_in_worktree(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
     carry_trust(&l, carried_trust(&l, &dir, &checkout).as_deref(), &wt);
     // Same folder inside the worktree as the user was in inside the checkout.
     let cwd = wt.join(dir.strip_prefix(&checkout).unwrap_or(Path::new("")));
-    match spawn(d, Launch { cwd: Some(cwd.display().to_string()), ..launch }) {
-        Ok(id) => {
+    match spawn_or_give(d, Launch { cwd: Some(cwd.display().to_string()), ..launch }) {
+        Ok(made) => {
             let mut worktrees = d.worktrees.lock().unwrap();
             worktrees.push(SessionWorktree { path: wt, branch, repo, checkout, base });
             save_worktrees(&d.home, &worktrees);
-            Ok(id)
+            Ok(made)
         }
         Err(e) => {
             worktree::remove(&repo, &wt, &branch);
@@ -6969,7 +6975,7 @@ while (1) {
             assert!(matches!(lifecycle::serve(&d, Request::Archive { id: id.clone() }), Response::Ok));
             let a = listed().into_iter().find(|a| a.id == id).unwrap();
             assert!(a.name.starts_with("claude"), "dino's own name: {}", a.name);
-            let Response::Created { id: back } = lifecycle::serve(&d, Request::Unarchive { id: id.clone() }) else { panic!("unarchived") };
+            let Response::Created { id: back, .. } = lifecycle::serve(&d, Request::Unarchive { id: id.clone() }) else { panic!("unarchived") };
             let s = session(&d, &back);
             wait_for("its terminal's title again", || s.pane.title().is_some_and(|t| t.ends_with(title)));
             let after = title_of(&back);
@@ -7109,7 +7115,7 @@ while (1) {
         };
         assert_eq!(archived(&d, &id), Some(false));
         opens(&c, &|| match lifecycle::serve(&d, Request::Unarchive { id: id.clone() }) {
-            Response::Created { id } => id,
+            Response::Created { id, .. } => id,
             other => panic!("{other:?}"),
         });
 
@@ -7466,7 +7472,7 @@ while (1) {
             forks: false,
         };
         let d = test_daemon(vec![shell, agent]);
-        let start = || spawn_in_worktree(&d, Launch::new("agent", vec![], Some(repo.display().to_string()))).unwrap();
+        let start = || spawn_in_worktree(&d, Launch::new("agent", vec![], Some(repo.display().to_string()))).unwrap().0;
         let wt_of = |id: &str| d.worktrees.lock().unwrap().iter().find(|w| real(&w.path) == real(&session(&d, id).cwd)).cloned().unwrap();
 
         // Uncommitted work, nothing committed: all of it goes, the branch too.

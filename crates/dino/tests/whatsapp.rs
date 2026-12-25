@@ -213,7 +213,7 @@ impl Dir {
             stay: true,
             chosen: false,
         };
-        let Response::Created { id } = self.ask(&req) else { panic!("not started") };
+        let Response::Created { id, .. } = self.ask(&req) else { panic!("not started") };
         assert!(matches!(self.ask(&Request::Rename { id: id.clone(), name: name.into() }), Response::Ok));
         id
     }

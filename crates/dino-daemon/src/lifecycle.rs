@@ -55,7 +55,7 @@ pub(crate) fn serve(d: &Arc<Daemon>, req: Request) -> Response {
         Request::Archive { id } => done(archive(d, &id)),
         Request::Archived => Response::Archived { sessions: list(d) },
         Request::Unarchive { id } => match unarchive(d, &id) {
-            Ok(id) => Response::Created { id },
+            Ok(id) => Response::Created { id, given: false },
             Err(e) => Response::Error { message: e.to_string() },
         },
         Request::DeleteArchived { id } => done(delete(d, &id)),

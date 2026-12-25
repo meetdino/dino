@@ -2201,3 +2201,108 @@ fn a_message_whose_agent_dies_before_its_return_isnt_lost() {
     assert!(answered.is_some(), "{}\n{}", lab.session(&id), lab.screen(&id));
     assert_eq!(lab.on(&conversation).len(), 1);
 }
+
+/// A message an agent that hangs didn't read is given once it reads again, whatever dinod did
+/// meanwhile, and nobody is told otherwise.
+#[test]
+fn a_message_a_hung_agent_didnt_read_outlives_a_hand_over() {
+    let Some(lab) = Lab::if_installed("hung-over") else { return };
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let (conversation, pid) = lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(4));
+    signal(pid, libc::SIGSTOP);
+    let r = lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"}));
+    assert!(r["type"] == "queued" && r["why"].as_str().unwrap_or_default().contains("isn't reading"), "{r}");
+    // Tried again from the queue 30 s later, which takes 5 s to fail.
+    std::thread::sleep(Duration::from_secs(40));
+    lab.dino(&["restart"]);
+    std::thread::sleep(Duration::from_secs(2));
+    let waits = lab.queued(&id);
+    signal(pid, libc::SIGCONT);
+    let given = || lab.prompts(&conversation).iter().filter(|p| *p == "from the phone").count();
+    assert!(within(60, || (given() > 0).then_some(())).is_some(), "not given ({waits} waited): {}\n{}", lab.session(&id), lab.screen(&id));
+    std::thread::sleep(Duration::from_secs(3));
+    let read = lab.mcp("", &[("read_session", json!({"session": id}))]).remove(0);
+    assert!(given() == 1 && lab.on(&conversation) == [pid] && !read.contains("may not have") && !read.contains("not sent"), "{read}");
+}
+
+/// `dino new` piped prints only the id, of the session it started or the one there already, which it
+/// says on stderr; a dinod it has to start first included, whose sessions come back with it. Refused,
+/// it exits 1 with why.
+#[test]
+fn new_says_when_its_prompt_went_to_a_session_already_there() {
+    let Some(mut lab) = Lab::if_installed("new-says") else { return };
+    let new = |lab: &Lab, args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dino"));
+        lab.env(&mut c);
+        let out = c.current_dir(lab.proj()).args(["new", "claude"]).args(args).output().unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        eprintln!("{args:?}: {:?} {:?} {:?}", out.status.code(), text(&out.stdout), text(&out.stderr));
+        (out.status.code().unwrap(), text(&out.stdout), text(&out.stderr))
+    };
+    let there = |id: &str| (0, format!("{id}\n"), format!("given to session {id}, which has that conversation open\n"));
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "one");
+    let (c, _) = lab.idle_on(&id);
+    assert_eq!(new(&lab, &["-p", "--resume", &c, "two"]), there(&id));
+    let (code, out, err) = new(&lab, &["-p", "--resume", &c]);
+    assert!(code == 1 && out.is_empty() && err.contains("no prompt here to give it"), "{err}");
+    wait(30, "it given", || lab.prompts(&c).contains(&"two".to_string()).then_some(()));
+    // dinod down: it's started, and the session is back on that conversation.
+    lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(6));
+    lab.stop();
+    assert_eq!(new(&lab, &["-p", "--resume", &c, "three"]), there(&id));
+    wait(60, "it given", || lab.prompts(&c).contains(&"three".to_string()).then_some(()));
+    // Suspended in its shell, and open outside dino.
+    let sh = lab.shell_with("claude");
+    lab.turn(&sh, "one");
+    let (held, _) = lab.idle_on(&sh);
+    std::thread::sleep(Duration::from_secs(3));
+    lab.keys(&sh, &["\u{1a}"]);
+    wait(20, "a plain shell", || lab.session(&sh)["inside"].is_null().then_some(()));
+    std::thread::sleep(Duration::from_secs(2));
+    let (code, out, err) = new(&lab, &["-p", "--resume", &held, "x"]);
+    assert!(code == 1 && out.is_empty() && err.contains(&format!("that conversation runs in dino session {sh}")), "{err}");
+    lab.ask(json!({"type": "kill", "id": id}));
+    wait(20, "it gone", || lab.on(&c).is_empty().then_some(()));
+    lab.outside("out", &["--resume", &c]);
+    wait(30, "it outside", || (lab.on(&c).len() == 1).then_some(()));
+    std::thread::sleep(Duration::from_secs(2));
+    let (code, out, err) = new(&lab, &["-p", "--resume", &c, "x"]);
+    assert!(code == 1 && out.is_empty() && err.contains("that conversation runs "), "{err}");
+    // One of its own: only the id.
+    let (code, out, err) = new(&lab, &["-p", "hello"]);
+    assert!(code == 0 && err.is_empty() && lab.session(out.trim())["headless"] == true, "{out} {err}");
+}
+
+/// A one-off run cut short, by dinod's crash or `dino stop`, isn't one that finished, for a script
+/// that asks `dino ls`; one that did finish stays so.
+#[test]
+fn a_run_cut_short_isnt_listed_as_finished() {
+    let Some(mut lab) = Lab::if_installed("cut-short") else { return };
+    let status = |lab: &Lab, id: &str| {
+        let all: Vec<Value> = serde_json::from_slice(&lab.dino(&["ls", "--json"]).stdout).unwrap();
+        all.into_iter().find(|s| s["id"] == id).map(|s| s["status"].as_str().unwrap().to_string()).unwrap_or_default()
+    };
+    let done = lab.new_session("claude", &["-p", "hello"]);
+    wait(30, "it finished", || (status(&lab, &done) == "ended").then_some(()));
+    for crash in [true, false] {
+        let cut = lab.new_session("claude", &["-p", "SLEEP 60"]);
+        // Long enough that all of them are saved.
+        std::thread::sleep(Duration::from_secs(7));
+        assert_eq!(status(&lab, &cut), "working");
+        if crash {
+            lab.crash(false)
+        } else {
+            lab.stop()
+        }
+        lab.start();
+        wait(20, "it listed", || (!status(&lab, &cut).is_empty()).then_some(()));
+        assert_eq!((status(&lab, &cut), status(&lab, &done)), ("exited".into(), "ended".into()), "crash: {crash}");
+        lab.dino(&["restart"]);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!((status(&lab, &cut), status(&lab, &done)), ("exited".into(), "ended".into()), "handed over, crash: {crash}");
+    }
+}

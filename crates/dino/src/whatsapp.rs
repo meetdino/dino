@@ -1177,7 +1177,7 @@ impl Dino for Dinod {
 
     fn receiver(&mut self, new: bool) -> Result<String, Error> {
         match self.ask(&Request::Receiver { new })? {
-            Response::Created { id } => Ok(id),
+            Response::Created { id, .. } => Ok(id),
             _ => Err(unexpected()),
         }
     }

@@ -853,7 +853,7 @@ fn start_agent(d: &Daemon, t: &ScheduledTask, launcher: &str, prompt: &str) -> a
         stay: true,
         ..Launch::new(&l.short, if l.short == t.launcher { split_args(&t.args) } else { vec![] }, Some(dir.display().to_string()))
     };
-    let id = if t.worktree { spawn_in_worktree(d, launch)? } else { spawn(d, launch)? };
+    let id = if t.worktree { spawn_in_worktree(d, launch)?.0 } else { spawn(d, launch)? };
     // Started by dinod, not by a request: the tree learns of it here.
     super::reshaped(d);
     save(d);

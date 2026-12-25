@@ -74,7 +74,7 @@ pub(crate) fn fork(d: &Daemon, id: &str, name: Option<String>, worktree: bool, p
     };
     let (cols, rows) = s.pane.size();
     let launch = Launch { cols, rows, prompt, ..Launch::of(restore) };
-    let id = if worktree { spawn_in_worktree(d, launch)? } else { spawn(d, launch)? };
+    let id = if worktree { spawn_in_worktree(d, launch)?.0 } else { spawn(d, launch)? };
     save(d);
     Ok(id)
 }

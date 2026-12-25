@@ -59,7 +59,7 @@ pub(crate) fn start(d: &Daemon, launcher: &str, cwd: Option<String>, prompt: Opt
     check_trust(&l, &dir, worktree)?;
     let prompt = prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
     let launch = Launch { prompt, started_by: by, ..Launch::new(&l.short, vec![], Some(dir.display().to_string())) };
-    let id = if worktree { spawn_in_worktree(d, launch)? } else { spawn(d, launch)? };
+    let id = if worktree { spawn_in_worktree(d, launch)?.0 } else { spawn(d, launch)? };
     save(d);
     Ok(id)
 }
@@ -329,7 +329,11 @@ fn hand(d: &Daemon, s: &Session, m: ipc::Queued) -> anyhow::Result<()> {
     // (The one asked: another in its place by now may read.)
     q.deaf = went.is_err().then(|| (pid, Instant::now()));
     q.handed = q.handed.take().filter(|_| went.is_ok()).map(|h| Handed { at: now_ms(), ..h });
-    went?;
+    if let Err(e) = went {
+        // Kept too, or the next dinod would take it for given.
+        save_queues(&d.home, &queues);
+        return Err(e);
+    }
     *s.messaged_by.lock().unwrap() = None;
     forget(d, s, q);
     if from.is_some() {

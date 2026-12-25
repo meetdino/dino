@@ -60,7 +60,8 @@ const USAGE: &str = "Sessions
   dino new [--worktree] [--stay] <agent> [--on <provider> <model>] [args...]
                                     start a session in the background and print its id; `claude -p
                                     --resume <id> \"…\"` on a conversation a session has open is given
-                                    to that session, only the prompt, and prints its id
+                                    to that session, only the prompt, and prints its id (piped, says
+                                    so on stderr)
   dino attach | resume | kill <id>  open a session here, resume an ended one, or close one into
                                     Archived, where the app and dino-tui bring it back
   dino tui [args...]                open dino-tui, dino's terminal UI, here (installed first if missing)
@@ -320,9 +321,19 @@ fn dino() -> anyhow::Result<()> {
                 stay,
                 chosen: false,
             };
-            let id = created(client::request(&req)?)?;
+            let made = client::request(&req)?;
+            let given = matches!(made, Response::Created { given: true, .. });
+            let id = created(made)?;
             // Piped, only the id, for `id=$(dino new claude)`.
-            if out::tty() {
+            if given {
+                let there = format!("to session {id}, which has that conversation open");
+                if out::tty() {
+                    println!("Given {there}. `dino attach {id}` opens it here.");
+                } else {
+                    eprintln!("given {there}");
+                    println!("{id}");
+                }
+            } else if out::tty() {
                 // Its agent was at its limit: another one started (Settings → Agents).
                 if let Ok(Response::State { sessions, .. }) = client::request(&Request::State)
                     && let Some(s) = sessions.iter().find(|s| s.id == id)
@@ -514,7 +525,7 @@ fn cmd_open(folder: &str, rest: &[String]) -> anyhow::Result<()> {
         chosen: false,
     };
     let id = match client::request(&req)? {
-        Response::Created { id } => id,
+        Response::Created { id, .. } => id,
         Response::Error { message } => return Err(hinted(message)),
         _ => return Err(unexpected()),
     };
@@ -534,7 +545,7 @@ fn say(what: &str) {
 /// dinod's answer to a command that makes something: its id.
 fn created(resp: Response) -> anyhow::Result<String> {
     match resp {
-        Response::Created { id } => Ok(id),
+        Response::Created { id, .. } => Ok(id),
         Response::Error { message } => Err(hinted(message)),
         _ => Err(unexpected()),
     }
@@ -902,7 +913,7 @@ fn cmd_build_cache(args: &[String]) -> anyhow::Result<()> {
         }
         ["install"] => {
             let id = match client::request(&Request::BuildCacheInstall)? {
-                Response::Created { id } => id,
+                Response::Created { id, .. } => id,
                 Response::Error { message } => return Err(hinted(message)),
                 _ => return Err(unexpected()),
             };

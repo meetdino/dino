@@ -700,6 +700,10 @@ pub enum Response {
     },
     Created {
         id: String,
+        /// It was there already, with the conversation the new one was to go on with open: what was
+        /// asked is given to it, and nothing is started. False from an older dinod, which doesn't say.
+        #[serde(default)]
+        given: bool,
     },
     ShellOutput {
         output: Option<String>,

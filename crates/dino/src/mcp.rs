@@ -161,7 +161,7 @@ fn call(name: &str, args: &Value, me: Option<&str>) -> anyhow::Result<String> {
         "create_session" => {
             let launcher = arg("agent").filter(|a| !a.is_empty()).unwrap_or_else(|| "claude".into());
             let req = Request::Start { launcher, cwd: arg("cwd"), prompt: arg("prompt"), worktree: args["worktree"].as_bool().unwrap_or(false), by: me.map(Into::into) };
-            let Response::Created { id } = ask(req)? else { anyhow::bail!("unexpected reply from dino") };
+            let Response::Created { id, .. } = ask(req)? else { anyhow::bail!("unexpected reply from dino") };
             let Response::State { sessions, .. } = ask(Request::State)? else { return Ok(format!("Started session {id}.")) };
             Ok(match sessions.iter().find(|s| s.id == id) {
                 Some(s) => format!("Started {}", describe(s, &sessions, me)),

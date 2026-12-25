@@ -575,11 +575,11 @@ fn agent(o: &Opts) -> anyhow::Result<()> {
         chosen: false,
     };
     match crate::client::request(&req)? {
-        Response::Created { id } if by.is_some() => {
+        Response::Created { id, .. } if by.is_some() => {
             println!("{id}");
             Ok(())
         }
-        Response::Created { id } => crate::client::attach_raw(&id, false),
+        Response::Created { id, .. } => crate::client::attach_raw(&id, false),
         Response::Error { message } => anyhow::bail!(message),
         other => anyhow::bail!("unexpected reply from dino's background service: {other:?}"),
     }
