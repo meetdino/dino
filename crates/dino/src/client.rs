@@ -178,6 +178,11 @@ impl Control {
     }
 }
 
+/// The session this runs in, by id.
+pub fn session() -> Option<String> {
+    std::env::var("DINO_SESSION").ok().filter(|s| !s.is_empty())
+}
+
 pub fn request(req: &Request) -> io::Result<Response> {
     Control::open()?.request(req)
 }

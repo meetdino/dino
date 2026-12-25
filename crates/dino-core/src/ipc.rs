@@ -138,6 +138,9 @@ pub enum Request {
         /// The session starting it, by id: a shell whose AI line handed its request on.
         #[serde(default)]
         by: Option<String>,
+        /// The session `dino` was run in for it, by id: an agent's, or the user's own shell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_in: Option<String>,
         /// Run the agent on this provider's model (Settings → Providers) instead of its own account.
         #[serde(default)]
         route: Option<crate::providers::ProviderRoute>,

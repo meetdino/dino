@@ -207,6 +207,7 @@ impl Dir {
             host: None,
             prompt: None,
             by: None,
+            run_in: None,
             route: None,
             reveal: false,
             tmux: None,

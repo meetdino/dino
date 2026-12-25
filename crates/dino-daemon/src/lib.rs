@@ -1562,13 +1562,14 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             // A folder chosen that isn't one here (typed in a window on another Mac, say) is said as
             // such; any other starts in your home folder (a shell's folder since removed).
             Request::New { cwd: Some(cwd), host: None, chosen: true, .. } if !Path::new(&cwd).is_dir() => Response::Error { message: format!("There's no folder at {cwd}") },
-            Request::New { launcher, args, cwd, cols, rows, worktree, controls, host, prompt, by, route, reveal, tmux, stay, chosen: _ } => {
+            Request::New { launcher, args, cwd, cols, rows, worktree, controls, host, prompt, by, run_in, route, reveal, tmux, stay, chosen: _ } => {
                 // A shell's "prompt" is a line typed at its prompt (a script opened with dino, a
                 // man page), not an argument; a tmux session to attach to takes its place.
                 let shell = launcher == "shell";
                 let tmux = tmux.filter(|t| shell && host.is_none() && dino_core::settings::Tmux::valid_name(t));
                 let (prompt, line) = if shell { (None, prompt.filter(|_| tmux.is_none())) } else { (prompt, None) };
-                let launch = Launch { cols, rows, controls, host, prompt, started_by: by, route, stay, ..Launch::new(&launcher, args, cwd) };
+                let launch =
+                    Launch { cols, rows, controls, host, prompt, agents: by.iter().chain(&run_in).any(|id| peers::has_agent(d, id)), started_by: by, route, stay, ..Launch::new(&launcher, args, cwd) };
                 match if worktree { spawn_in_worktree(d, launch) } else { spawn_or_give(d, launch) } {
                     Ok((id, given)) => {
                         let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned();
@@ -2010,6 +2011,8 @@ struct Launch {
     scheduled: Option<String>,
     /// The session whose agent is starting it, by id.
     started_by: Option<String>,
+    /// An agent asks for it: its prompt is another agent's message, not the user's.
+    agents: bool,
     /// Over SSH, on this host; a restored session keeps its own.
     host: Option<String>,
     /// On a provider's model instead of the agent's own account; a restored session keeps its own.
@@ -2042,7 +2045,7 @@ fn spawn(d: &Daemon, launch: Launch) -> anyhow::Result<String> {
 
 /// The same, and whether it's a session that was there already (`Response::Created`).
 fn spawn_or_give(d: &Daemon, launch: Launch) -> anyhow::Result<(String, bool)> {
-    let Launch { launcher, mut args, cwd, cols, rows, restore, name, mut prompt, mut controls, scheduled, started_by, host, route, stay, receiver, why } = launch;
+    let Launch { launcher, mut args, cwd, cols, rows, restore, name, mut prompt, mut controls, scheduled, started_by, agents, host, route, stay, receiver, why } = launch;
     // A prompt typed among the agent's arguments (`dino new claude … "fix it"`) is given once, as
     // the session starts, and kept apart from them: a session resuming its conversation (dinod
     // restarted, unarchived, taken over) would otherwise be asked it again. One saved with it in
@@ -2054,6 +2057,9 @@ fn spawn_or_give(d: &Daemon, launch: Launch) -> anyhow::Result<(String, bool)> {
         } else if restore.is_some() {
             args = rest;
         }
+    }
+    if let Some(p) = prompt.as_deref().filter(|_| agents) {
+        dino_core::agent::check_message(p)?;
     }
     // A new session told which conversation to go on with (`dino claude --resume <id>`) is that
     // conversation's. One dino has already is its session. A run that answers and exits (`-p`) is
@@ -5780,6 +5786,7 @@ mod tests {
             host: None,
             prompt: None,
             by: None,
+            run_in: None,
             route: None,
             reveal: false,
             tmux: None,

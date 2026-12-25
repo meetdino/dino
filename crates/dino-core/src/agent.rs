@@ -754,6 +754,25 @@ pub fn check_prompt(prompt: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `c` shows as nothing: white space, a control character, or one of Unicode's
+/// Default_Ignorable_Code_Point (a zero-width space, a direction mark).
+fn unseen(c: char) -> bool {
+    let ignorable = matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}');
+    ignorable || c.is_whitespace() || c.is_control()
+}
+
+/// What an agent has for another is a message to it: not one of its commands (`/clear`), nor its
+/// shell's (`!ls`), which it would be by how it begins, whatever that can't be seen comes first (some
+/// of it isn't typed, some the agent drops). No wall: a program of the user's can do all the user can.
+pub fn check_message(text: &str) -> anyhow::Result<()> {
+    if let Some(c @ ('!' | '/')) = text.chars().find(|c| !unseen(*c)) {
+        anyhow::bail!("a message from another agent can't begin with {c}, which would make it a command there: put a word before it");
+    }
+    Ok(())
+}
+
 /// `args` have one of `flags` (alone, or as `--flag=value`), or start with one of `commands`
 /// (after the script, for an agent Node runs: `node /…/bin/qwen serve`).
 pub(crate) fn runs_with(args: &[String], flags: &[&str], commands: &[&str]) -> bool {
@@ -777,6 +796,16 @@ pub(crate) fn control_args(a: &dyn Agent, mode: Option<&str>, model: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_agent_sends_another_is_a_message() {
+        for text in ["!ls", "/clear", " \t\r\n!ls", "\u{a0}/clear", "\u{3000}!ls", "\u{200b}\u{feff}!ls", "\u{1b}/clear", "\u{2060}\u{fe0f} /x", "/Users/me/a.txt is wrong", "!"] {
+            assert!(check_message(text).unwrap_err().to_string().contains("put a word before it"), "{text:?}");
+        }
+        for text in ["see /Users/me/a.txt", "hi!", "two\n!lines", "x\n/clear", "¡hola!", "- !ls", "🙂 /ok", "é", ""] {
+            assert!(check_message(text).is_ok(), "{text:?}");
+        }
+    }
 
     #[test]
     fn a_hand_run_agents_account_comes_from_its_keys_tokens_and_endpoints() {

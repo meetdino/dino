@@ -251,6 +251,7 @@ in_both_shells! {
     a_draft_is_one_until_its_sent_or_deleted
     what_claude_suggests_in_its_input_is_no_draft
     a_message_waits_while_the_input_is_for_something_else
+    what_an_agent_sends_another_is_a_message
 }
 
 /// One at a time: each runs several Claudes, and measures what they do in seconds.
@@ -2626,4 +2627,51 @@ fn a_message_waits_while_the_input_is_for_something_else() {
         wait(20, "both given", || lab.prompts(&c).ends_with(&["my half".into(), "second".into()]).then_some(()));
         lab.ask(json!({"type": "kill", "id": id}));
     }
+}
+
+/// What an agent has for another is a message there, by each way it has to give one; one that would be
+/// a command, by how it begins, isn't taken, and the sender is told what to do. The user's own are as
+/// they type them.
+fn what_an_agent_sends_another_is_a_message() {
+    let Some(lab) = Lab::if_installed("words") else { return };
+    let peer = lab.new_session("claude", &[]);
+    let shell = lab.new_session("shell", &[]);
+    lab.turn(&peer, "one");
+    let id = lab.shell_with("claude");
+    lab.turn(&id, "one");
+    let (c, _) = lab.idle_on(&id);
+    let file = |n: usize| lab.dir.join(format!("FILE-{n}"));
+    let prompts = || lab.prompts(&c).len();
+    let send = |text: &str| lab.mcp(&peer, &[("send_message", json!({"session": id, "text": text}))]).remove(0);
+    let cli = |from: &str, text: &str| {
+        let mut dino = Command::new(lab.dir.join("bin/dino"));
+        lab.env(&mut dino);
+        let out = dino.env("DINO_SESSION", from).current_dir(lab.proj()).args(["new", "claude", "--resume", &c, text]).output().unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    std::thread::sleep(Duration::from_secs(2));
+    let before = prompts();
+    let touch = |n: usize| format!("touch {}", file(n).display());
+    for (n, text) in [format!("!{}", touch(0)), format!(" \n\t!{}", touch(1)), format!("\u{200b}!{}", touch(2)), "/clear".into(), "\u{feff} /clear".into()].into_iter().enumerate() {
+        for told in [send(&text), cli(&peer, &text)] {
+            assert!(told.contains("put a word before it"), "{text:?}: {told}");
+        }
+        let new = lab.mcp(&peer, &[("create_session", json!({"agent": "claude", "cwd": lab.proj(), "prompt": text}))]).remove(0);
+        assert!(new.contains("put a word before it"), "{text:?}: {new}");
+        assert!(!file(n).exists());
+    }
+    lab.dino(&["restart"]);
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!((prompts(), lab.queued(&id), lab.idle_on(&id).0.as_str()), (before, 0, c.as_str()), "none given, then or later");
+    // Only how it begins counts.
+    let text = format!("look at /tmp first\n!{}\n/clear", touch(3));
+    assert!(send(&text).starts_with("Sent"));
+    wait(20, "it given", || lab.prompts(&c).last().is_some_and(|p| p.starts_with("look at /tmp")).then_some(()));
+    lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!file(3).exists() && lab.idle_on(&id).0 == c);
+    // The user's, from their own shell.
+    let said = cli(&shell, &format!("!{}", touch(4)));
+    wait(20, "it run", || file(4).exists().then_some(()));
+    assert!(!said.contains("put a word"), "{said}");
 }

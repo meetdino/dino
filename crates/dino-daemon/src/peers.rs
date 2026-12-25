@@ -58,7 +58,9 @@ pub(crate) fn start(d: &Daemon, launcher: &str, cwd: Option<String>, prompt: Opt
     anyhow::ensure!(dir.is_dir(), "{} isn't a folder", dir.display());
     check_trust(&l, &dir, worktree)?;
     let prompt = prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
-    let launch = Launch { prompt, started_by: by, ..Launch::new(&l.short, vec![], Some(dir.display().to_string())) };
+    // (WhatsApp's receiver asks for the user.)
+    let agents = by.as_deref().is_none_or(|by| !is_receiver(d, by));
+    let launch = Launch { prompt, agents, started_by: by, ..Launch::new(&l.short, vec![], Some(dir.display().to_string())) };
     let id = if worktree { spawn_in_worktree(d, launch)?.0 } else { spawn(d, launch)? };
     save(d);
     Ok(id)
@@ -110,6 +112,7 @@ pub(crate) fn message(d: &Daemon, id: &str, text: &str, by: Option<String>) -> a
     // What it's told it passes on as the user's: only the user tells it things (WhatsApp, the Mac).
     anyhow::ensure!(!is_receiver(d, id), "{} is WhatsApp's receiver, which takes messages only from the user", called(&s));
     check(d, &s, text, false)?;
+    dino_core::agent::check_message(text)?;
     match not_ready(d, &s) {
         Some(NotReady::Busy(why)) => anyhow::bail!("{why}; message it once that's over"),
         Some(NotReady::Draft) => anyhow::bail!("{} has unsent text at the Mac; message it once that's sent", called(&s)),
@@ -125,6 +128,11 @@ pub(crate) fn message(d: &Daemon, id: &str, text: &str, by: Option<String>) -> a
     hand(d, &s, m)?;
     *s.messaged_by.lock().unwrap() = by;
     Ok(())
+}
+
+/// Session `id` has an agent now, not only a shell of the user's.
+pub(crate) fn has_agent(d: &Daemon, id: &str) -> bool {
+    find(d, id).is_ok_and(|s| s.agent_now() != "shell")
 }
 
 /// What the user calls session `s`: the name they gave it, else dino's.

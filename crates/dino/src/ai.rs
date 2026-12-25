@@ -568,6 +568,7 @@ fn agent(o: &Opts) -> anyhow::Result<()> {
         host: None,
         prompt: Some(format!("{}{}", o.words, context.unwrap_or_default())),
         by: by.clone(),
+        run_in: None,
         route: None,
         reveal: false,
         tmux: None,
