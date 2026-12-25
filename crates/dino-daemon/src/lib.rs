@@ -2547,7 +2547,8 @@ fn local_spec(
         .zip(model.as_deref())
         .and_then(|((r, a), m)| a.provider_wiring_for(&base(&route_path(&r.provider)), r.format?, m, providers::model(&r.provider, m).as_ref()));
     // The repo's environment first: dino's own wiring must win, or metering and hooks break.
-    let mut env: HashMap<String, String> = repo.into_iter().collect();
+    let in_full = adapter.and_then(|a| a.in_full()).map(|(k, v)| (k.to_string(), v.to_string()));
+    let mut env: HashMap<String, String> = in_full.into_iter().chain(repo).collect();
     env.extend(wiring_env);
     if let Some((penv, pargs)) = provider.clone() {
         env.extend(penv);
@@ -3038,10 +3039,12 @@ fn attach(d: &Arc<Daemon>, s: &Arc<Session>, mut stream: UnixStream, cols: u16, 
     Ok(())
 }
 
-/// What the own record of `s`'s agent says it's doing (see `Agent::says`), while it runs here.
+/// What the own record of `s`'s agent says it's doing (see `Agent::says`), while it runs here; that
+/// it asks, too, by its screen, before the record does.
 fn says(s: &Session) -> Option<Says> {
     let pid = s.agent_pid().filter(|_| s.host.is_none() && !s.pane.is_exited())?;
-    s.adapter()?.says(pid)
+    let a = s.adapter()?;
+    a.says(pid).map(|now| if now == Says::Rests { a.asks(Some(pid), &s.pane.text(0)).map_or(now, Says::Asks) } else { now })
 }
 
 /// The session's usage and activity.
@@ -8234,6 +8237,10 @@ while (1) {
         // started an empty one.
         let lost = typed::Typed { args: words(&["--permission-mode", "bypassPermissions"]), ..t.clone() };
         assert_eq!(typed::command_line(&d, &lost), None);
+        // On its conversation: in full, with no question about it first.
+        let known = typed::Typed { conversation: Some("0b9f".into()), config: Some(("CLAUDE_CONFIG_DIR".into(), "/x y".into())), ..lost.clone() };
+        let line = typed::command_line(&d, &known).unwrap();
+        assert!(line.starts_with("CLAUDE_CONFIG_DIR='/x y' CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=1000000000 claude "), "{line}");
 
         // dinod restarts: the view is typed again in its shell.
         save_live_screens(&d, true);

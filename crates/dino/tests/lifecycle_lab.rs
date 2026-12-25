@@ -231,6 +231,7 @@ in_both_shells! {
     an_agent_at_rest_isnt_told_to_go_on_for_an_earlier_cut
     an_agent_never_comes_back_without_the_users_own_settings
     a_message_whose_agent_dies_before_its_return_isnt_lost
+    an_old_long_conversation_comes_back_in_full
 }
 
 /// One at a time: each runs several Claudes, and measures what they do in seconds.
@@ -305,6 +306,8 @@ impl Lab {
             .env("HTTP_PROXY", "http://127.0.0.1:9")
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            // It goes by the flags it has stored, all the same (see `long_ago`).
+            .env("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF", "1")
             .env("DISABLE_AUTOUPDATER", "1")
             .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", d.join("bin").display()))
             .env("SHELL", self.shell)
@@ -448,7 +451,7 @@ impl Lab {
     fn outside(&self, name: &str, args: &[&str]) {
         let d = &self.dir;
         let cmd = format!(
-            "env HOME={} CLAUDE_CONFIG_DIR={} HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost ANTHROPIC_BASE_URL=http://127.0.0.1:{} ANTHROPIC_AUTH_TOKEN=lab-not-a-key CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 {} {}",
+            "env HOME={} CLAUDE_CONFIG_DIR={} HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost ANTHROPIC_BASE_URL=http://127.0.0.1:{} ANTHROPIC_AUTH_TOKEN=lab-not-a-key CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF=1 {} {}",
             d.join("home").display(),
             d.join("home/.claude").display(),
             self.port,
@@ -533,6 +536,36 @@ impl Lab {
     }
 
     /// How many messages wait for `id`'s agent.
+    /// Conversation `c` as it is after seven hours away, 250,000 tokens long, with the summary Claude
+    /// Code writes of a long one in the background: from here on it asks, as it's resumed, whether to
+    /// go on from that summary or in full. Only where Anthropic turned that on (the flags).
+    fn long_ago(&self, c: &str) {
+        let projects = std::fs::read_dir(self.dir.join("home/.claude/projects")).unwrap().flatten();
+        let file = projects.map(|d| d.path().join(format!("{c}.jsonl"))).find(|p| p.exists()).unwrap();
+        let mut rows: Vec<Value> = std::fs::read_to_string(&file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let then = Command::new("/bin/date").args(["-u", "-v-7H", "+%FT%T.000Z"]).output().unwrap().stdout;
+        let then = String::from_utf8(then).unwrap().trim().to_string();
+        for r in rows.iter_mut() {
+            if r["timestamp"].is_string() {
+                r["timestamp"] = then.clone().into();
+            }
+            if r["message"]["usage"].is_object() {
+                r["message"]["usage"]["cache_read_input_tokens"] = 250_000.into();
+            }
+        }
+        std::fs::write(&file, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let last = rows.iter().rfind(|r| r["type"] == "assistant").unwrap();
+        let message = json!({"type": "user", "message": {"role": "user", "content": "THE SUMMARY"}, "isVisibleInTranscriptOnly": true, "isCompactSummary": true, "uuid": last["uuid"], "timestamp": last["timestamp"]});
+        let summary = json!({"version": 7, "sessionId": c, "agentKey": "main", "model": last["message"]["model"], "cliVersion": last["version"], "createdAt": last["timestamp"], "precomputedAtUuid": last["uuid"], "preCompactTokens": 250_000, "readyDurationMs": 1000, "summaryText": "THE SUMMARY", "summaryMessages": [message], "preserveUuids": [last["uuid"]], "attempt": 1, "groupsPreserved": 1, "totalGroups": 2, "forkAssistantMessageCount": 1, "totalUsage": {"input_tokens": 1, "output_tokens": 1}});
+        std::fs::create_dir_all(file.with_extension("")).unwrap();
+        std::fs::write(file.with_extension("").join("precompact.json"), summary.to_string()).unwrap();
+        let config = self.dir.join("home/.claude/.claude.json");
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        let flags = json!({"tengu_amber_packet": true, "tengu_gleaming_fair_reuse": true, "tengu_sepia_moth": true});
+        (v["cachedFeatureFlags"], v["cachedGrowthBookFeatures"]) = (flags.clone(), flags);
+        std::fs::write(config, v.to_string()).unwrap();
+    }
+
     fn queued(&self, id: &str) -> usize {
         self.session(id)["queued"].as_array().map_or(0, |q| q.len())
     }
@@ -2308,5 +2341,55 @@ fn a_run_cut_short_isnt_listed_as_finished() {
         lab.dino(&["restart"]);
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!((status(&lab, &cut), status(&lab, &done)), ("exited".into(), "ended".into()), "handed over, crash: {crash}");
+    }
+}
+
+/// An old, long conversation comes back in full, whatever took its agent down, in its row and in the
+/// shell it was typed in: Claude Code would ask first whether to go on from a summary, with that
+/// chosen, and wait there with nobody at the Mac.
+fn an_old_long_conversation_comes_back_in_full() {
+    let Some(mut lab) = Lab::if_installed("in-full") else { return };
+    let started = |lab: &Lab, typed: bool| {
+        let id = if typed { lab.shell_with("claude") } else { lab.new_session("claude", &[]) };
+        lab.turn(&id, "one");
+        lab.turn(&id, "two");
+        let (c, pid) = lab.idle_on(&id);
+        // Long enough that it's saved.
+        std::thread::sleep(Duration::from_secs(4));
+        (id, c, pid)
+    };
+    // As a plain `claude --resume` has it.
+    let (id, c, _) = started(&lab, false);
+    lab.ask(json!({"type": "kill", "id": id}));
+    wait(20, "it gone", || lab.on(&c).is_empty().then_some(()));
+    lab.long_ago(&c);
+    lab.outside("asks", &["--resume", &c]);
+    assert!(lab.outside_screen("asks").contains("Resume from summary"), "{}", lab.outside_screen("asks"));
+    for way in ["killed", "restarted", "resumed"] {
+        for typed in [false, true] {
+            let (id, c, pid) = started(&lab, typed);
+            match way {
+                "restarted" => lab.stop(),
+                "resumed" => {
+                    lab.send(&id, "/exit");
+                    wait(20, "it ended", || lab.on(&c).is_empty().then_some(()));
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                _ => {}
+            }
+            lab.long_ago(&c);
+            match way {
+                "restarted" => lab.start(),
+                "resumed" => assert_eq!(lab.ask(json!({"type": "resume", "id": id}))["type"], "ok"),
+                _ => {
+                    signal(pid, libc::SIGKILL);
+                    wait(10, "it gone", || (!lab.claudes().iter().any(|c| c.0 == pid)).then_some(()));
+                }
+            }
+            lab.ask(json!({"type": "user_message", "id": id, "text": "three", "from": "lab"}));
+            let answer = within(30, || lab.pong(&id).filter(|(_, w)| w == "three"));
+            assert_eq!(answer.map(|a| a.0), Some(3), "{way}, typed: {typed}: {}\n{}", lab.session(&id)["activity"], lab.screen(&id));
+            lab.ask(json!({"type": "kill", "id": id}));
+        }
     }
 }

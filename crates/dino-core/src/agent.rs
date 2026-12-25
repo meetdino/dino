@@ -273,6 +273,10 @@ pub trait Agent: Sync {
     fn resume_args(&self, session: &str) -> (Vec<String>, Vec<String>) {
         self.session_args(&mut Some(session.to_string()), true)
     }
+    /// What its environment says for a conversation it resumes to come back in full, with no question.
+    fn in_full(&self) -> Option<(&'static str, &'static str)> {
+        None
+    }
     /// `c`, as it will run when it resumes conversation `session`: what that keeps, and the mode
     /// it falls back to.
     fn resumed(&self, _session: &str, c: Controls) -> Controls {
@@ -351,7 +355,10 @@ pub trait Agent: Sync {
     fn asks(&self, pid: Option<u32>, screen: &str) -> Option<String> {
         match pid.and_then(|p| self.says(p)) {
             Some(Says::Asks(what)) => Some(what),
-            Some(_) => None,
+            Some(Says::Works) => None,
+            // A question it starts with is on its screen before its record has it: in the last line,
+            // where at rest its input's own is, not anywhere in the conversation above.
+            Some(Says::Rests) => self.asking(screen.trim_end().lines().last()?),
             None => self.asking(screen),
         }
     }

@@ -373,6 +373,12 @@ impl Agent for Claude {
         (vec![], vec![flag.into(), uuid])
     }
 
+    // Long and old, it asks whether to go on from a summary instead, that chosen (2.1.358): from this
+    // many tokens on, more than any has. There may be nobody to answer.
+    fn in_full(&self) -> Option<(&'static str, &'static str)> {
+        Some(("CLAUDE_CODE_RESUME_TOKEN_THRESHOLD", "1000000000"))
+    }
+
     // `--resume <parent> --fork-session` copies the conversation into a new one (Claude Code 2.1),
     // given its id up front with `--session-id`. The copy starts without the original's "allow for
     // this session" grants.
@@ -409,10 +415,11 @@ impl Agent for Claude {
         true
     }
 
-    /// Its dialogs before it writes a session file (the folder's trust, its warning about bypass)
-    /// each end in "esc to cancel".
+    /// Its dialogs before its session file says so (the folder's trust, its warning about bypass,
+    /// whether to resume in full) each end in "enter to confirm · esc to cancel", or to decline.
     fn asking(&self, screen: &str) -> Option<String> {
-        screen.to_lowercase().contains("esc to cancel").then(|| "Claude asks".into())
+        let screen = screen.to_lowercase();
+        (screen.contains("esc to cancel") || screen.contains("enter to confirm · esc to")).then(|| "Claude asks".into())
     }
 
     fn starting(&self, pid: u32) -> bool {
@@ -753,6 +760,14 @@ mod tests {
         assert_eq!((claude.busy(pid), claude.says(pid)), (Some(false), Some(Says::Asks("Claude asks".into()))));
         std::fs::write(config.join(format!("sessions/{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"{uuid}","status":"waiting","waitingFor":"dialog open"}}"#)).unwrap();
         assert_eq!(claude.says(pid), Some(Says::Asks("A menu is open in Claude".into())));
+        // As it starts, its question is on the screen a moment before its file has it. Not so what
+        // the conversation above its input says.
+        std::fs::write(config.join(format!("sessions/{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"{uuid}","status":"idle"}}"#)).unwrap();
+        let footer = "enter to confirm · esc to";
+        for how in ["cancel", "decline", "resume"] {
+            assert!(claude.asks(Some(pid), &format!("❯ 1. Yes\n  2. No\n  {footer} {how}\n\n")).is_some(), "{how}");
+        }
+        assert_eq!(claude.asks(Some(pid), &format!("It says {footer} cancel\n────\n❯ \n────\n  ⏵⏵ auto mode on\n")), None);
         std::fs::remove_dir_all(&config).unwrap();
     }
 

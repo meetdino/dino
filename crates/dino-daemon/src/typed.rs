@@ -231,7 +231,8 @@ fn lost(t: &Typed) -> bool {
 pub(crate) fn command_line(d: &Daemon, t: &Typed) -> Option<String> {
     let a = agent(&t.agent)?;
     let bin = dino_core::KNOWN_AGENTS.iter().find(|k| k.id == t.agent)?.bin;
-    let config = t.config.as_ref().map(|(k, v)| format!("{k}={} ", dino_core::ssh::quote(v))).unwrap_or_default();
+    let in_full = a.in_full().filter(|_| t.conversation.is_some());
+    let config: String = t.config.iter().map(|(k, v)| (k.as_str(), v.as_str())).chain(in_full).map(|(k, v)| format!("{k}={} ", dino_core::ssh::quote(v))).collect();
     let line = |words: Vec<String>| config.clone() + &std::iter::once(bin.to_string()).chain(words).map(|w| dino_core::ssh::quote(&w)).collect::<Vec<_>>().join(" ");
     if let Some(view) = a.view(&t.args) {
         return Some(line(view));
