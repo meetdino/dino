@@ -695,8 +695,8 @@ struct Terminals: View {
                 let split = model.shownSplit
                 let layout = PaneLayout(split: split, selected: model.selected, size: geo.size)
                 ZStack(alignment: .topLeading) {
-                    // Every session stays mounted; only the selected one (and the rest of its split) draws.
-                    ForEach(model.sessions) { s in
+                    // Each stays mounted (see `keptSessions`); only the selected one (and the rest of its split) draws.
+                    ForEach(model.keptSessions) { s in
                         let rect = layout.surface(s.id)
                         let state = model.terminal(for: s.id)
                         TerminalPane(model: model, state: state, id: s.id, visible: rect != nil, focused: s.id == model.selected)
