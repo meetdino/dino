@@ -233,8 +233,10 @@ pub(crate) fn command_line(d: &Daemon, shell: &str, t: &Typed) -> Option<String>
     let a = agent(&t.agent)?;
     let bin = dino_core::KNOWN_AGENTS.iter().find(|k| k.id == t.agent)?.bin;
     let config = t.config.as_ref().map(|(k, v)| format!("{k}={} ", dino_core::ssh::quote(v))).unwrap_or_default();
+    // The user's own value, from their shell's startup file, wins.
     let in_full = a.in_full().filter(|_| t.conversation.is_some()).map(|(k, v)| match shell.rsplit('/').next() {
-        Some("zsh" | "bash" | "sh" | "dash" | "ksh" | "fish" | "nu") => format!("{k}={v} "),
+        Some("zsh" | "bash" | "sh" | "dash" | "ksh") => format!("{k}=${{{k}:-{v}}} "),
+        Some("fish" | "nu") => format!("{k}={v} "),
         _ => String::new(),
     });
     let config = config + &in_full.unwrap_or_default();

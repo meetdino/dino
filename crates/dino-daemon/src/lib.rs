@@ -8240,7 +8240,7 @@ while (1) {
         // On its conversation: in full, with no question about it first.
         let known = typed::Typed { conversation: Some("0b9f".into()), config: Some(("CLAUDE_CONFIG_DIR".into(), "/x y".into())), ..lost.clone() };
         let line = typed::command_line(&d, "/bin/zsh", &known).unwrap();
-        assert!(line.starts_with("CLAUDE_CONFIG_DIR='/x y' CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=1000000000 claude "), "{line}");
+        assert!(line.starts_with("CLAUDE_CONFIG_DIR='/x y' CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=${CLAUDE_CODE_RESUME_TOKEN_THRESHOLD:-1000000000} claude "), "{line}");
         let plain = typed::Typed { config: None, ..known };
         assert!(typed::command_line(&d, "/bin/tcsh", &plain).unwrap().starts_with("claude "));
 
