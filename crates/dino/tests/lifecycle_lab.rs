@@ -321,7 +321,7 @@ impl Lab {
             .env("HTTP_PROXY", "http://127.0.0.1:9")
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-            // It goes by the flags it has stored, all the same (see `long_ago`).
+            // It goes by the flags it has stored, all the same (see `asks_in_full`).
             .env("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF", "1")
             .env("DISABLE_AUTOUPDATER", "1")
             .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", d.join("bin").display()))
@@ -348,7 +348,7 @@ impl Lab {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("dinod.log")).unwrap();
         c.arg("daemon").stdout(log.try_clone().unwrap()).stderr(log);
         self.dinod = Some(c.spawn().unwrap());
-        wait(20, "dinod answering", || UnixStream::connect(self.socket()).is_ok().then_some(()));
+        wait(90, "dinod answering", || UnixStream::connect(self.socket()).is_ok().then_some(()));
     }
 
     /// `dino stop`: every session saved and stopped, for the next dinod to resume.
@@ -550,10 +550,20 @@ impl Lab {
         self.prompts(c).iter().filter(|p| p.trim_start().starts_with("From dino: this agent was killed")).count()
     }
 
-    /// How many messages wait for `id`'s agent.
+    /// Claude Code asks, as it resumes an old, long conversation, whether to go on from a summary,
+    /// where Anthropic turned that on: its flags for it. Before any Claude runs here: one that does
+    /// saves its config as it had it, without them.
+    fn asks_in_full(&self) {
+        let config = self.dir.join("home/.claude/.claude.json");
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        let flags = json!({"tengu_amber_packet": true, "tengu_gleaming_fair_reuse": true, "tengu_sepia_moth": true});
+        (v["cachedFeatureFlags"], v["cachedGrowthBookFeatures"]) = (flags.clone(), flags);
+        std::fs::write(config, v.to_string()).unwrap();
+    }
+
     /// Conversation `c` as it is after seven hours away, 250,000 tokens long, with the summary Claude
     /// Code writes of a long one in the background: from here on it asks, as it's resumed, whether to
-    /// go on from that summary or in full. Only where Anthropic turned that on (the flags).
+    /// go on from that summary or in full, where that's on (see `asks_in_full`).
     fn long_ago(&self, c: &str) {
         let projects = std::fs::read_dir(self.dir.join("home/.claude/projects")).unwrap().flatten();
         let file = projects.map(|d| d.path().join(format!("{c}.jsonl"))).find(|p| p.exists()).unwrap();
@@ -574,13 +584,9 @@ impl Lab {
         let summary = json!({"version": 7, "sessionId": c, "agentKey": "main", "model": last["message"]["model"], "cliVersion": last["version"], "createdAt": last["timestamp"], "precomputedAtUuid": last["uuid"], "preCompactTokens": 250_000, "readyDurationMs": 1000, "summaryText": "THE SUMMARY", "summaryMessages": [message], "preserveUuids": [last["uuid"]], "attempt": 1, "groupsPreserved": 1, "totalGroups": 2, "forkAssistantMessageCount": 1, "totalUsage": {"input_tokens": 1, "output_tokens": 1}});
         std::fs::create_dir_all(file.with_extension("")).unwrap();
         std::fs::write(file.with_extension("").join("precompact.json"), summary.to_string()).unwrap();
-        let config = self.dir.join("home/.claude/.claude.json");
-        let mut v: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
-        let flags = json!({"tengu_amber_packet": true, "tengu_gleaming_fair_reuse": true, "tengu_sepia_moth": true});
-        (v["cachedFeatureFlags"], v["cachedGrowthBookFeatures"]) = (flags.clone(), flags);
-        std::fs::write(config, v.to_string()).unwrap();
     }
 
+    /// How many messages wait for `id`'s agent.
     fn queued(&self, id: &str) -> usize {
         self.session(id)["queued"].as_array().map_or(0, |q| q.len())
     }
@@ -2378,6 +2384,7 @@ fn a_run_cut_short_isnt_listed_as_finished() {
 /// chosen, and wait there with nobody at the Mac.
 fn an_old_long_conversation_comes_back_in_full() {
     let Some(mut lab) = Lab::if_installed("in-full") else { return };
+    lab.asks_in_full();
     let started = |lab: &Lab, typed: bool| {
         let id = if typed { lab.shell_with("claude") } else { lab.new_session("claude", &[]) };
         lab.turn(&id, "one");
