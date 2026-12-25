@@ -122,7 +122,7 @@ fn end_there(d: &Daemon, s: &Session, agent: &str, e: &RunningElsewhere) -> bool
     }
     let tty = tty_of(pid).filter(|_| !e.headless);
     leaving(d, Some(pid));
-    if let Err(e) = stop(pid) {
+    if let Err(e) = stop(pid, 5) {
         eprintln!("{} dinod: session {}: {e}", stamp(), s.id);
         return false;
     }

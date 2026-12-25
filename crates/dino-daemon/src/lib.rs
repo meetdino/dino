@@ -796,7 +796,7 @@ fn log_exits() {
             libc::write(2, msg.as_ptr().cast(), msg.len());
             // The build cache's server stops with dinod, and the WhatsApp bot (its process group).
             let server = build_cache::SERVER_PID.load(Ordering::Relaxed);
-            if server > 0 {
+            if build_cache::own_child(server) {
                 libc::kill(server, libc::SIGTERM);
             }
             let bot = whatsapp::PID.load(Ordering::Relaxed);
@@ -1280,26 +1280,13 @@ fn tmux_tab(s: Arc<Session>, name: String) {
                 Some(_) => {}
                 None if tmux::stuck(socket) => {
                     say_in(&s, "tmux isn't answering, so this is a plain shell (Settings → tmux)");
-                    stop_quickly(fg);
+                    let _ = stop(fg, 1);
                     return;
                 }
                 None => {}
             }
         }
     });
-}
-
-/// SIGTERM, then SIGKILL if it's still there a second later.
-fn stop_quickly(pid: u32) {
-    let alive = || unsafe { libc::kill(pid as i32, 0) == 0 };
-    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-    let deadline = Instant::now() + std::time::Duration::from_secs(1);
-    while alive() && Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    if alive() {
-        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-    }
 }
 
 /// A line from dino in session `s`'s terminal, as its output: `▲▲ dino  text`.
@@ -4079,13 +4066,16 @@ fn adopt(d: &Daemon, f: FoundSession, cwd: Option<String>) -> anyhow::Result<Str
     if f.source == Source::Cloud {
         return spawn(d, Launch::new(&launcher, a.cloud_args(&f.session_id), cwd.or(f.cwd.clone())));
     }
-    let running = f.pid.filter(|_| f.source == Source::Running);
+    // Asked again: it may have ended since the app listed it, and its number be another's.
+    let now = f.pid.filter(|_| f.source == Source::Running).and_then(|pid| a.running(&dino_core::procinfo::processes()).into_iter().find(|r| r.pid == Some(pid)));
     // One whose conversation dino can't tell (see `found::Unsure`) has nothing to continue here:
     // stopping it would leave its conversation for a new one. Asked of it now too, whatever the
     // app asking had.
-    if let Some(u) = f.unsure.clone().or_else(|| running.filter(|_| f.session_id.is_empty()).and_then(|pid| found::unsure(&f.agent, pid))) {
+    if let Some(u) = f.unsure.as_ref().or_else(|| now.as_ref()?.unsure.as_ref()) {
         anyhow::bail!("{} It keeps running in {}.", u.why, f.terminal.as_deref().unwrap_or("its terminal"));
     }
+    anyhow::ensure!(now.as_ref().is_none_or(|r| r.session_id == f.session_id), "it's on another conversation by now, so it's left running where it is");
+    let running = now.as_ref().and_then(|r| r.pid);
     let in_place = f.args.iter().any(|a| a == dino_core::agent::SETTINGS_IN_PLACE);
     anyhow::ensure!(!in_place, "it runs with settings given on its command line, which dino doesn't keep (they may hold keys): it's left where it is");
     let held = holder(d, &f.session_id, false);
@@ -4108,7 +4098,7 @@ fn adopt(d: &Daemon, f: FoundSession, cwd: Option<String>) -> anyhow::Result<Str
         anyhow::ensure!(a.busy(pid) != Some(true), "it's still working; try again when its turn finishes");
         tty = tty_of(pid);
         runner::leaving(d, Some(pid));
-        stop(pid)?;
+        stop(pid, 5)?;
     }
     if let Some(h) = held {
         continue_here(d, &h)?;
@@ -4356,22 +4346,22 @@ fn tty_of(pid: u32) -> Option<String> {
     (!tty.is_empty() && tty != "??").then(|| format!("/dev/{tty}"))
 }
 
-/// SIGTERM, then SIGKILL if it hasn't exited after a few seconds.
-fn stop(pid: u32) -> anyhow::Result<()> {
-    let signal = |sig| unsafe { libc::kill(pid as libc::pid_t, sig) } == 0;
-    let alive = || signal(0);
-    signal(libc::SIGTERM);
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    while alive() && Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+/// Process `pid` stopped: SIGTERM, then SIGKILL if it hasn't exited in `secs`. That one alone, not
+/// what has its number once it's gone.
+fn stop(pid: u32, secs: u64) -> anyhow::Result<()> {
+    let Some(p) = dino_core::procinfo::process(pid) else { return Ok(()) };
+    let alive = || dino_core::procinfo::alive(pid, p.started_us);
+    for (sig, ms) in [(libc::SIGTERM, secs * 1000), (libc::SIGKILL, 200)] {
+        if alive() {
+            // SAFETY: a signal to a process just seen to be the one it was.
+            unsafe { libc::kill(pid as libc::pid_t, sig) };
+        }
+        let since = Instant::now();
+        while alive() && since.elapsed().as_millis() < ms.into() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
-    if alive() {
-        signal(libc::SIGKILL);
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    if alive() {
-        anyhow::bail!("couldn't stop process {pid}");
-    }
+    anyhow::ensure!(!alive(), "couldn't stop process {pid}");
     Ok(())
 }
 
@@ -5918,6 +5908,45 @@ mod tests {
         assert!(session(&d, &ended).pane.is_exited());
         kill(&d, &first);
         kill(&d, &ended);
+    }
+
+    /// Continued here from a list that's a while old, its Claude quit since: what has its number now
+    /// isn't stopped in its place.
+    #[test]
+    fn continuing_a_session_that_quit_stops_nothing_else() {
+        let claude = LauncherInfo {
+            short: "claude".into(),
+            agent_id: "claude".into(),
+            label: "Claude Code".into(),
+            program: "/bin/cat".into(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![claude]);
+        let mut other = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let listed = FoundSession {
+            source: Source::Running,
+            agent: "claude".into(),
+            session_id: new_uuid(),
+            title: "It".into(),
+            cwd: None,
+            updated_at: 0,
+            pid: Some(other.id()),
+            status: None,
+            terminal: None,
+            args: vec![],
+            url: None,
+            tmux: None,
+            unsure: None,
+        };
+        let id = adopt(&d, listed, None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(other.try_wait().unwrap().is_none(), "it runs on");
+        other.kill().unwrap();
+        other.wait().unwrap();
+        kill(&d, &id);
     }
 
     /// `dino claude --resume <id> "…"` for a conversation dino runs is a message like any other: it

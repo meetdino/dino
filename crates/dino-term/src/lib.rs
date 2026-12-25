@@ -26,9 +26,10 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 
 /// The live processes of terminal session `session` (its program runs as the session's leader,
 /// so the session's id is its pid): the program, whatever it started, in any process group,
-/// including those that outlived it. Zombies are left to whoever reaps them.
+/// including those that outlived it, each with when it started. Zombies are left to whoever reaps
+/// them.
 #[cfg(target_os = "macos")]
-fn session_members(session: u32) -> Vec<libc::pid_t> {
+fn session_members(session: u32) -> Vec<(libc::pid_t, u64)> {
     let mut pids = vec![0 as libc::pid_t; 4096];
     let n = loop {
         let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
@@ -42,46 +43,48 @@ fn session_members(session: u32) -> Vec<libc::pid_t> {
         pids.resize(pids.len() * 2, 0);
     };
     pids.truncate(n);
-    let zombie = |pid: libc::pid_t| {
+    let started = |pid: libc::pid_t| {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
         let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size) };
-        got != size || info.pbi_status == libc::SZOMB
+        (got == size && info.pbi_status != libc::SZOMB).then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
     };
     // A session's id stays taken while any process is in it, so its id names only these.
-    pids.into_iter().filter(|&p| p > 0 && unsafe { libc::getsid(p) } == session as libc::pid_t && !zombie(p)).collect()
+    pids.into_iter().filter(|&p| p > 0 && unsafe { libc::getsid(p) } == session as libc::pid_t).filter_map(|p| Some((p, started(p)?))).collect()
 }
 
 /// `session_members` on Linux: `/proc`'s processes in the session, zombies (`Z` in their stat) left
-/// out.
+/// out, each with its start in clock ticks since boot.
 #[cfg(target_os = "linux")]
-fn session_members(session: u32) -> Vec<libc::pid_t> {
+fn session_members(session: u32) -> Vec<(libc::pid_t, u64)> {
     let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
-    let zombie = |pid: libc::pid_t| {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        // `pid (comm) state …`: the state follows the last `)`.
-        stat.rfind(')').and_then(|i| stat[i + 1..].split_whitespace().next()).is_none_or(|s| s == "Z" || s == "X")
+    let started = |pid: libc::pid_t| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // `pid (comm) state …`: the state follows the last `)`, the start 19 fields on.
+        let rest: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+        (!matches!(*rest.first()?, "Z" | "X")).then(|| rest.get(19)?.parse().ok()).flatten()
     };
-    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<libc::pid_t>().ok())
-        .filter(|&p| p > 0 && unsafe { libc::getsid(p) } == session as libc::pid_t && !zombie(p))
-        .collect()
+    let pids = dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<libc::pid_t>().ok());
+    pids.filter(|&p| p > 0 && unsafe { libc::getsid(p) } == session as libc::pid_t).filter_map(|p| Some((p, started(p)?))).collect()
 }
 
 /// Stop the program `pid` runs as a terminal session's leader, and what it started there (see
 /// `stop_session`): one this process has no pane for.
 pub fn stop(pid: u32) {
-    stop_session(pid)
+    stop_session(pid, None)
 }
 
 /// Hangup, then SIGTERM, then SIGKILL, each to every process left in the session, waiting up to
-/// a grace period between them for it to empty.
-fn stop_session(session: u32) {
+/// a grace period between them for it to empty. `only` these, where its program ended before: once
+/// it's empty its id is free, and may be another terminal's by now.
+fn stop_session(session: u32, only: Option<Vec<(libc::pid_t, u64)>>) {
+    let session_members = |session| session_members(session).into_iter().filter(|m| only.as_ref().is_none_or(|o| o.contains(m))).collect::<Vec<_>>();
     for (signal, grace) in [(libc::SIGHUP, HANGUP_GRACE), (libc::SIGTERM, TERM_GRACE), (libc::SIGKILL, Duration::from_secs(1))] {
         let left = session_members(session);
         if left.is_empty() {
             return;
         }
-        for p in left {
+        for (p, _) in left {
             unsafe { libc::kill(p, signal) };
         }
         let since = Instant::now();
@@ -184,6 +187,8 @@ pub struct Shared {
     pub exited: AtomicBool,
     /// The program's exit code, once it has exited (128 and the signal that ended it, as a shell says it).
     pub exit_code: Mutex<Option<u32>>,
+    /// What its program left running in its terminal as it ended (see `session_members`).
+    left: OnceLock<Vec<(libc::pid_t, u64)>>,
     stopped: AtomicBool,
     pub title: Mutex<Option<String>>,
     /// Answer the app's terminal queries (cursor position, colors). Turn off while a real
@@ -539,6 +544,7 @@ impl Pane {
             bells: AtomicU64::new(0),
             exited: AtomicBool::new(false),
             exit_code: Mutex::new(None),
+            left: OnceLock::new(),
             stopped: AtomicBool::new(false),
             title: Mutex::new(None),
             answer_queries: AtomicBool::new(answer_queries),
@@ -703,9 +709,10 @@ impl Pane {
             }
             tap(&[]);
         })?;
-        let shared = pane.shared.clone();
+        let (shared, pid) = (pane.shared.clone(), pane.pid());
         std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
             let code = wait();
+            let _ = shared.left.set(pid.map(session_members).unwrap_or_default());
             // The last screen is final once the output is read, unless something the program left
             // behind keeps the terminal open.
             let since = Instant::now();
@@ -909,7 +916,9 @@ impl Pane {
             let _ = killer.kill();
             return None;
         };
-        std::thread::Builder::new().name("pty-stop".into()).spawn(move || stop_session(session)).ok()
+        // None noted, for one that ended: nothing is known to be its.
+        let left = self.shared.left.get().cloned().or_else(|| self.is_exited().then(Vec::new));
+        std::thread::Builder::new().name("pty-stop".into()).spawn(move || stop_session(session, left)).ok()
     }
 
     /// It was asked to stop (see `kill`): its end is no accident.
@@ -1486,6 +1495,42 @@ mod tests {
         assert!(session_members(session).is_empty(), "all of it, SIGKILLed");
         assert!(started.elapsed() >= HANGUP_GRACE + TERM_GRACE - Duration::from_millis(100), "each was given its time");
         assert!(pane.kill().is_none(), "once");
+    }
+
+    /// A program that ended days ago left its number for another to have: a terminal, an agent's
+    /// command, leading a session of its own. Closing the ended one, or stopping dinod, leaves that be.
+    #[test]
+    fn an_ended_program_is_never_taken_for_what_has_its_number_now() {
+        use std::os::unix::process::CommandExt;
+        let mut other = std::process::Command::new("/bin/sleep");
+        // SAFETY: setsid is async-signal-safe.
+        unsafe { other.arg("60").pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }) };
+        let mut other = other.spawn().unwrap();
+        let mut ended = Pane::emulator(80, 24, false);
+        ended.pid = OnceLock::from(other.id());
+        ended.killer = Mutex::new(Some(Box::new(Adopted(other.id()))));
+        ended.mark_exited();
+        if let Some(stopping) = ended.kill() {
+            stopping.join().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(other.try_wait().unwrap().is_none(), "it runs on");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// What a program left running in its terminal still stops as that's closed.
+    #[test]
+    fn what_an_ended_program_left_running_stops_with_its_terminal() {
+        let pane = shell("trap '' HUP; /bin/sleep 60 & exit 0");
+        let since = Instant::now();
+        while !pane.is_exited() && since.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let session = pane.pid().unwrap();
+        assert_eq!((pane.is_exited(), session_members(session).len()), (true, 1));
+        pane.kill().unwrap().join().unwrap();
+        assert!(session_members(session).is_empty());
     }
 
     #[test]

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use dino_core::build_cache;
 use dino_core::ipc::{BuildCacheInfo, BuildCacheStats};
+use dino_core::procinfo::{alive, process};
 use dino_core::settings::Settings;
 
 /// The server's pid while dinod knows it (it started it, or found it at its socket); 0 otherwise.
@@ -90,6 +91,13 @@ fn server_at(socket: &Path) -> Option<i32> {
     // SOL_LOCAL 0) is macOS's.
     let ok = unsafe { libc::getsockopt(stream.as_raw_fd(), 0, 2, (&mut pid as *mut libc::pid_t).cast(), &mut len) } == 0;
     Some(if ok && pid > 0 { pid } else { 0 })
+}
+
+/// Process `pid` is a child of this dinod's that hasn't ended: nothing else can have its number.
+/// Safe in a signal handler.
+pub(crate) fn own_child(pid: i32) -> bool {
+    // SAFETY: only asks (WNOHANG), of one child.
+    pid > 0 && unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0
 }
 
 /// The server, up: the one at the socket, else one dinod starts now with a limit of `gb`.
@@ -203,10 +211,9 @@ pub(crate) fn stop() {
 
 fn stop_locked() {
     let socket = build_cache::socket();
-    let pid = server_at(&socket).filter(|&p| p > 0).unwrap_or_else(|| SERVER_PID.load(Ordering::SeqCst));
-    if pid <= 0 {
-        return;
-    }
+    // Not one that answers nowhere and an earlier dinod started: it's ended, its number another's.
+    let known = || Some(SERVER_PID.swap(0, Ordering::SeqCst)).filter(|&p| own_child(p));
+    let Some(server) = server_at(&socket).filter(|&p| p > 0).or_else(known).and_then(|p| process(p as u32)) else { return };
     if let Some(sccache) = build_cache::find_sccache() {
         let asked = Command::new(sccache).arg("--stop-server").env("SCCACHE_SERVER_UDS", &socket).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         if let Ok(mut c) = asked {
@@ -219,9 +226,9 @@ fn stop_locked() {
         }
     }
     // Still there: ended.
-    // SAFETY: plain signals to a pid; 0 checks it's there.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+    if alive(server.pid, server.started_us) {
+        // SAFETY: a signal to a process just seen to be the one it was.
+        unsafe { libc::kill(server.pid as i32, libc::SIGTERM) };
     }
     SERVER_PID.store(0, Ordering::SeqCst);
     SERVER_GB.store(0, Ordering::SeqCst);
@@ -353,6 +360,21 @@ mod tests {
         assert_eq!(s.counts.hit_rate().map(|r| r.round()), Some(92.0));
         assert!(parse_stats(b"not json").is_none());
         assert_eq!(BuildCacheStats::default().hit_rate(), None);
+    }
+
+    /// A server an earlier dinod started that has ended since: what has its number now isn't stopped.
+    #[test]
+    fn what_has_an_ended_servers_number_isnt_stopped() {
+        // Not this process's own child, as that server wasn't.
+        let out = Command::new("/bin/sh").args(["-c", "/bin/sleep 60 >/dev/null 2>&1 & echo $!"]).output().unwrap();
+        let other: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let started = dino_core::procinfo::process(other).unwrap().started_us;
+        SERVER_PID.store(other as i32, Ordering::SeqCst);
+        stop();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(dino_core::procinfo::alive(other, started));
+        // SAFETY: this test's own sleep, just seen there.
+        unsafe { libc::kill(other as i32, libc::SIGKILL) };
     }
 
     #[test]

@@ -476,13 +476,6 @@ pub fn runners(wanted: &HashSet<(String, String)>) -> Vec<Runner> {
         .collect()
 }
 
-/// Why dino can't tell which conversation `agent`'s process `pid` is on, asked now; `None` when it
-/// can, or it isn't running.
-pub fn unsure(agent: &str, pid: u32) -> Option<Unsure> {
-    let a = crate::agent::agent(agent)?;
-    a.running(&crate::procinfo::processes()).into_iter().find(|f| f.pid == Some(pid))?.unsure
-}
-
 /// The agent's own question on screen, waiting for the user: a permission or trust dialog (its
 /// `asking`); an agent dino can't read this way says nothing.
 pub fn asking(agent: &str, pid: Option<u32>, screen: &str) -> bool {
