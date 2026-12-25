@@ -764,6 +764,7 @@ fn a_claude_typed_in_a_shell_is_an_agent_to_the_other_agents() {
     let peer = lab.new_session("claude", &[]);
     let sh = lab.shell_with("claude");
     lab.turn(&sh, "one");
+    lab.idle_on(&sh);
     let said = lab.mcp(&peer, &[("list_sessions", json!({})), ("send_message", json!({"session": sh, "text": "from a peer"}))]);
     let line = said[0].lines().find(|l| l.starts_with(&format!("id {sh} "))).unwrap_or_default().to_string();
     assert!(line.contains("(claude)"), "listed as an agent: {line}");
