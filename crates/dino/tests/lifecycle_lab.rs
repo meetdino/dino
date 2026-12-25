@@ -2389,7 +2389,7 @@ fn an_old_long_conversation_comes_back_in_full() {
     wait(20, "it gone", || lab.on(&c).is_empty().then_some(()));
     lab.long_ago(&c);
     lab.outside("asks", &["--resume", &c]);
-    assert!(lab.outside_screen("asks").contains("Resume from summary"), "{}", lab.outside_screen("asks"));
+    wait(60, "its question", || lab.outside_screen("asks").contains("Resume from summary").then_some(()));
     for way in ["killed", "restarted", "resumed"] {
         for typed in [false, true] {
             let (id, c, pid) = started(&lab, typed);
