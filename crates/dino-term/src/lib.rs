@@ -71,24 +71,27 @@ fn session_members(session: u32) -> Vec<(libc::pid_t, u64)> {
 /// Stop the program `pid` runs as a terminal session's leader, and what it started there (see
 /// `stop_session`): one this process has no pane for.
 pub fn stop(pid: u32) {
-    stop_session(pid, None)
+    stop_session(pid, session_members(pid))
 }
 
 /// Hangup, then SIGTERM, then SIGKILL, each to every process left in the session, waiting up to
-/// a grace period between them for it to empty. `only` these, where its program ended before: once
-/// it's empty its id is free, and may be another terminal's by now.
-fn stop_session(session: u32, only: Option<Vec<(libc::pid_t, u64)>>) {
-    let session_members = |session| session_members(session).into_iter().filter(|m| only.as_ref().is_none_or(|o| o.contains(m))).collect::<Vec<_>>();
+/// a grace period between them for it to empty. `known` were in it: its id is its own for as long as
+/// one of those is, and what joined them since is its too; after that it may be another terminal's.
+fn stop_session(session: u32, mut known: Vec<(libc::pid_t, u64)>) {
+    let mut left = || {
+        let now = session_members(session);
+        known = if now.iter().any(|m| known.contains(m)) { now } else { vec![] };
+        known.clone()
+    };
     for (signal, grace) in [(libc::SIGHUP, HANGUP_GRACE), (libc::SIGTERM, TERM_GRACE), (libc::SIGKILL, Duration::from_secs(1))] {
-        let left = session_members(session);
-        if left.is_empty() {
-            return;
-        }
-        for (p, _) in left {
+        for (p, _) in left() {
             unsafe { libc::kill(p, signal) };
         }
         let since = Instant::now();
-        while since.elapsed() < grace && !session_members(session).is_empty() {
+        while since.elapsed() < grace {
+            if left().is_empty() {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -918,7 +921,7 @@ impl Pane {
         };
         // None noted, for one that ended: nothing is known to be its.
         let left = self.shared.left.get().cloned().or_else(|| self.is_exited().then(Vec::new));
-        std::thread::Builder::new().name("pty-stop".into()).spawn(move || stop_session(session, left)).ok()
+        std::thread::Builder::new().name("pty-stop".into()).spawn(move || stop_session(session, left.unwrap_or_else(|| session_members(session)))).ok()
     }
 
     /// It was asked to stop (see `kill`): its end is no accident.
@@ -1519,16 +1522,15 @@ mod tests {
         other.wait().unwrap();
     }
 
-    /// What a program left running in its terminal still stops as that's closed.
+    /// What a program left running in its terminal still stops as that's closed, and what that has
+    /// started since (a server that restarts its child).
     #[test]
     fn what_an_ended_program_left_running_stops_with_its_terminal() {
-        let pane = shell("trap '' HUP; /bin/sleep 60 & exit 0");
-        let since = Instant::now();
-        while !pane.is_exited() && since.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let pane = shell("trap '' HUP; (/bin/sleep 0.5; /bin/sleep 60; /usr/bin/true) & exit 0");
+        wait_for("its end", || pane.is_exited());
         let session = pane.pid().unwrap();
-        assert_eq!((pane.is_exited(), session_members(session).len()), (true, 1));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(session_members(session).len(), 2, "the one it left, and that one's second");
         pane.kill().unwrap().join().unwrap();
         assert!(session_members(session).is_empty());
     }
