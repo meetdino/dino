@@ -23,7 +23,7 @@ use dino_core::controls::{self, Controls};
 use dino_core::found::{self, FoundSession, Source};
 use dino_core::settings::Settings;
 
-use super::{Daemon, Session, conversation_of, keeps_terminal, killed, mode, runner, save, send_input, stop};
+use super::{Daemon, Session, conversation_of, keeps_terminal, killed, mode, runner, save, stop};
 
 /// An agent typed into a shell, as kept: what it takes to start it there again.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -303,15 +303,26 @@ fn type_back(s: &Session, line: &str, prompts: u64) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    send_input(s, line, true);
+    type_command(s, line);
 }
 
-pub(crate) const SUSPENDED: &str = "is suspended in its shell: type fg there to go on with it";
+/// Type `line` at `s`'s shell prompt and press Return: as keys, never a paste. A program killed
+/// outright leaves its terminal marking pastes, and a shell that knows no such marks (macOS's own
+/// bash) runs them with the line.
+fn type_command(s: &Session, line: &str) {
+    // As a key, a tab would complete the word it's in.
+    let line = line.replace('\t', "'$'\\t''").replace('\n', "'$'\\n''");
+    s.pane.write(line.chars().filter(|c| !c.is_control()).collect::<String>());
+    std::thread::sleep(Duration::from_millis(150));
+    s.pane.write(b"\r".to_vec());
+}
 
-/// Agent `t` of shell `s` is there still, though not in front (Ctrl-Z, or a signal that stops a program).
-pub(crate) fn suspended(s: &Session, t: &Typed) -> bool {
-    let there = s.pane.pid().and_then(found::inside).filter(|f| f.agent == t.agent);
-    there.is_some_and(|f| f.session_id.is_empty() || Some(f.session_id) == t.conversation)
+/// What to say of agent `t` of shell `s` when it's there still, though not in front (Ctrl-Z, or a
+/// signal that stops a program); it may not be the only one there. (Disowned, it can't be had back.)
+pub(crate) fn suspended(s: &Session, t: &Typed) -> Option<String> {
+    let there = |f: &FoundSession| f.agent == t.agent && (f.session_id.is_empty() || Some(&f.session_id) == t.conversation.as_ref());
+    let pid = dino_core::procinfo::tree(s.pane.pid()?).into_iter().skip(1).filter_map(|(p, _)| found::inside(p)).find(there)?.pid?;
+    Some(format!("is suspended in its shell (process {pid}): type fg there to go on with it, or end it and choose Resume Agent"))
 }
 
 /// `s`'s typed agent has gone: what dino followed of it goes too, and the shell is a plain shell.

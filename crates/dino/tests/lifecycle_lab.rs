@@ -145,10 +145,42 @@ fn tmux_bin() -> Option<PathBuf> {
 }
 
 struct Lab {
+    /// The user's shell.
+    shell: &'static str,
     _alone: std::sync::MutexGuard<'static, ()>,
     dir: PathBuf,
     port: u16,
     dinod: Option<Child>,
+}
+
+thread_local! {
+    /// The shell a test's lab runs in (see `in_both_shells`).
+    static SHELL: std::cell::Cell<&'static str> = const { std::cell::Cell::new("/bin/zsh") };
+}
+
+/// Each test once in zsh and once in macOS's own bash (3.2), which differ in what they leave of, and
+/// make of, what a killed program did to the terminal.
+macro_rules! in_both_shells {
+    ($($test:ident)*) => {
+        mod zsh {
+            $(#[test] fn $test() { super::SHELL.set("/bin/zsh"); super::$test(); })*
+        }
+        mod bash {
+            $(#[test] fn $test() { super::SHELL.set("/bin/bash"); super::$test(); })*
+        }
+    };
+}
+
+in_both_shells! {
+    a_claude_typed_in_a_shell_comes_back_there_on_its_conversation
+    one_conversation_runs_in_one_session_however_it_was_started
+    a_typed_claude_opened_elsewhere_meanwhile_comes_back_after
+    continue_here_now_leaves_the_shell_it_ran_in_alone
+    agents_killed_all_at_once_come_back_each_on_its_conversation
+    an_agent_ended_on_purpose_stays_ended
+    agents_ended_by_a_shutdown_wait_for_the_next_dinod
+    a_claude_ended_to_go_on_here_doesnt_come_back_in_its_shell
+    of_two_suspended_in_a_shell_neither_is_started_again
 }
 
 /// One at a time: each runs several Claudes, and measures what they do in seconds.
@@ -166,7 +198,8 @@ impl Lab {
 
     fn new(name: &str) -> Self {
         let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = PathBuf::from("/tmp").join(format!("dino-lifecycle-{name}-{}", std::process::id()));
+        let shell = SHELL.get();
+        let dir = PathBuf::from("/tmp").join(format!("dino-lifecycle-{name}-{}-{}", shell.rsplit('/').next().unwrap(), std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for d in ["home/Library", "home/.claude", "dino", "bin", "work/proj", "work/other", "tmux"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
@@ -175,6 +208,8 @@ impl Lab {
         // Nothing started here registers with launchd.
         std::fs::write(dir.join("home/Library/LaunchAgents"), "").unwrap();
         std::fs::write(dir.join("home/.zshrc"), "").unwrap();
+        // Not macOS's word, at each start, on zsh being the default now.
+        std::fs::write(dir.join("home/.bash_profile"), "").unwrap();
         // No compiler cache: its server would outlive a dinod killed here.
         std::fs::write(dir.join("dino/settings.toml"), "[machine]\ncomputer_use = false\n[machine.build_cache]\nenabled = false\n").unwrap();
         std::os::unix::fs::symlink(claude_bin().expect("Claude Code"), dir.join("bin/claude")).unwrap();
@@ -185,9 +220,14 @@ impl Lab {
         let config = json!({"hasCompletedOnboarding": true, "theme": "dark", "numStartups": 5, "autoUpdates": false, "bypassPermissionsModeAccepted": true, "lastOnboardingVersion": "2.1.357", "projects": projects});
         std::fs::write(dir.join("home/.claude/.claude.json"), config.to_string()).unwrap();
         std::fs::write(dir.join("home/.claude/settings.json"), r#"{"permissions": {"allow": ["Bash"]}, "skipDangerousModePermissionPrompt": true, "autoUpdates": false}"#).unwrap();
-        let mut lab = Lab { _alone: alone, dir, port: fake_api(), dinod: None };
+        let mut lab = Lab { shell, _alone: alone, dir, port: fake_api(), dinod: None };
         lab.start();
         lab
+    }
+
+    /// What the user's shell reads as it starts.
+    fn startup_file(&self, text: &str) {
+        std::fs::write(self.dir.join(if self.shell.ends_with("zsh") { "home/.zshrc" } else { "home/.bash_profile" }), text).unwrap();
     }
 
     fn proj(&self) -> String {
@@ -208,7 +248,7 @@ impl Lab {
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .env("DISABLE_AUTOUPDATER", "1")
             .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", d.join("bin").display()))
-            .env("SHELL", "/bin/zsh")
+            .env("SHELL", self.shell)
             .env("TERM", "xterm-256color")
             .env("TMUX_TMPDIR", d.join("tmux"))
             .current_dir(d.join("home"))
@@ -460,6 +500,13 @@ impl Drop for Lab {
             let _ = c.wait();
         }
         self.tmux(&["kill-server"]);
+        // Whatever runs from this lab's folder still: a Claude, a helper Codex leaves to itself.
+        let all = Command::new("/bin/ps").args(["-axww", "-o", "pid=,args="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let ours = format!("{}/", self.dir.display());
+        for (pid, _) in all.lines().filter_map(|l| l.trim().split_once(' ')).filter(|(_, args)| args.contains(&ours)) {
+            // SAFETY: a process of this lab's.
+            unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+        }
         for (pid, ..) in self.claudes() {
             // SAFETY: a Claude of this lab's own config folder.
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
@@ -548,7 +595,6 @@ fn an_agent_dino_started_comes_back_on_its_conversation() {
 
 /// A Claude typed into a dino shell comes back there, on its conversation, after dinod stops or
 /// crashes.
-#[test]
 fn a_claude_typed_in_a_shell_comes_back_there_on_its_conversation() {
     let Some(mut lab) = Lab::if_installed("typed") else { return };
     let sh = lab.shell_with("claude");
@@ -719,7 +765,7 @@ fn a_dinod_crash_doesnt_end_the_turn_under_way() {
 fn flags_a_wrapper_adds_dont_pile_up_across_restarts() {
     let mut lab = Lab::new("wrapper");
     let wrapper = format!("claude() {{ ANTHROPIC_BASE_URL=http://127.0.0.1:{} command claude --allowed-tools Read \"$@\"; }}\n", lab.port);
-    std::fs::write(lab.dir.join("home/.zshrc"), wrapper).unwrap();
+    lab.startup_file(&wrapper);
     let sh = lab.shell_with("claude");
     lab.turn(&sh, "one");
     for _ in 0..2 {
@@ -754,7 +800,6 @@ fn keep_as_terminal_doesnt_lose_the_claude_running_there() {
 /// One conversation runs in one session, however its Claude was started: a conversation dino's
 /// session runs, typed again in a shell, is run by both as long as they run, and by one of them once
 /// dinod starts them again.
-#[test]
 fn one_conversation_runs_in_one_session_however_it_was_started() {
     let Some(mut lab) = Lab::if_installed("one") else { return };
     let id = lab.new_session("claude", &[]);
@@ -778,7 +823,7 @@ fn a_typed_claude_comes_back_in_a_slow_shell() {
     let sh = lab.shell_with("claude");
     lab.turn(&sh, "one");
     let conversation = lab.session(&sh)["inside"]["session_id"].as_str().unwrap().to_string();
-    std::fs::write(lab.dir.join("home/.zshrc"), "sleep 25\n").unwrap();
+    lab.startup_file("sleep 25\n");
     lab.stop();
     lab.start();
     let back = within(70, || (lab.on(&conversation).len() == 1).then_some(()));
@@ -896,7 +941,6 @@ fn a_row_waits_for_the_claude_you_opened_on_its_conversation() {
 
 /// The same for one typed in a dino shell: opened elsewhere while dinod was stopped, it isn't
 /// typed again beside that one; the shell says where it runs, and it's back there after.
-#[test]
 fn a_typed_claude_opened_elsewhere_meanwhile_comes_back_after() {
     let Some(mut lab) = Lab::if_installed("typed-elsewhere") else { return };
     let sh = lab.shell_with("claude");
@@ -981,7 +1025,6 @@ fn a_one_shot_run_never_takes_a_sessions_place() {
 
 /// Continue Here Now on a conversation you opened in one of dino's shells, with flags of its own:
 /// it goes on in its row, and the shell is a shell still.
-#[test]
 fn continue_here_now_leaves_the_shell_it_ran_in_alone() {
     let Some(lab) = Lab::if_installed("from-shell") else { return };
     let id = lab.new_session("claude", &[]);
@@ -1022,7 +1065,6 @@ fn signal(pid: u32, sig: i32) {
 /// 2026-12-23, 16:34: a stray pkill sent SIGTERM to nearly every agent on the Mac at once. Each
 /// comes back by itself, once, on its own conversation, saying what happened: those dino started
 /// and those typed in its shells.
-#[test]
 fn agents_killed_all_at_once_come_back_each_on_its_conversation() {
     let Some(lab) = Lab::if_installed("killed") else { return };
     let mut ids: Vec<String> = (0..3).map(|_| lab.new_session("claude", &[])).collect();
@@ -1054,7 +1096,6 @@ fn agents_killed_all_at_once_come_back_each_on_its_conversation() {
 }
 
 /// What the user or dino ends stays ended: /exit, ⌃C twice, a session closed or archived.
-#[test]
 fn an_agent_ended_on_purpose_stays_ended() {
     let Some(lab) = Lab::if_installed("on-purpose") else { return };
     let ids: Vec<String> = (0..4).map(|_| lab.new_session("claude", &[])).collect();
@@ -1122,7 +1163,6 @@ fn an_attached_terminal_carries_on_with_an_agent_that_was_killed() {
 
 /// A Mac shutting down (or logging out) ends the agents and dinod within moments: nothing is
 /// started into that, and the next dinod brings every session back, none of them as ended.
-#[test]
 fn agents_ended_by_a_shutdown_wait_for_the_next_dinod() {
     let Some(mut lab) = Lab::if_installed("shutdown") else { return };
     let ids = [lab.new_session("claude", &[]), lab.shell_with("claude")];
@@ -1232,7 +1272,6 @@ fn messages_for_a_killed_agent_wait_for_it() {
 
 /// Ending a Claude typed in dino's shell for Continue Here Now is dino's doing: the shell doesn't
 /// take it for killed and start it again.
-#[test]
 fn a_claude_ended_to_go_on_here_doesnt_come_back_in_its_shell() {
     let Some(lab) = Lab::if_installed("ended-here") else { return };
     let id = lab.new_session("claude", &[]);
@@ -1246,4 +1285,32 @@ fn a_claude_ended_to_go_on_here_doesnt_come_back_in_its_shell() {
     std::thread::sleep(Duration::from_secs(12));
     assert_eq!(lab.on(&conversation), [pid]);
     assert!(lab.session(&sh)["inside"].is_null() && lab.session(&sh)["came_back"].is_null(), "{}", lab.session(&sh));
+}
+
+/// Two agents suspended in one shell, whichever was in front last: each is there still, and neither
+/// is started a second time.
+fn of_two_suspended_in_a_shell_neither_is_started_again() {
+    let Some(lab) = Lab::if_installed("two-suspended") else { return };
+    let id = lab.shell_with("claude");
+    lab.turn(&id, "one");
+    let (first, pid) = lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(3));
+    let suspend = || {
+        lab.keys(&id, &["\u{1a}"]);
+        wait(20, "a plain shell", || lab.session(&id)["inside"].is_null().then_some(()));
+        std::thread::sleep(Duration::from_secs(4));
+    };
+    suspend();
+    lab.keys(&id, &["claude", "\r"]);
+    let second = wait(40, "the second", || lab.claudes().into_iter().find(|c| c.0 != pid && c.2 == "idle"));
+    lab.turn(&id, "two");
+    std::thread::sleep(Duration::from_secs(3));
+    suspend();
+    lab.keys(&id, &["fg %1", "\r"]);
+    wait(20, "the first in front", || (lab.session(&id)["inside"]["pid"] == pid).then_some(()));
+    std::thread::sleep(Duration::from_secs(3));
+    suspend();
+    let r = lab.ask(json!({"type": "resume", "id": id}));
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!((lab.on(&first), lab.on(&second.1)), (vec![pid], vec![second.0]), "{r}\n{}", lab.screen(&id));
 }

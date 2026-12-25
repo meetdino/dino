@@ -167,9 +167,9 @@ fn in_shell(d: &Daemon, s: &Arc<Session>) {
             return;
         }
         // What the shell says of it is how it ended only once it has.
-        if typed::suspended(s, &gone.typed) {
-            say(s, &format!("{} {}", gone.typed.agent, typed::SUSPENDED));
-            *s.came_back.lock().unwrap() = Some((typed::SUSPENDED.into(), Instant::now()));
+        if let Some(there) = typed::suspended(s, &gone.typed) {
+            say(s, &format!("{} {there}", gone.typed.agent));
+            *s.came_back.lock().unwrap() = Some((there, Instant::now()));
             *held = None;
             return;
         }
