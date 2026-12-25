@@ -145,7 +145,7 @@ fn check(d: &Daemon, s: &Session, text: &str, user: bool) -> anyhow::Result<()> 
 /// Why session `s` can't take a message this moment, if it can't: typed into a permission prompt
 /// or mid-turn, it would answer the wrong question; while someone types into it, or after what
 /// they typed and haven't sent, it would join their words and be sent with them.
-fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
+pub(crate) fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     let busy = |why: String| Some(NotReady::Busy(why));
     if let Some(e) = s.elsewhere.lock().unwrap().as_ref().filter(|_| s.waits) {
         return busy(format!("{}'s conversation runs {}", called(s), e.place));
@@ -163,8 +163,8 @@ fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     if let Some(what) = super::asking(d, s) {
         return busy(format!("{} is waiting on you at the Mac ({})", called(s), what.trim_end_matches(['.', '?', ':'])));
     }
-    if s.adapter().is_some_and(|a| a.shows_transcript(&s.pane.text(0))) {
-        return busy(format!("{} shows its transcript at the Mac (Ctrl+O closes it)", called(s)));
+    if let Some(what) = takes_no_message(s) {
+        return busy(what);
     }
     // It may be asking something that isn't read here, about the folder or an MCP server.
     if s.no_word() && d.proxy.stats.session(&s.id).activity.is_none() {
@@ -176,7 +176,17 @@ fn not_ready(d: &Daemon, s: &Session) -> Option<NotReady> {
     if s.attached.load(Ordering::Relaxed) > 0 && s.poked.lock().unwrap().is_some_and(|t| t.elapsed() < USER_TYPING) {
         return busy(format!("someone is typing in {}", called(s)));
     }
-    unsent(d, s).then_some(NotReady::Draft)
+    if unsent(d, s) {
+        return Some(NotReady::Draft);
+    }
+    // Typed at a moment ago: its screen may not show yet what that did.
+    let just = s.draft.lock().unwrap().at.is_some_and(|t| t.elapsed().as_secs() == 0);
+    just.then(|| NotReady::Busy(format!("someone is typing in {}", called(s))))
+}
+
+/// Why `s`'s input takes no message now, its agent asking nothing (see `Agent::takes_no_message`).
+pub(crate) fn takes_no_message(s: &Session) -> Option<String> {
+    s.adapter()?.takes_no_message(&s.pane.text(0)).map(|what| format!("{}'s {what}", called(s)))
 }
 
 /// Whether something typed into `s` may still be in its input: as its screen shows it, where that can
@@ -188,12 +198,12 @@ pub(crate) fn unsent(d: &Daemon, s: &Session) -> bool {
     };
     // Once it has had the time to draw what was typed.
     if empty && s.pane.unread() == 0 && draft.at.is_none_or(|t| t.elapsed().as_secs() > 0) {
-        draft.submitted();
+        draft.pending = false;
     }
-    draft.is_pending()
+    draft.pending
 }
 
-enum NotReady {
+pub(crate) enum NotReady {
     /// Mid-turn, asking, or being typed into: why.
     Busy(String),
     /// Something typed into it may be in its input, unsent.
@@ -614,6 +624,8 @@ pub(crate) struct Draft {
     turns: Option<u64>,
     /// When it was last typed at.
     at: Option<Instant>,
+    /// Put aside with Ctrl-S (Claude's): back in the input once something else is sent.
+    aside: bool,
 }
 
 impl Draft {
@@ -638,11 +650,16 @@ impl Draft {
     fn text(&mut self, turns: u64) {
         self.pending = true;
         self.turns = Some(turns);
-        self.at = Some(Instant::now());
     }
 
     pub(crate) fn submitted(&mut self) {
-        self.pending = false;
+        self.pending = std::mem::take(&mut self.aside);
+        self.at = self.pending.then(Instant::now).or(self.at);
+    }
+
+    /// Something of dino's own typed in, or taken back.
+    pub(crate) fn set(&mut self, pending: bool) {
+        (self.pending, self.turns) = (pending, None);
     }
 
     /// Keys a client typed, the session having started `turns` turns. Only Enter submits. Every
@@ -652,6 +669,7 @@ impl Draft {
     /// Ctrl-W, Ctrl-L, Ctrl-O, Ctrl-T, Ctrl-B, and what the terminal reports rather than the user
     /// types (focus, the mouse, the cursor's place, answers to queries). A key not known is a draft.
     pub(crate) fn keys(&mut self, keys: &[u8], turns: u64) {
+        self.at = Some(Instant::now());
         let mut i = 0;
         while i < keys.len() {
             let b = keys[i];
@@ -697,6 +715,7 @@ impl Draft {
                 }
                 continue;
             }
+            self.aside |= b == 0x13 && !self.pasting;
             match b {
                 _ if self.pasting => self.text(turns),
                 b'\r' => self.submitted(),
@@ -745,6 +764,7 @@ impl Draft {
             Some(b'u') => {
                 let key = num(first).unwrap_or(0);
                 let event = second.and_then(|m| m.split(':').nth(1)).and_then(|e| e.parse::<u32>().ok()).unwrap_or(1);
+                self.aside |= key == 115 && mods(second) == 4;
                 match key {
                     // A key let go.
                     _ if event == 3 => true,

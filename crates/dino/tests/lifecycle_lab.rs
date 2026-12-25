@@ -250,6 +250,7 @@ in_both_shells! {
     a_message_goes_in_while_subagents_work
     a_draft_is_one_until_its_sent_or_deleted
     what_claude_suggests_in_its_input_is_no_draft
+    a_message_waits_while_the_input_is_for_something_else
 }
 
 /// One at a time: each runs several Claudes, and measures what they do in seconds.
@@ -2110,8 +2111,8 @@ fn a_message_on_its_way_in_as_dinod_hands_over_is_given_whole_or_not_at_all() {
             std::thread::sleep(Duration::from_secs(1));
             assert_eq!((once, given(&words)), (answer.is_some(), usize::from(answer.is_some())), "+{ms} ms, {answer:?}\n{}\n{}", lab.session(&id), lab.screen(&id));
             lab.idle_on(&id);
-            lab.ask(json!({"type": "user_message", "id": id, "text": next, "from": "lab"}));
-            assert!(within(20, || (given(&next) == 1).then_some(())).is_some(), "+{ms} ms: {}\n{}", lab.session(&id), lab.screen(&id));
+            let answer = lab.ask(json!({"type": "user_message", "id": id, "text": next, "from": "lab"}));
+            assert!(within(20, || (given(&next) == 1).then_some(())).is_some(), "+{ms} ms: {answer}\n{}\n{}", lab.session(&id), lab.screen(&id));
         }
     }
 }
@@ -2570,6 +2571,59 @@ fn what_claude_suggests_in_its_input_is_no_draft() {
         assert!(r["why"].as_str().is_some_and(|w| w.contains("unsent text")), "{r}\n{}", lab.screen(&id));
         lab.keys(&id, &["\r"]);
         wait(20, "both given", || lab.prompts(&c).ends_with(&["r".into(), "last".into()]).then_some(()));
+        lab.ask(json!({"type": "kill", "id": id}));
+    }
+}
+
+/// A message is only ever typed where it's a message: while Claude's input is in its `!` mode or vim's
+/// visual one, or has a draft back that was put aside (Ctrl-S), it waits, whoever sends it, and they're
+/// told why; it goes in, once, as the input is for messages again.
+fn a_message_waits_while_the_input_is_for_something_else() {
+    let Some(lab) = Lab::if_installed("input-mode") else { return };
+    let settings = json!({"permissions": {"allow": ["Bash"]}, "skipDangerousModePermissionPrompt": true, "autoUpdates": false, "editorMode": "vim"});
+    std::fs::write(lab.dir.join("home/.claude/settings.json"), settings.to_string()).unwrap();
+    for id in [lab.shell_with("claude"), lab.new_session("claude", &[])] {
+        lab.turn(&id, "one");
+        let (c, _) = lab.idle_on(&id);
+        let say = |text: &str| lab.ask(json!({"type": "user_message", "id": id, "text": text, "from": "lab"}));
+        let times = |text: &str| lab.prompts(&c).iter().filter(|p| **p == text).count();
+        let press = |keys: &[&str]| {
+            for k in keys {
+                lab.keys(&id, &[k]);
+                std::thread::sleep(Duration::from_millis(700));
+            }
+        };
+        for (n, (into, out, why)) in [(&["!", "\r"][..], &["\u{7f}"][..], "its ! mode"), (&["\u{1b}", "v"], &["\u{1b}", "i"], "visual mode")].into_iter().enumerate() {
+            press(into);
+            std::thread::sleep(Duration::from_millis(1500));
+            let ran = lab.dir.join(format!("RAN-{id}-{n}"));
+            let text = format!("touch {}", ran.display());
+            let r = say(&text);
+            assert!(r["why"].as_str().is_some_and(|w| w.contains(why)), "{r}\n{}", lab.screen(&id));
+            // Another agent is told, and so is what types without asking first.
+            let told = lab.mcp("", &[("send_message", json!({"session": id, "text": text}))]).remove(0);
+            assert!(told.contains(why), "{told}");
+            let typed = lab.ask(json!({"type": "send_input", "id": id, "text": text, "submit": true}));
+            assert!(typed["message"].as_str().is_some_and(|w| w.contains(why)), "{typed}");
+            std::thread::sleep(Duration::from_secs(4));
+            assert!(!ran.exists() && times(&text) == 0 && lab.queued(&id) == 1, "{}", lab.screen(&id));
+            press(out);
+            wait(20, "it given", || (times(&text) == 1).then_some(()));
+            wait(20, "it answered", || lab.pong(&id).filter(|(_, w)| w.starts_with("touch")));
+            lab.idle_on(&id);
+            assert!(!ran.exists());
+        }
+        // Put aside, a draft is back as the next message goes: the one after waits for it.
+        press(&["my half", "\u{13}"]);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(say("first")["type"], "ok");
+        wait(20, "it given", || (times("first") == 1).then_some(()));
+        lab.idle_on(&id);
+        std::thread::sleep(Duration::from_secs(2));
+        let r = say("second");
+        assert!(r["why"].as_str().is_some_and(|w| w.contains("unsent text")), "{r}\n{}", lab.screen(&id));
+        press(&["\r"]);
+        wait(20, "both given", || lab.prompts(&c).ends_with(&["my half".into(), "second".into()]).then_some(()));
         lab.ask(json!({"type": "kill", "id": id}));
     }
 }

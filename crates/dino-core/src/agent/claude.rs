@@ -36,6 +36,14 @@ fn live(pid: u32) -> Option<Value> {
     interactive(session_file(pid)?, pid)
 }
 
+/// The rows of Claude's input on its `screen`: between the last two rules it draws.
+fn input(screen: &str) -> Option<Vec<&str>> {
+    let rows: Vec<&str> = screen.lines().map(str::trim).collect();
+    let rule = |rows: &[&str]| rows.iter().rposition(|l| l.starts_with("──"));
+    let end = rule(&rows)?;
+    Some(rows[rule(&rows[..end])? + 1..end].to_vec())
+}
+
 /// What session file `v` says its Claude is doing, as `FoundSession::status` has it (Claude Code
 /// 2.1.357): "busy" on a turn; "needs" (`waiting`) at a permission prompt, a plan to approve or a
 /// question; "idle"; "shell", idle with a background command running.
@@ -422,15 +430,25 @@ impl Agent for Claude {
         (screen.contains("esc to cancel") || screen.contains("enter to confirm · esc to")).then(|| "Claude asks".into())
     }
 
-    // Ctrl+O's: said below its last rule.
-    fn shows_transcript(&self, screen: &str) -> bool {
-        screen.lines().rev().take_while(|l| !l.starts_with("──")).any(|l| l.trim_start().starts_with("Showing detailed transcript"))
+    // Said below its input, or by the mark that begins it: ❯ for a message, `!` for a command.
+    fn takes_no_message(&self, screen: &str) -> Option<String> {
+        let below = |says: &str| screen.lines().rev().take_while(|l| !l.starts_with("──")).any(|l| l.trim_start().starts_with(says));
+        if below("Showing detailed transcript") {
+            return Some("transcript is open at the Mac (Ctrl+O closes it)".into());
+        }
+        if below("search prompts:") {
+            return Some("earlier prompts are being searched at the Mac (Esc ends that)".into());
+        }
+        if below("-- VISUAL") {
+            return Some("input is in vim's visual mode at the Mac (Esc leaves it)".into());
+        }
+        let mark = input(screen)?.first()?.split('\u{a0}').next()?;
+        let other = mark.chars().count() == 1 && mark != "❯";
+        other.then(|| format!("input is in its {mark} mode at the Mac, where a message is something else (Backspace leaves it)"))
     }
 
-    // Between the last two rules it draws, after its ❯.
     fn input_empty(&self, screen: &str) -> Option<bool> {
-        let rows = screen.lines().rev().map(str::trim).skip_while(|l| !l.starts_with("──")).skip(1).take_while(|l| !l.starts_with("──"));
-        Some(rows.filter(|l| !l.is_empty()).eq(["❯"]))
+        Some(input(screen).is_some_and(|rows| rows.into_iter().filter(|l| !l.is_empty()).eq(["❯"])))
     }
 
     fn starting(&self, pid: u32) -> bool {
@@ -783,7 +801,16 @@ mod tests {
         assert_eq!(claude.input_empty("⏺ hi\n\n"), Some(false), "none on the screen");
         let open = "❯ us\n────\n  Showing detailed transcript · ctrl+o to toggle\n";
         assert_eq!(claude.input_empty(open), Some(false), "not to be seen");
-        assert!(claude.shows_transcript(open) && !claude.shows_transcript(&box_("❯\n  Showing detailed transcript")));
+        let why = |s: &str| claude.takes_no_message(s).unwrap_or_default();
+        assert!(why(open).starts_with("transcript is open"));
+        // As Claude Code 2.1.358 draws them.
+        assert!(why("⏺ hi\n────\n!\n────\n  ! for shell mode").contains("its ! mode") && why(&box_("!\u{a0}ls")).contains("its ! mode"));
+        assert!(why("────\n❯\u{a0}hi\n────\n  search prompts: hi  ⏵⏵ auto mode on").contains("searched"));
+        assert!(why("────\n❯\n────\n  -- VISUAL -- ⏵⏵ auto mode on").contains("visual"));
+        for fine in ["❯", "❯\u{a0}! ls", "❯\n  Showing detailed transcript", "❯ a\n!"] {
+            assert_eq!(why(&box_(fine)), "", "{fine:?}");
+        }
+        assert_eq!(why("⏺ hi\n!\n") + &why("────\n❯\n────\n  -- INSERT -- ⏵⏵ auto mode on"), "");
         assert_eq!(claude.asks(Some(pid), &format!("It says {footer} cancel\n────\n❯ \n────\n  ⏵⏵ auto mode on\n")), None);
         std::fs::remove_dir_all(&config).unwrap();
     }

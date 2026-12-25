@@ -351,9 +351,11 @@ pub trait Agent: Sync {
     fn input_empty(&self, _screen: &str) -> Option<bool> {
         None
     }
-    /// Its transcript is open in place of its input: what's typed there is lost.
-    fn shows_transcript(&self, _screen: &str) -> bool {
-        false
+    /// What its screen has in place of an input for messages, if so, in words after its session's
+    /// name ("claude's …"): typed there, a message is lost, or is something else (a command its shell
+    /// runs).
+    fn takes_no_message(&self, _screen: &str) -> Option<String> {
+        None
     }
     /// Process `pid` hasn't written its record yet, for an agent that does so once it's at its
     /// input: it may be asking something it starts with.

@@ -5223,7 +5223,7 @@ fn auto_pr(d: &Daemon, s: &Session, root: &Path, branch: &str, pr: &ipc::PrInfo)
     }
     // Not mid-turn, not while it waits on you, not while you type: the next poll will do.
     let typing = s.poked.lock().unwrap().is_some_and(|t| t.elapsed() < LEAVE_THE_USER);
-    if typing || !idle(d, s) {
+    if typing || peers::not_ready(d, s).is_some() {
         return false;
     }
     let msg = pr::fix_message(root, branch).and_then(|msg| send_input(s, &msg, true));
@@ -5308,9 +5308,13 @@ fn send_input(s: &Session, text: &str, submit: bool) -> anyhow::Result<()> {
     use std::time::Duration;
     let gone = || anyhow::anyhow!("no agent is running in {} any more: nothing was typed", s.name);
     anyhow::ensure!(typed::reads(s), gone());
+    // Looked at now, whoever types: queued or not, a fix for a PR, an automation's prompt.
+    if let Some(what) = peers::takes_no_message(s).filter(|_| submit) {
+        anyhow::bail!("{what}: nothing was typed");
+    }
     // In its input until its Return has gone in: a message typed in meanwhile would join it.
     let before = s.draft.lock().unwrap().is_pending();
-    let draft = |pending| *s.draft.lock().unwrap() = peers::Draft::carried(pending);
+    let draft = |pending| s.draft.lock().unwrap().set(pending);
     draft(before || !text.is_empty());
     let text = s.pane.pasted(text);
     let mut given = 0;
@@ -5344,7 +5348,7 @@ fn send_input(s: &Session, text: &str, submit: bool) -> anyhow::Result<()> {
     }
     if submit {
         s.pane.write(b"\r".to_vec());
-        draft(false);
+        s.draft.lock().unwrap().submitted();
     }
     Ok(())
 }
@@ -6237,8 +6241,11 @@ while (sysread(STDIN, my $c, 1)) {
         peers::keys(&d, &s, b"\r");
         turn(&d);
         wait("idle", &|| idle(&d, &s));
-        peers::deliver(&d);
-        assert_eq!(queue(&d), (vec![], 3));
+        // (A moment after the key.)
+        wait("the third given", &|| {
+            peers::deliver(&d);
+            queue(&d) == (vec![], 3)
+        });
 
         // Queued ones outlive dinod; cancelled, they're gone.
         turn(&d);

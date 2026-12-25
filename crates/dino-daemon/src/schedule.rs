@@ -898,7 +898,7 @@ pub(crate) fn type_when_ready(d: &Daemon, id: &str, text: &str) {
     std::thread::spawn(move || {
         let start = Instant::now();
         let shell = s.agent_id == "shell";
-        let asks = |screen: &str| s.adapter().is_some_and(|a| a.asks(s.agent_pid(), screen).is_some());
+        let asks = |screen: &str| s.adapter().is_some_and(|a| a.asks(s.agent_pid(), screen).is_some() || a.takes_no_message(screen).is_some());
         // Since when the agent has read keys, shown something and asked nothing.
         let mut steady: Option<Instant> = None;
         loop {
