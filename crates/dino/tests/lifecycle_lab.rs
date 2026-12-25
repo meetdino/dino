@@ -264,6 +264,10 @@ impl Lab {
         std::fs::write(dir.join("dino/settings.toml"), "[machine]\ncomputer_use = false\n[machine.build_cache]\nenabled = false\n").unwrap();
         std::os::unix::fs::symlink(claude_bin().expect("Claude Code"), dir.join("bin/claude")).unwrap();
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_dino"), dir.join("bin/dino")).unwrap();
+        // Never the user's own Codex, which dinod asks for its models as it starts, and looks for in
+        // Homebrew's folder when it isn't on the PATH.
+        std::fs::write(dir.join("bin/codex"), "#!/bin/sh\necho \"$*\" >> \"$HOME/codex-stub.log\"\nexit 1\n").unwrap();
+        std::fs::set_permissions(dir.join("bin/codex"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         // Claude set up, signed in with a placeholder, trusting the project folders.
         let trusted = |p: &str| (dir.join(p).display().to_string(), json!({"hasTrustDialogAccepted": true, "hasCompletedProjectOnboarding": true}));
         let projects: serde_json::Map<String, Value> = [trusted("work/proj"), trusted("work/other"), trusted("home")].into_iter().collect();
