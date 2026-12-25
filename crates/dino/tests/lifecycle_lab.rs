@@ -21,7 +21,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use dino_core::ipc;
+use dino_core::{ipc, procinfo};
 use serde_json::{Value, json};
 
 // ---- the stand-in for Anthropic's API ----
@@ -363,12 +363,13 @@ impl Lab {
     /// dinod killed with SIGKILL; `everything`: what runs under it too, as at a reboot.
     fn crash(&mut self, everything: bool) {
         let mut c = self.dinod.take().expect("a dinod");
-        let kids = if everything { descendants(c.id()) } else { vec![] };
+        let kids: Vec<procinfo::Proc> = if everything { descendants(c.id()).into_iter().filter_map(procinfo::process).collect() } else { vec![] };
         let _ = c.kill();
         let _ = c.wait();
-        for k in kids {
-            // SAFETY: plain kill of a pid that was under this test's own dinod.
-            unsafe { libc::kill(k as i32, libc::SIGKILL) };
+        // Those that were under this lab's own dinod, still.
+        for k in kids.iter().filter(|k| procinfo::alive(k.pid, k.started_us)) {
+            // SAFETY: a process just seen to be the one it was.
+            unsafe { libc::kill(k.pid as i32, libc::SIGKILL) };
         }
     }
 
@@ -442,8 +443,7 @@ impl Lab {
         for e in std::fs::read_dir(self.dir.join("home/.claude/sessions")).into_iter().flatten().flatten() {
             let Some(v) = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
             let pid = v["pid"].as_u64().unwrap_or(0) as u32;
-            // SAFETY: signal 0 only asks whether it's there.
-            if pid > 0 && unsafe { libc::kill(pid as i32, 0) } == 0 {
+            if ours(pid) {
                 out.push((pid, v["sessionId"].as_str().unwrap_or_default().to_string(), v["status"].as_str().unwrap_or_default().to_string()));
             }
         }
@@ -645,18 +645,20 @@ impl Drop for Lab {
         }
         self.tmux(&["kill-server"]);
         // Whatever runs from this lab's folder still: a Claude, a helper Codex leaves to itself.
-        let all = Command::new("/bin/ps").args(["-axww", "-o", "pid=,args="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let ours = format!("{}/", self.dir.display());
-        for (pid, _) in all.lines().filter_map(|l| l.trim().split_once(' ')).filter(|(_, args)| args.contains(&ours)) {
-            // SAFETY: a process of this lab's.
-            unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
-        }
-        for (pid, ..) in self.claudes() {
-            // SAFETY: a Claude of this lab's own config folder.
+        for pid in procinfo::processes().into_keys().filter(|p| ours(*p)) {
+            // SAFETY: a process of this lab's, just seen to be.
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Process `pid` is one of this test's labs', as it is now: its program is in a lab's folder, or that
+/// is its home. A number read a moment ago, or from a file of Claude's, may be any other process's by
+/// now, the user's own among them; and one that only names the folder (a `tail` of its log) isn't.
+fn ours(pid: u32) -> bool {
+    let labs = |path: &str| path.split('/').any(|w| w.starts_with("dino-lifecycle-") && w.ends_with(&format!("-{}", std::process::id())));
+    procinfo::args_and_env(pid).is_some_and(|(args, env)| args.first().is_some_and(|a| labs(a)) || env.iter().any(|e| e.strip_prefix("HOME=").is_some_and(labs)))
 }
 
 fn descendants(pid: u32) -> Vec<u32> {
@@ -1205,9 +1207,10 @@ fn a_prompt_for_a_waiting_session_is_kept_for_it() {
 
 // ---- agents that die with nobody asking them to ----
 
-/// Signal `pid`, one of this lab's own.
+/// Signal `pid`, one of this lab's own: nothing, and a failure, when it isn't.
 fn signal(pid: u32, sig: i32) {
-    // SAFETY: plain kill of one pid this test's own dinod or shell started.
+    assert!(ours(pid), "{pid} isn't this lab's any more");
+    // SAFETY: a process of this lab's, just seen to be.
     assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0, "{pid}");
 }
 
@@ -2498,4 +2501,27 @@ fn a_typed_claude_comes_back_in_csh() {
     lab.start();
     wait(60, "it back", || (lab.on(&c).len() == 1).then_some(()));
     assert_eq!(lab.turn(&id, "back"), 2);
+}
+
+/// The lab stops only what's its own: not a process that has the number of one of its Claudes, nor
+/// one that names its folder.
+#[test]
+fn the_lab_stops_nothing_that_isnt_its_own() {
+    let Some(lab) = Lab::if_installed("own") else { return };
+    lab.new_session("claude", &[]);
+    let own = wait(30, "its Claude", || lab.claudes().first().map(|c| c.0));
+    std::fs::write(lab.dir.join("log"), "").unwrap();
+    let mut others = [Command::new("/bin/sleep").arg("60").spawn().unwrap(), Command::new("/usr/bin/tail").arg("-f").arg(lab.dir.join("log")).spawn().unwrap()];
+    for o in &others {
+        let file = json!({"pid": o.id(), "sessionId": "gone", "status": "idle", "kind": "interactive"});
+        std::fs::write(lab.dir.join(format!("home/.claude/sessions/{}.json", o.id())), file.to_string()).unwrap();
+    }
+    assert!(ours(own) && lab.claudes().iter().all(|c| c.0 == own), "{:?}", lab.claudes());
+    drop(lab);
+    assert!(others.iter_mut().all(|o| o.try_wait().unwrap().is_none()), "they run on");
+    wait(10, "its own stopped", || (!ours(own)).then_some(()));
+    for o in &mut others {
+        o.kill().unwrap();
+        o.wait().unwrap();
+    }
 }
