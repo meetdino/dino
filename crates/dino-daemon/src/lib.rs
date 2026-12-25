@@ -1315,6 +1315,7 @@ fn say_in(s: &Session, text: &str) {
 }
 
 fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
+    let mut sent = None;
     loop {
         let (kind, payload) = ipc::read_frame(&mut stream)?;
         if kind != ipc::JSON {
@@ -1369,7 +1370,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
         let _giving = gives.then(|| handover::GIVING.read().unwrap());
         let resp = match req {
             Request::State => state(d),
-            Request::StateChange { seen } => state_change(d, seen),
+            Request::StateChange { seen } => state_change(d, seen, &mut sent),
             Request::OutputRate { seen, seen_input } => {
                 let (tokens_per_second, input_tokens_per_second) = d.proxy.stats.rate.changed(seen, seen_input, std::time::Duration::from_secs(60));
                 Response::OutputRate { tokens_per_second, input_tokens_per_second }
@@ -3519,18 +3520,27 @@ fn stop_all(d: &Daemon) {
 /// How often a `StateChange` looks at the state, and how long it waits with nothing new.
 const STATE_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 const STATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often a client is told of what agents' work moves on all the time (see `shown`).
+const STATE_MOVES: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The state once it differs from `seen` (see `Request::StateChange`).
-fn state_change(d: &Daemon, seen: Option<u64>) -> Response {
+/// When a connection was last sent the state, and that state's tag for what's told at once.
+type Sent = Option<(Instant, u64)>;
+
+/// The state once it differs from `seen` (see `Request::StateChange`): at once, or where only what
+/// moves all the time does, a second after the connection's last. With many agents at work
+/// something had always moved, and the whole state went out at every look.
+fn state_change(d: &Daemon, seen: Option<u64>, sent: &mut Sent) -> Response {
     let until = Instant::now() + STATE_WAIT;
     loop {
         let asked = *d.asked.0.lock().unwrap();
         let mut resp = state(d);
-        let tag = shown(&mut resp);
+        let (tag, at_once) = shown(&mut resp);
         if let Response::State { version, .. } = &mut resp {
             *version = Some(tag);
         }
-        if seen != Some(tag) || Instant::now() >= until {
+        let due = sent.is_none_or(|(at, was)| seen.is_none() || was != at_once || at.elapsed() >= STATE_MOVES);
+        if (seen != Some(tag) && due) || Instant::now() >= until {
+            *sent = Some((Instant::now(), at_once));
             return resp;
         }
         let guard = d.asked.0.lock().unwrap();
@@ -3544,8 +3554,37 @@ fn state_change(d: &Daemon, seen: Option<u64>) -> Response {
 /// last printed only counts by which side of 1.5 s and 5 s it is, as the app shows it: exact, it
 /// would differ on every look. A shell's foreground counts by its name: a loop forking `sleep`
 /// has another pid at each look, and nothing shows it.
-fn shown(resp: &mut Response) -> u64 {
-    let Response::State { sessions, .. } = resp else { return 0 };
+///
+/// And one for what's told at once: the sessions without what an agent's work moves on all the
+/// time (its counts, title and tasks, what runs in front, when it last printed), and not the
+/// accounts' windows, nor what keeps the Mac awake. Anything else is, a field added later too: a
+/// session asking, done, ended, renamed or new.
+fn shown(resp: &mut Response) -> (u64, u64) {
+    let Response::State { sessions, .. } = resp else { return (0, 0) };
+    let at_once: Vec<SessionInfo> = sessions
+        .iter()
+        .cloned()
+        .map(|s| SessionInfo {
+            title: None,
+            output_ms_ago: None,
+            requests: 0,
+            in_flight: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            subagent_input_tokens: 0,
+            subagent_output_tokens: 0,
+            last_model: None,
+            tier: None,
+            context_tokens: 0,
+            context_limit: None,
+            tasks: Default::default(),
+            inside: s.inside.map(|f| dino_core::found::FoundSession { title: String::new(), updated_at: 0, ..f }),
+            foreground: None,
+            usage_by_route: Vec::new(),
+            ..s
+        })
+        .collect();
     let exact: Vec<(Option<u64>, Option<u32>)> = sessions.iter().map(|s| (s.output_ms_ago, s.foreground.as_ref().map(|f| f.pid))).collect();
     for s in sessions.iter_mut() {
         s.output_ms_ago = s.output_ms_ago.map(|ms| {
@@ -3561,17 +3600,21 @@ fn shown(resp: &mut Response) -> u64 {
             f.pid = 0;
         }
     }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hasher::write(&mut h, &serde_json::to_vec(&*resp).unwrap_or_default());
-    let Response::State { sessions, .. } = resp else { return 0 };
+    // Within the integers a JSON number holds exactly everywhere.
+    let tag = |json: serde_json::Result<Vec<u8>>| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hasher::write(&mut h, &json.unwrap_or_default());
+        std::hash::Hasher::finish(&h) & ((1 << 53) - 1)
+    };
+    let tags = (tag(serde_json::to_vec(&*resp)), tag(serde_json::to_vec(&at_once)));
+    let Response::State { sessions, .. } = resp else { return tags };
     for (s, (ms, pid)) in sessions.iter_mut().zip(exact) {
         s.output_ms_ago = ms;
         if let (Some(f), Some(pid)) = (&mut s.foreground, pid) {
             f.pid = pid;
         }
     }
-    // Within the integers a JSON number holds exactly everywhere.
-    std::hash::Hasher::finish(&h) & ((1 << 53) - 1)
+    tags
 }
 
 // ---- Persistence: sessions survive dinod restarts (and reboots) by resuming each agent. ----
@@ -7314,6 +7357,63 @@ while (1) {
         assert!(old.subscribers.lock().unwrap().is_empty());
         assert_eq!(old.attached.load(Ordering::Relaxed), 0);
         assert_eq!(old.clients.lock().unwrap().size(), None);
+        kill(&d, &id);
+    }
+
+    /// A client waiting on the state hears once a second of what an agent's work moves on all the
+    /// time (here a title), with its last value, and at once of anything else (here a name, set
+    /// by no request, as a session asking or done isn't).
+    #[test]
+    fn what_moves_all_the_time_is_told_once_a_second_and_the_rest_at_once() {
+        let home = test_home().to_path_buf();
+        let d = shell_daemon();
+        let id = spawn(&d, Launch::new("shell", vec![], Some(home.display().to_string()))).unwrap();
+        let s = session(&d, &id);
+        wait_for("the prompt", || s.pane.reads_keys());
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let d2 = d.clone();
+        std::thread::spawn(move || serve(&d2, server));
+        let mut seen = None;
+        let mut next = || {
+            ipc::write_json(&mut client, &Request::StateChange { seen }).unwrap();
+            let (_, payload) = ipc::read_frame(&mut client).unwrap();
+            let Response::State { mut sessions, version, .. } = serde_json::from_slice(&payload).unwrap() else { panic!("not a state") };
+            seen = version;
+            sessions.remove(0)
+        };
+        let (moving, titles) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicU64::new(0)));
+        let mover = std::thread::spawn({
+            let (s, moving, titles) = (s.clone(), moving.clone(), titles.clone());
+            move || {
+                while moving.load(Ordering::Relaxed) {
+                    let n = titles.fetch_add(1, Ordering::Relaxed);
+                    s.pane.feed(format!("\x1b]0;step {n}\x07").as_bytes());
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        });
+        next();
+        let (began, mut told) = (Instant::now(), 0);
+        while told < 3 {
+            next();
+            told += 1;
+        }
+        let took = began.elapsed();
+        assert!(took >= std::time::Duration::from_millis(2900) && took < std::time::Duration::from_secs(8), "{told} answers in {took:?}");
+        // Right after one, so a second before the next is due.
+        let named = Instant::now();
+        *s.label.lock().unwrap() = Some("named".into());
+        assert_eq!(next().label.as_deref(), Some("named"));
+        assert!(named.elapsed() < std::time::Duration::from_millis(900), "a name waited {:?}", named.elapsed());
+        moving.store(false, Ordering::Relaxed);
+        mover.join().unwrap();
+        // The last one is told too, not lost in the second it came in.
+        *s.label.lock().unwrap() = None;
+        s.pane.feed(b"\x1b]0;the last\x07");
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        while next().title.as_deref() != Some("the last") {
+            assert!(Instant::now() < until, "the last title never came");
+        }
         kill(&d, &id);
     }
 
