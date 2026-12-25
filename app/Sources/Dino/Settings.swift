@@ -1116,7 +1116,7 @@ private struct PowerPane: View {
                     set: { on in store.update { $0.machine.awake_while_working = on } }
                 )) {
                     Text("Keep your Mac awake while agents work")
-                    Text("Closing the lid still puts it to sleep.")
+                    Text("Closing the lid still puts it to sleep, unless you turn that off below.")
                 }
                 .disabled(store.settings == nil)
                 .orgLocked("machine.awake_while_working")
@@ -1305,7 +1305,7 @@ private struct BypassSection: View {
                 }
             )) {
                 Text("Allow bypass permissions mode")
-                Text("Agents edit files and run any command without asking you. Turning this off doesn't stop sessions already in it.")
+                Text("In this mode, agents edit files and run any command without asking you. While it's allowed, Claude Code's plan mode doesn't block edits either. Turning this off doesn't stop sessions already in it.")
             }
             .orgLocked("policies.allow_bypass")
             .settingAnchor("allow-bypass")
@@ -1332,7 +1332,7 @@ private struct LimitsSection: View {
                 }
             } label: {
                 Text("Tokens per session")
-                Text("Over the limit, a session's next request fails. Cached tokens count.")
+                Text("Over the limit, a session's next request fails. Cached tokens count. Only for sessions routed through dino (Settings → Providers).")
             }
             .orgLocked("policies.session_token_budget")
             .settingAnchor("token-budget")
@@ -1389,12 +1389,12 @@ struct ExperimentalFeature: Identifiable {
         ExperimentalFeature(
             id: "free_models",
             title: "Free models pool",
-            summary: "Runs agents on free NVIDIA models. With a TypeSafe key, the first 8,000 characters of each prompt go to api.typesafe.ai to choose the model."
+            summary: "Runs agents on free NVIDIA models. With a TypeSafe key, your latest messages (up to 8,000 characters) go to api.typesafe.ai to choose the model."
         ),
         ExperimentalFeature(
             id: "session_tools",
             title: "Cross-session communication",
-            summary: "Claude sessions can read your other dino sessions and, with your permission, message them or start new ones. Applies to new sessions."
+            summary: "Claude sessions can read your other dino sessions and, with your permission, message them or start new ones. Applies to new sessions, on your other Macs too."
         ),
     ]
 

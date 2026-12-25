@@ -936,7 +936,7 @@ struct UpdatesSection: View {
             }
         } footer: {
             Footnote(updates.available
-                ? "Installing can restart your sessions. If anything is working, dino asks first."
+                ? "Installing can restart your sessions: agents resume, shells start fresh. If anything is working, dino asks first."
                 : "This build isn't a release, so it doesn't update itself.")
         }
         .alert("Restart dino's background service?", isPresented: $confirming) {

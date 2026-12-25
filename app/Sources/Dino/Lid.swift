@@ -96,7 +96,7 @@ struct LidSection: View {
         } header: {
             Text("Lid Closed")
         } footer: {
-            Footnote("It still sleeps when the work is done, the battery runs low or it gets too hot. The first time, macOS asks for your password.")
+            Footnote("Your Mac still sleeps when the work is done, the battery runs low or it gets too hot. The first time, macOS asks for an administrator's password, so dino can turn sleep off and on, nothing else.")
         }
         .onAppear { power("status") }
     }

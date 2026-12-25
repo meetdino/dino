@@ -304,7 +304,7 @@ private struct Ready: View {
                 Button("Sync Now") { sync.act("now") }
             }
         } footer: {
-            Footnote("API keys, sessions and your agents' sign-ins never leave this Mac.")
+            Footnote("API keys, sessions and your agents' sign-ins are never synced.")
         }
         Section {
             if (status?.snapshots ?? 0) > 0 {

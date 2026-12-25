@@ -225,7 +225,7 @@ struct ProvidersPane: View {
             } header: {
                 Text("Providers")
             } footer: {
-                Footnote("Your OpenRouter key stays on this Mac. ChatGPT use stops at the weekly cap you set in ChatGPT.")
+                Footnote("Your OpenRouter key stays on this Mac. dino's ChatGPT use stops at the weekly cap you set for it in ChatGPT.")
             }
             CodingPlans(store: store, editing: $editingPlan)
                 .settingAnchor("coding-plans")

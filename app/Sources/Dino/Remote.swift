@@ -520,7 +520,7 @@ struct ConnectToMacSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Connect to Another Mac").font(.title3.weight(.semibold))
-            Text("`ssh <host>` has to work from this Mac without a password.")
+            Text("`ssh <host>` has to work from this Mac without a password. dino quits and opens again, connected to it.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 TextField("Host or user@host", text: $host)
@@ -604,11 +604,6 @@ struct RemoteState: View {
                 case .connecting, .up:
                     ProgressView().controlSize(.small)
                         .accessibilityLabel("Connecting to \(remote.host)")
-                        .task(id: tunnel.state) {
-                            silent = false
-                            guard tunnel.state == .up, (try? await Task.sleep(for: .seconds(10))) != nil else { return }
-                            silent = true
-                        }
                     if silent { Text("dino on \(remote.host) isn't answering").foregroundStyle(.secondary) }
                 case .down(let why):
                     Text(why).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -620,6 +615,11 @@ struct RemoteState: View {
                 }
             }
             .frame(maxWidth: 460)
+            .task(id: tunnel.state) {
+                silent = false
+                guard tunnel.state == .up, (try? await Task.sleep(for: .seconds(10))) != nil else { return }
+                silent = true
+            }
         }
     }
 }
