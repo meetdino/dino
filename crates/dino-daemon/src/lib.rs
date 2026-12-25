@@ -5312,11 +5312,16 @@ fn send_input(s: &Session, text: &str, submit: bool) -> anyhow::Result<()> {
         let since = Instant::now();
         // Return a moment later: sent together, some agents take it as part of the paste.
         let least = Duration::from_millis(if given == text.len() { 150 } else { 0 });
-        while since.elapsed() < least || s.pane.unread() > 0 {
+        loop {
+            let read = since.elapsed() >= least && s.pane.unread() == 0;
+            // Asked after that, and so just before its Return: what it read as it died isn't sent.
             if !typed::reads(s) {
                 s.pane.drop_unread();
                 draft(before);
                 return Err(gone());
+            }
+            if read {
+                break;
             }
             if since.elapsed() > READS_WITHIN {
                 // What it did read is in its input: like a draft, for someone at the Mac to see to.
@@ -8329,6 +8334,36 @@ while (1) {
         wait_for("what's typed at its prompt since", || after.exists());
         assert!(!ran.exists(), "{}", s.pane.text(0));
         assert_eq!(d.queues.lock().unwrap()[&id].items[0].text, message);
+        kill(&d, &id);
+    }
+
+    /// One that stops reading halfway through a message has a part of it in its input: whoever sent
+    /// it is told so, and that it goes once Enter is pressed at the Mac. The message is kept whole,
+    /// and none is typed onto that part.
+    #[test]
+    fn a_message_read_halfway_says_so_and_waits_for_enter() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_home().join("typed-claude-halfway");
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        // Reads 600 bytes, and hangs.
+        std::fs::write(&program, "#!/bin/bash\nstty raw -echo\nexec -a claude /usr/bin/perl -e '$n = 600; $n -= sysread(STDIN, $_, $n) while $n; sleep 600' -- \"$@\"\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let d = shell_daemon();
+        let id = own_shell(&d, "9627", &dir);
+        let s = session(&d, &id);
+        s.pane.write(format!("'{}'\r", program.display()).into_bytes());
+        wait_for("it as the shell's agent", || {
+            watch_shells(&d);
+            s.typed().is_some_and(|f| f.pid.is_some()) && s.pane.reads_keys()
+        });
+        d.proxy.stats.report(&id, Activity::Done);
+        wait_for("it quiet", || idle(&d, &s));
+        let message = "a long one ".repeat(300);
+        let (_, why) = peers::user_message(&d, &id, &message, None).unwrap().expect("queued, not sent");
+        assert!(why.contains("stopped reading halfway") && why.contains("Enter is pressed"), "{why}");
+        assert!(s.draft.lock().unwrap().is_pending());
+        assert_eq!(d.queues.lock().unwrap()[&id].items[0].text, message.trim());
         kill(&d, &id);
     }
 

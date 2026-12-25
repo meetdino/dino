@@ -194,6 +194,7 @@ in_both_shells! {
     a_question_stands_until_its_answered
     a_suspended_agent_isnt_started_a_second_time
     of_two_suspended_in_a_shell_neither_is_started_again
+    a_message_whose_agent_dies_before_its_return_isnt_lost
 }
 
 /// One at a time: each runs several Claudes, and measures what they do in seconds.
@@ -1601,4 +1602,26 @@ fn of_two_suspended_in_a_shell_neither_is_started_again() {
     let r = lab.ask(json!({"type": "resume", "id": id}));
     std::thread::sleep(Duration::from_secs(8));
     assert_eq!((lab.on(&first), lab.on(&second.1)), (vec![pid], vec![second.0]), "{r}\n{}", lab.screen(&id));
+}
+
+/// An agent killed between a message's text and its Return, dinod held up just then: the message
+/// isn't taken for sent, and goes to the one that comes back; its Return doesn't go to the shell.
+fn a_message_whose_agent_dies_before_its_return_isnt_lost() {
+    let Some(lab) = Lab::if_installed("before-return") else { return };
+    let id = lab.shell_with("claude");
+    lab.turn(&id, "one");
+    let (conversation, pid) = lab.idle_on(&id);
+    std::thread::sleep(Duration::from_secs(4));
+    let dinod = lab.dinod.as_ref().unwrap().id();
+    std::thread::scope(|s| {
+        s.spawn(|| lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"})));
+        std::thread::sleep(Duration::from_millis(60));
+        signal(dinod, libc::SIGSTOP);
+        signal(pid, libc::SIGKILL);
+        std::thread::sleep(Duration::from_millis(1500));
+        signal(dinod, libc::SIGCONT);
+    });
+    let answered = within(40, || lab.pong(&id).filter(|(_, w)| w.starts_with("from the phone")));
+    assert!(answered.is_some(), "{}\n{}", lab.session(&id), lab.screen(&id));
+    assert_eq!(lab.on(&conversation).len(), 1);
 }
