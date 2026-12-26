@@ -420,7 +420,7 @@ struct PaneHeader: View {
         .buttonStyle(.borderless)
         .padding(.horizontal, 10)
         .frame(maxHeight: .infinity)
-        .background(focused ? Color.primary.opacity(0.07) : Color.primary.opacity(0.03))
+        .background(focused ? Color.primary.opacity(0.07) : Color.primary.opacity(0.03), ignoresSafeAreaEdges: [])
         .overlay(alignment: .bottom) {
             Rectangle().fill(focused ? Brand.green : Color.clear).frame(height: 2)
         }

@@ -149,7 +149,7 @@ struct ComputerUseBanner: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 3)
-            .background(Color(nsColor: .systemOrange).opacity(0.12))
+            .background(Color(nsColor: .systemOrange).opacity(0.12), ignoresSafeAreaEdges: [])
             .overlay(alignment: .bottom) { Divider() }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(sentence)

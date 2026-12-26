@@ -567,7 +567,6 @@ struct ContentView: View {
         } detail: {
             HSplitView {
                 VStack(spacing: 0) {
-                    TabStrip()
                     TmuxSuggestion()
                     ComputerUseBanner()
                     UpdateBanner()
@@ -747,7 +746,7 @@ struct Terminals: View {
     }
 }
 
-/// The main window's toolbar. Leading, over the tabs: only what dino itself routes the selected
+/// The main window's toolbar. Leading, before the tabs: only what dino itself routes the selected
 /// session through, when it does (in a split, the focused pane's); its mode, model and effort are
 /// the agent's own, set in it. Trailing, the panes.
 struct WindowToolbar: ToolbarContent {
@@ -761,6 +760,7 @@ struct WindowToolbar: ToolbarContent {
                 Live(s) { s in SessionToolbarItem(session: s) }
             }
         }
+        ToolbarItem(placement: .navigation) { TabStrip() }
         // Pinned to the trailing edge on every screen: on macOS 26 and later the toolbar lays its
         // primary actions out after the principal item, so with no session (an empty principal)
         // they slid over to the sidebar toggle. The flexible space holds them at the right.

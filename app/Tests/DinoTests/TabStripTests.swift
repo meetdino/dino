@@ -124,28 +124,53 @@ final class TabStripTests: XCTestCase {
         XCTAssertFalse(model.canCycleTabs, "already there")
     }
 
-    /// Under the toolbar it scrolls sideways only, and only once the tabs don't fit. Touching the
-    /// toolbar's edge, its scroll view reached under the toolbar and took its height as room to
-    /// scroll: the strip went up and down by that much.
-    func testTheStripScrollsOnlySidewaysAndOnlyWhenItOverflows() throws {
-        let few = fixture(selected: "sh1")
-        let fit = try scroller(in: window(few, width: 900))
-        XCTAssertEqual(fit.contentInsets.top, 0, "none of the toolbar's height to scroll through")
-        XCTAssertEqual(fit.frame.height, 22)
-        XCTAssertLessThanOrEqual(try XCTUnwrap(fit.documentView).frame.height, fit.contentView.bounds.height)
-        XCTAssertEqual(fit.horizontalScrollElasticity, .none, "two tabs fit: no bounce either")
-        XCTAssertEqual(fit.verticalScrollElasticity, .none)
+    /// In the toolbar the tabs share the room between what's on either side, scroll sideways only,
+    /// and only once they don't fit at their narrowest; nothing of the toolbar's goes in its » menu.
+    func testTheTabsTakeTheRoomThereIsAndThenScrollSideways() throws {
+        let model = fixture(selected: "sh1")
+        let w = window(model, width: 900)
+        let strip = try scroller(in: w)
+        func settle(_ width: CGFloat) throws {
+            w.setContentSize(NSSize(width: width, height: 160))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            XCTAssertNotNil(strip.window, "the strip is in the bar, not in the » menu")
+            XCTAssertEqual(w.toolbar?.visibleItems?.count, w.toolbar?.items.count, "so is all beside it")
+            XCTAssertEqual(strip.contentInsets.top, 0)
+            XCTAssertLessThanOrEqual(try XCTUnwrap(strip.documentView).frame.height, strip.contentView.bounds.height)
+        }
+        try settle(900)
+        XCTAssertEqual(strip.frame.width, 400, "two tabs at their widest")
+        XCTAssertEqual(strip.documentView?.frame.width, 400)
+        XCTAssertEqual(strip.horizontalScrollElasticity, .none, "two tabs fit: no bounce either")
+        XCTAssertEqual(strip.verticalScrollElasticity, .none)
+        try settle(500)
+        XCTAssertLessThan(strip.frame.width, 400)
+        XCTAssertEqual(try XCTUnwrap(strip.documentView).frame.width, strip.frame.width, accuracy: 1, "narrower tabs before any scrolling")
 
-        let many = fixture(selected: "sh1")
-        many.sessions += (3...16).map { session("sh\($0)", "zsh", agent: "shell", cwd: "/code/project-\($0)") }
-        many.syncTabs(many.sessions)
-        let over = try scroller(in: window(many, width: 900))
-        XCTAssertEqual(over.contentInsets.top, 0)
-        XCTAssertLessThanOrEqual(try XCTUnwrap(over.documentView).frame.height, over.contentView.bounds.height)
-        XCTAssertGreaterThan(try XCTUnwrap(over.documentView).frame.width, over.contentView.bounds.width, "sixteen tabs scroll sideways")
+        model.sessions += (3...16).map { session("sh\($0)", "zsh", agent: "shell", cwd: "/code/project-\($0)") }
+        model.syncTabs(model.sessions)
+        for width in [900, 600, 400] as [CGFloat] {
+            try settle(width)
+            XCTAssertEqual(strip.documentView?.frame.width, 1600, "sixteen tabs at their narrowest")
+            XCTAssertLessThan(strip.frame.width, width)
+        }
+        model.selected = "sh16"
+        try settle(400)
+        XCTAssertEqual(strip.documentVisibleRect.maxX, 1600, accuracy: 1, "the tab picked is in sight")
     }
 
-    /// The window's top as it's drawn, the app's own toolbar over the tab strip, for a person to
+    /// The terminals start right under the toolbar: the tabs are in it, with no bar of their own.
+    func testTheTerminalsHaveAllTheHeightUnderTheToolbar() throws {
+        let model = DinoModel()
+        let w = window(model, width: 900, ContentView())
+        w.setContentSize(NSSize(width: 900, height: 600))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        let content = try XCTUnwrap(w.contentView)
+        XCTAssertGreaterThan(content.safeAreaInsets.top, 0)
+        XCTAssertEqual(model.paneArea.height, content.bounds.height - content.safeAreaInsets.top)
+    }
+
+    /// The window's top as it's drawn, the app's own toolbar with the tabs in it, for a person to
     /// look at: written as PNGs to $DINO_SHOTS when it's set.
     func testDrawTheWindowTop() throws {
         guard let dir = ProcessInfo.processInfo.environment["DINO_SHOTS"] else { throw XCTSkip("DINO_SHOTS isn't set") }
@@ -162,21 +187,20 @@ final class TabStripTests: XCTestCase {
         }
     }
 
-    /// A window as the app's: its toolbar from the view, the tab strip under it, never shown.
     private func window(_ model: DinoModel, width: CGFloat) -> NSWindow {
+        window(model, width: width, Color(nsColor: .textBackgroundColor)
+            .overlay(Text("shown: \(model.selectedSession?.display ?? "nothing")").font(.caption).foregroundStyle(.secondary))
+            .toolbar { WindowToolbar(model: model) })
+    }
+
+    /// A window as the app's: its toolbar from the view, never shown.
+    private func window(_ model: DinoModel, width: CGFloat, _ view: some View) -> NSWindow {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 160), styleMask: [.titled, .fullSizeContentView, .resizable, .closable, .miniaturizable], backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false
         // As the app's (`.hiddenTitleBar`): no title over the toolbar.
         w.titleVisibility = .hidden
         w.titlebarAppearsTransparent = true
-        let root = VStack(spacing: 0) {
-            TabStrip()
-            Color(nsColor: .textBackgroundColor)
-                .overlay(Text("shown: \(model.selectedSession?.display ?? "nothing")").font(.caption).foregroundStyle(.secondary))
-        }
-        .toolbar { WindowToolbar(model: model) }
-        .environmentObject(model)
-        let host = NSHostingView(rootView: root)
+        let host = NSHostingView(rootView: view.environmentObject(model))
         host.sceneBridgingOptions = [.toolbars]
         w.contentView = host
         w.contentView?.layoutSubtreeIfNeeded()
@@ -189,6 +213,6 @@ final class TabStripTests: XCTestCase {
             if let s = v as? NSScrollView { return s }
             return v.subviews.lazy.compactMap(find).first
         }
-        return try XCTUnwrap(w.contentView.flatMap(find), "the strip's scroll view")
+        return try XCTUnwrap((w.contentView?.superview).flatMap(find), "the strip's scroll view")
     }
 }

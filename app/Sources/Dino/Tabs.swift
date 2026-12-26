@@ -93,51 +93,78 @@ extension DinoModel {
     }
 }
 
-/// The tabs along the top of the terminal area.
+/// The tabs, in the window's toolbar. With none, an agent shown on its own, its name is there.
 struct TabStrip: View {
     @EnvironmentObject var model: DinoModel
-    @Environment(\.colorScheme) private var colorScheme
+    /// The toolbar can make it narrower than all its tabs (see `GivesWay`).
+    @State private var gives = false
 
     var body: some View {
+        let shown = model.shownTabs
         let current = model.tab(of: model.selected)
-        HStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 1) {
-                    ForEach(model.shownTabs, id: \.self) { id in
-                        if let s = model.sessions.first(where: { $0.id == id }) {
-                            TabItem(session: s, selected: id == current)
+        HStack(spacing: 2) {
+            if !shown.isEmpty {
+                ScrollViewReader { strip in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 0) {
+                            ForEach(shown, id: \.self) { id in
+                                if let s = model.sessions.first(where: { $0.id == id }) {
+                                    TabItem(session: s, selected: id == current)
+                                }
+                            }
                         }
+                        // They share the room there is, down to a tab's narrowest; then they scroll.
+                        .containerRelativeFrame(.horizontal) { room, _ in max(room, CGFloat(shown.count) * TabItem.narrowest) }
                     }
+                    // Sideways only, and only once the tabs overflow: not even a bounce while they fit.
+                    .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
+                    .onChange(of: current, initial: true) { if let current { strip.scrollTo(current) } }
                 }
+                .frame(idealWidth: gives ? CGFloat(shown.count) * TabItem.widest : TabItem.narrowest)
+            } else if let s = model.selectedSession {
+                Text(model.tabName(s)).font(.subheadline).lineLimit(1).truncationMode(.middle).padding(.leading, 9)
+                    .frame(maxWidth: gives ? TabItem.widest : TabItem.narrowest)
             }
-            // Sideways only, and only once the tabs overflow: not even a bounce while they fit.
-            .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
             Button { model.newShell() } label: {
-                Image(systemName: "plus").font(.system(size: 11)).frame(width: 24, height: 22)
+                Image(systemName: "plus").font(.system(size: 11)).frame(width: 24, height: 26).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .help("New tab: a shell in \(shortPath(model.folder.path)) (⌘T)")
             .accessibilityLabel("New Tab")
         }
-        .frame(height: 22)
-        // Off the toolbar's edge by a point: a scroll view touching a safe area's edge reaches under
-        // it and takes its height as room to scroll, so the strip scrolled up and down by the
-        // toolbar's height.
-        .padding(.top, 1)
-        .background {
-            // In light mode the bar is near white, as the selected tab is: a shade darker, so the
-            // tab you're on stands out, as in Safari and Xcode. Dark mode's contrast is already there.
-            ZStack {
-                Rectangle().fill(.bar)
-                if colorScheme == .light { Color.black.opacity(0.06) }
-            }
-        }
-        .overlay(alignment: .bottom) { Divider() }
+        .frame(height: 26)
+        .background(GivesWay(gives: $gives))
     }
 }
 
+/// Lets the toolbar make the item it's in narrower than its ideal width, down to its least. SwiftUI
+/// has it all or nothing: an item that doesn't fit whole goes in the » menu, with those beside it.
+private struct GivesWay: NSViewRepresentable {
+    /// Set once it does: until then an item has to ask for no more than surely fits.
+    @Binding var gives: Bool
+
+    final class Probe: NSView {
+        var found: () -> Void = {}
+
+        override func viewDidMoveToWindow() {
+            guard let item = window?.toolbar?.items.compactMap(\.view).first(where: isDescendant) else { return }
+            item.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+            DispatchQueue.main.async(execute: found)
+        }
+    }
+
+    func makeNSView(context _: Context) -> Probe {
+        let probe = Probe()
+        probe.found = { gives = true }
+        return probe
+    }
+
+    func updateNSView(_: Probe, context _: Context) {}
+}
+
 private struct TabItem: View {
+    static let narrowest: CGFloat = 100, widest: CGFloat = 200
     @EnvironmentObject var model: DinoModel
     let session: SessionInfo
     let selected: Bool
@@ -174,6 +201,7 @@ private struct TabItem: View {
                     .background(Capsule().fill(SessionStatus.needsYou.color.opacity(0.25)))
                     .help(unseen.map(\.text).joined(separator: "\n"))
             }
+            Spacer(minLength: 0)
             Button { model.closeTab(session) } label: {
                 Image(systemName: "xmark").font(.system(size: 8, weight: .semibold))
                     .frame(width: 16, height: 16).contentShape(Rectangle())
@@ -186,10 +214,11 @@ private struct TabItem: View {
         .font(.subheadline)
         .foregroundStyle(selected ? .primary : .secondary)
         .padding(.leading, 9).padding(.trailing, 4)
-        .frame(minWidth: 80, maxWidth: 200, minHeight: 22)
-        .background(selected ? Color(nsColor: .textBackgroundColor) : .clear)
+        .frame(minWidth: Self.narrowest, maxWidth: Self.widest, minHeight: 26)
+        .background(selected ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear))
         // A program's progress along the bottom, over the tab: nothing moves when it comes or goes.
         .overlay(alignment: .bottom) { TabProgress(signal: PaneSignals.of(session.id)) }
+        .clipShape(Capsule())
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onTapGesture { model.select(session.id) }
@@ -313,7 +342,7 @@ struct TmuxSuggestion: View {
             .controlSize(.small)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(.bar)
+            .background(.bar, ignoresSafeAreaEdges: [])
             .overlay(alignment: .bottom) { Divider() }
         }
     }

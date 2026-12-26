@@ -239,14 +239,20 @@ struct SessionToolbarItem: View {
     let session: SessionInfo
 
     var body: some View {
-        if let f = session.fallback {
-            FallbackChip(fallback: f, usage: session.usage_by_route ?? [])
-        } else if let route = session.route {
-            Label(route.label, systemImage: "arrow.triangle.branch")
-                .labelStyle(.titleAndIcon)
-                .lineLimit(1)
-                .foregroundStyle(.secondary)
-                .help("Runs on \(route.label) through dino, not \(AgentNames.of(session.agent))'s own account")
+        if session.fallback != nil || session.route != nil {
+            HStack {
+                if let f = session.fallback {
+                    FallbackChip(fallback: f, usage: session.usage_by_route ?? [])
+                } else if let route = session.route {
+                    Label(route.label, systemImage: "arrow.triangle.branch")
+                        .labelStyle(.titleAndIcon)
+                        .lineLimit(1)
+                        .foregroundStyle(.secondary)
+                        .help("Runs on \(route.label) through dino, not \(AgentNames.of(session.agent))'s own account")
+                }
+                // The toolbar draws it and the tabs beside it in one capsule.
+                Divider().frame(height: 16)
+            }
         }
     }
 }
