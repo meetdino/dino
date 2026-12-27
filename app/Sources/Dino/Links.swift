@@ -15,6 +15,16 @@ final class LinkTerminalView: TerminalView {
     /// reference is weak.
     private var forwarder: LinkForwarder?
     private let highlight = DropHighlight()
+    /// At the pane's bottom edge while something pasted is on its way to the other Mac: Return
+    /// before it's there sends the message without it.
+    let sendingLine = NSTextField(labelWithString: "")
+    /// What's on its way, a name for each paste.
+    private var sending: [String] = [] {
+        didSet {
+            sendingLine.stringValue = "  Sending \(sending.last ?? "")…  "
+            sendingLine.isHidden = sending.isEmpty
+        }
+    }
 
     /// Never on this Mac while dino is connected to another: its paths are that Mac's.
     init(local: @escaping () -> Bool, onOpen: @escaping (String) -> Void) {
@@ -24,6 +34,19 @@ final class LinkTerminalView: TerminalView {
         super.init(frame: .zero)
         highlight.frame = bounds
         addSubview(highlight)
+        sendingLine.isHidden = true
+        sendingLine.font = .preferredFont(forTextStyle: .subheadline)
+        sendingLine.textColor = .secondaryLabelColor
+        sendingLine.drawsBackground = true
+        sendingLine.lineBreakMode = .byTruncatingMiddle
+        sendingLine.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sendingLine.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(sendingLine)
+        NSLayoutConstraint.activate([
+            sendingLine.centerXAnchor.constraint(equalTo: centerXAnchor),
+            sendingLine.bottomAnchor.constraint(equalTo: bottomAnchor),
+            sendingLine.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor),
+        ])
         registerForDraggedTypes(TerminalDrop.types)
         appearance = GhosttyConfig.paneAppearance.flatMap(NSAppearance.init(named:))
         Self.all.add(self)
@@ -75,21 +98,24 @@ final class LinkTerminalView: TerminalView {
     /// Connected to another Mac, the image is sent there first, as are files. False to let the
     /// terminal paste as usual.
     func pasteClipboardImage() -> Bool {
-        if there() { return sendClipboard() }
+        if there() { return send(TerminalDrop.toSend(), to: DinoEnvironment.socketPath) }
         guard local(), let path = TerminalDrop.clipboardImage() else { return false }
         paste(text: path)
         return true
     }
 
-    /// The pane is outlined, as for a drop, until the paths are pasted.
-    private func sendClipboard() -> Bool {
-        let sent = TerminalDrop.toSend()
-        guard !sent.isEmpty else { return false }
-        highlight.isHidden = false
-        let socket = DinoEnvironment.socketPath
+    /// Sends them to the dinod at `socket` and pastes their paths there; false with none to send.
+    func send(_ sent: [TerminalDrop.Sent], to socket: String) -> Bool {
+        let name: String
+        switch sent.first {
+        case nil: return false
+        case .image: name = "image"
+        case let .file(url): name = sent.count > 1 ? "\(sent.count) files" : url.lastPathComponent
+        }
+        sending.append(name)
         Task { [weak self] in
             let paths = await Task.detached { Result { try TerminalDrop.send(sent, to: socket) } }.value
-            self?.highlight.isHidden = true
+            if let self, let i = sending.firstIndex(of: name) { sending.remove(at: i) }
             switch paths {
             case let .success(text): self?.paste(text: text)
             case let .failure(error): GhosttyActions.model?.error = error.localizedDescription

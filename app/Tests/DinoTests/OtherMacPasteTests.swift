@@ -64,6 +64,35 @@ final class OtherMacPasteTests: XCTestCase {
         XCTAssertEqual(asked.map { Data(base64Encoded: $0["data"] ?? "") }, [png, Data("hi".utf8)])
     }
 
+    /// The pane says what's on its way until the last of it is there, and has no outline for it.
+    func testThePaneSaysWhatIsBeingSent() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let view = LinkTerminalView(local: { true }) { _ in }
+        func line(is text: String?) -> Bool { view.sendingLine.isHidden ? text == nil : view.sendingLine.stringValue.contains("Sending \(text ?? "")…") }
+        func wait(for text: String?) {
+            let until = Date().addingTimeInterval(20)
+            while !line(is: text), Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            XCTAssertTrue(line(is: text), "\(view.sendingLine.stringValue) hidden: \(view.sendingLine.isHidden)")
+        }
+        XCTAssertTrue(line(is: nil))
+        XCTAssertFalse(view.send([], to: "/nowhere"))
+        XCTAssertTrue(line(is: nil))
+        // One that doesn't answer until it's stopped, and one that does at once.
+        let slow = try UpdateRestartTests.FakeDinod(at: "/tmp/dino-paste-\(UUID().uuidString.prefix(8)).sock", reply: nil)
+        let quick = try dinod(#"{"type":"stored","path":"/Users/me/notes.txt"}"#)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("notes-\(UUID().uuidString.prefix(6)).txt")
+        try Data("hi".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        XCTAssertTrue(view.send([.image(png, name: "pasted.png")], to: slow.path))
+        XCTAssertTrue(line(is: "image"))
+        XCTAssertTrue(view.send([.file(file)], to: quick.path))
+        XCTAssertTrue(line(is: file.lastPathComponent))
+        wait(for: "image")
+        XCTAssertTrue(view.subviews.compactMap { $0 as? DropHighlight }.allSatisfy(\.isHidden))
+        slow.stop()
+        wait(for: nil)
+    }
+
     /// A folder, a file too big, and a dinod that doesn't know the request: said, nothing pasted.
     func testWhatCantBeSentIsSaid() throws {
         let d = try dinod(#"{"type":"error","message":"bad request: unknown variant `put_file`, expected one of `state`"}"#)
