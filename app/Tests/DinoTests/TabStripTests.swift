@@ -159,6 +159,40 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(strip.documentVisibleRect.maxX, 1600, accuracy: 1, "the tab picked is in sight")
     }
 
+    /// A window that opens with its sessions already there (closed and opened again) has the tab
+    /// picked in sight, as one picked later is.
+    func testTheTabPickedIsInSightAsAWindowOpens() throws {
+        for width in [560, 900] as [CGFloat] {
+            let model = fixture(selected: "sh1")
+            model.sessions += (3...16).map { session("sh\($0)", "zsh", agent: "shell", cwd: "/code/project-\($0)") }
+            model.syncTabs(model.sessions)
+            model.selected = "sh16"
+            let strip = try scroller(in: window(model, width: width))
+            XCTAssertEqual(strip.documentVisibleRect.maxX, 1600, accuracy: 1, "\(width) wide")
+        }
+    }
+
+    /// A long name of what answers the session is shortened, so the tabs keep their room.
+    func testALongProviderNameLeavesTheTabsTheirRoom() throws {
+        let model = fixture(selected: "sh1")
+        model.sessions.append(session("a4", "Search", agent: "claude", ["route": ["provider": "openrouter", "name": "OpenRouter", "model": "anthropic/claude-something-long-20261201"]]))
+        model.sessions += (3...8).map { session("sh\($0)", "zsh", agent: "shell") }
+        model.syncTabs(model.sessions)
+        model.selected = "a4"
+        let w = window(model, width: 700)
+        let strip = try scroller(in: w)
+        XCTAssertGreaterThan(strip.frame.width, 300)
+        XCTAssertEqual(w.toolbar?.visibleItems?.count, w.toolbar?.items.count)
+    }
+
+    /// A right-click on a tab doesn't offer "Icon and Text", which makes the bar taller.
+    func testTheToolbarOffersNoOtherLook() throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("the toolbar can't be told before macOS 15") }
+        let toolbar = try XCTUnwrap(window(fixture(selected: "sh1"), width: 900).toolbar)
+        XCTAssertFalse(toolbar.allowsDisplayModeCustomization)
+        XCTAssertFalse(toolbar.allowsUserCustomization)
+    }
+
     /// The terminals start right under the toolbar: the tabs are in it, with no bar of their own.
     func testTheTerminalsHaveAllTheHeightUnderTheToolbar() throws {
         let model = DinoModel()

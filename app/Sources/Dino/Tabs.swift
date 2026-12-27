@@ -118,7 +118,9 @@ struct TabStrip: View {
                     }
                     // Sideways only, and only once the tabs overflow: not even a bounce while they fit.
                     .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
-                    .onChange(of: current, initial: true) { if let current { strip.scrollTo(current) } }
+                    .onChange(of: current) { if let current { strip.scrollTo(current) } }
+                    // As a window opens, it has no width to scroll in yet.
+                    .onGeometryChange(for: CGFloat.self, of: \.size.width) { _ in if let current { strip.scrollTo(current) } }
                 }
                 .frame(idealWidth: gives ? CGFloat(shown.count) * TabItem.widest : TabItem.narrowest)
             } else if let s = model.selectedSession {
@@ -148,7 +150,9 @@ private struct GivesWay: NSViewRepresentable {
         var found: () -> Void = {}
 
         override func viewDidMoveToWindow() {
-            guard let item = window?.toolbar?.items.compactMap(\.view).first(where: isDescendant) else { return }
+            guard let toolbar = window?.toolbar, let item = toolbar.items.compactMap(\.view).first(where: isDescendant) else { return }
+            // No "Icon and Text" in a tab's right-click: labels under the buttons make the bar taller.
+            if #available(macOS 15, *) { toolbar.allowsDisplayModeCustomization = false }
             item.setContentCompressionResistancePriority(.init(1), for: .horizontal)
             DispatchQueue.main.async(execute: found)
         }
