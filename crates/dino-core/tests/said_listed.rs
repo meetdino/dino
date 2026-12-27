@@ -1,6 +1,8 @@
 //! A search for what was said, through the agents' own folders: the conversations dino lists are
 //! the ones looked in, and one it was said in is listed with those named for it.
 
+include!("../../../scripts/test_home.rs");
+
 mod lab;
 
 use dino_core::{history, said};

@@ -307,6 +307,8 @@ pub fn parse_label(text: &str) -> Option<Tier> {
 
 #[cfg(test)]
 mod tests {
+    include!("../../../scripts/test_home.rs");
+
     use super::*;
 
     #[test]

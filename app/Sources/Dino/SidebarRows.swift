@@ -71,6 +71,11 @@ struct SessionPlace: Equatable {
     }
 }
 
+extension SessionInfo {
+    /// What the row says of an agent that died and is back: "Was killed by signal 15 …; resumed".
+    var cameBackLine: String? { came_back.map { $0.prefix(1).uppercased() + $0.dropFirst() } }
+}
+
 // MARK: - What a row says, in words
 
 /// Everything a session's row knows, in words: the one tooltip that carries what the minimal row
@@ -85,6 +90,10 @@ struct RowFacts: Equatable {
         /// "sonnet-5-5", or "tier → model".
         var model: String?
         var needs: String?
+        /// "Was killed by signal 15 at 16:34; resumed".
+        var cameBack: String?
+        /// Where its conversation runs instead of here.
+        var elsewhere: String?
         var waitingOn: String?
         var serving: String?
         /// A shell's folder when it isn't where the row is filed.
@@ -126,6 +135,8 @@ struct RowFacts: Equatable {
         var lines: [String] = []
         lines.append([i.agent, i.model, Self.state(i)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
         if let needs = i.needs { lines.append("Asks: \(needs)") }
+        if let b = i.cameBack { lines.append(b) }
+        if let e = i.elsewhere { lines.append(e) }
         var place: [String] = []
         if let p = i.project { place.append("In \(p)") }
         if let b = i.branch { place.append("Branch \(b)") }
@@ -240,6 +251,10 @@ struct SessionRow: View {
             }
             if let needs = session.needs {
                 Text(needs).font(.caption).foregroundStyle(SessionStatus.needsYou.color)
+                    .lineLimit(2).truncationMode(.tail)
+                    .padding(.leading, place == nil ? 20 : 0)
+            } else if let back = session.cameBackLine {
+                Text(back).font(.caption).foregroundStyle(.secondary)
                     .lineLimit(2).truncationMode(.tail)
                     .padding(.leading, place == nil ? 20 : 0)
             } else if place != nil, let error = session.error {
@@ -377,6 +392,8 @@ extension DinoModel {
         input.pinned = s.pinned == true
         input.using = UsingDisplay.shown ? s.usingSentence : nil
         input.project = place?.name
+        input.elsewhere = s.running_elsewhere?.line
+        input.cameBack = s.cameBackLine
         return RowFacts(input)
     }
 
@@ -586,7 +603,7 @@ struct RepoMenuItems: View {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(node.repo.path, forType: .string)
         }
-        Button("Show in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: node.repo.path) }
+        ShowInFinder(path: node.repo.path, inside: true)
         if !node.others.isEmpty {
             Divider()
             CleanUpItems(others: node.others)
@@ -616,7 +633,7 @@ struct PlaceMenuItems: View {
 
     var body: some View {
         WorktreeClosingItems(place: place)
-        Button("Show in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: place.path) }
+        ShowInFinder(path: place.path, inside: true)
     }
 }
 

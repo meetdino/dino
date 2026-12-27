@@ -226,8 +226,8 @@ Synced. In the app: **tmux**.
 Local to this Mac. In the app: **Experimental**.
 
 - `free_models` (`boolean`, default `false`): offer the free hosted-model pool. Requires an NVIDIA
-  API key. When enabled and a TypeSafe key is configured, dino sends up to the first 8,000 characters
-  of each turn's prompt to `api.typesafe.ai` for model selection; while this is off, nothing is sent.
+  API key. When enabled and a TypeSafe key is configured, dino sends the latest messages (the current
+  one and up to three before it, at most the last 8,000 characters) to `api.typesafe.ai` for model selection; while this is off, nothing is sent.
   App: **Experimental → Free models pool**.
 - `computer_use` (optional `boolean`, default *unset*): where earlier versions kept the computer-use
   switch. dino reads it only while `[machine].computer_use` is unset, so an old `false` keeps

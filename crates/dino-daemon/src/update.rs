@@ -91,7 +91,7 @@ fn updates_itself(exe: &Path) -> bool {
 pub(crate) fn idle(d: &Daemon) -> bool {
     let sessions = d.sessions.lock().unwrap().clone();
     sessions.iter().filter(|s| !s.pane.is_exited()).all(|s| {
-        if s.agent_id == "shell" {
+        if s.agent_now() == "shell" {
             return s.inside.lock().unwrap().fg.is_none();
         }
         let st = crate::stats(d, s);

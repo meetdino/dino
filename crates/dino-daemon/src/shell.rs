@@ -71,6 +71,15 @@ enum Shell {
 }
 
 impl Shell {
+    /// What `program` is set up as, `mode` being Ghostty's `shell-integration`.
+    fn of(program: &str, mode: &str) -> Option<Self> {
+        match mode {
+            "none" => None,
+            "detect" | "" => Self::named(Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("")),
+            forced => Self::named(forced),
+        }
+    }
+
     fn named(name: &str) -> Option<Self> {
         Some(match name {
             "bash" => Self::Bash,
@@ -81,6 +90,11 @@ impl Shell {
             _ => return None,
         })
     }
+}
+
+/// Shell `program` marks its prompts, by an integration (see `wire`).
+pub fn marks(program: &str, mode: &str) -> bool {
+    Shell::of(program, mode).is_some()
 }
 
 /// Start shell `program` with the integration loaded, as Ghostty's `shell-integration` (`mode`:
@@ -101,13 +115,7 @@ fn wire_from(dir: &Path, program: &str, env: &mut HashMap<String, String>, args:
     if !features.is_empty() {
         env.insert("GHOSTTY_SHELL_FEATURES".into(), features.into());
     }
-    let name = Path::new(program).file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let shell = match mode {
-        "none" => None,
-        "detect" | "" => Shell::named(name),
-        forced => Shell::named(forced),
-    };
-    let Some(shell) = shell else { return false };
+    let Some(shell) = Shell::of(program, mode) else { return false };
     if let Err(e) = install(dir) {
         eprintln!("dinod: no shell integration: {e}");
         return false;
@@ -200,6 +208,12 @@ mod tests {
     /// The default `shell_features` (dino_core::settings): a bar cursor while editing, and the
     /// folder (at a prompt) or the command (while it runs) as the title.
     const FEATURES: &str = "cursor,title";
+
+    #[test]
+    fn a_shell_with_an_integration_marks_its_prompts() {
+        assert!(marks("/bin/zsh", "detect") && marks("/opt/homebrew/bin/fish", "") && marks("/bin/sh", "bash"));
+        assert!(!marks("/bin/sh", "detect") && !marks("/bin/zsh", "none"));
+    }
 
     /// A Codex typed into a dino shell (bash 3.2 and zsh) runs with the arguments dinod wrote for
     /// it, the proxy's key in its environment alone, never on its command line; `codex resume` too.

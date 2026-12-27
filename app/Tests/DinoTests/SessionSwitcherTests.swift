@@ -25,12 +25,12 @@ private func outside(_ source: String, _ conversation: String, _ title: String) 
 }
 
 private let sessions = [
-    session("s1", "Fleet rewrite", conversation: "c1"),
+    session("s1", "Harbor rewrite", conversation: "c1"),
     session("s2", "Docs", conversation: "c2", cwd: "/code/handbook"),
-    session("s3", "Fleet watcher", conversation: "c3"),
+    session("s3", "Harbor watcher", conversation: "c3"),
     session("s4", "zsh", agent: "shell"),
 ]
-private let kept = [archived("a1", "Old fleet notes", conversation: "c9")]
+private let kept = [archived("a1", "Old harbor notes", conversation: "c9")]
 private let searched: (SessionInfo) -> [String] = { [$0.name, $0.cwd ?? "", $0.agent_id] }
 
 /// ⌘K: what it lists, in which order, from what the app has and from what dinod answers.
@@ -48,25 +48,25 @@ final class SessionSwitcherTests: XCTestCase {
 
     func testTheAppsOwnSessionsNeedNothingFromDinod() {
         // By name, in the sidebar's order, the one shown now among them; then archived ones.
-        XCTAssertEqual(rows("fleet").map(\.ours), ["s3", "s1", "a1"])
-        XCTAssertEqual(rows("fleet").map(\.source), ["dino", "dino", "archived"])
+        XCTAssertEqual(rows("harbor").map(\.ours), ["s3", "s1", "a1"])
+        XCTAssertEqual(rows("harbor").map(\.source), ["dino", "dino", "archived"])
         XCTAssertEqual(rows("handbook").map(\.ours), ["s2"])
         XCTAssertEqual(rows("heron").count, 0)
     }
 
     func testWhatDinodFindsComesBelow() {
-        let said = ["c2": Said(role: "assistant", text: "The fleet is up.", at: 10), "c9": Said(role: "user", text: "fleet?", at: 5), "x2": Said(role: "user", text: "the fleet", at: 7)]
-        let found = [outside("running", "x1", "Unrelated"), outside("running", "x3", "Fleet in iTerm"), outside("recent", "x2", "Capacity plan"), outside("recent", "x4", "Fleet budget"), outside("cloud", "x5", "Fleet in the cloud")]
-        let answer = SessionSearchList.Answer(words: ["fleet"], found: found, said: said)
-        let listed = rows("fleet", answer: answer)
+        let said = ["c2": Said(role: "assistant", text: "The harbor is up.", at: 10), "c9": Said(role: "user", text: "harbor?", at: 5), "x2": Said(role: "user", text: "the harbor", at: 7)]
+        let found = [outside("running", "x1", "Unrelated"), outside("running", "x3", "Harbor in iTerm"), outside("recent", "x2", "Capacity plan"), outside("recent", "x4", "Harbor budget"), outside("cloud", "x5", "Harbor in the cloud")]
+        let answer = SessionSearchList.Answer(words: ["harbor"], found: found, said: said)
+        let listed = rows("harbor", answer: answer)
         // Named sessions, then the one it was said in, archived, running outside dino, finished.
         XCTAssertEqual(listed.map { $0.ours ?? $0.session_id }, ["s3", "s1", "s2", "a1", "x3", "x2", "x4"])
         // The same row, wherever it's listed from: a named one keeps its place when the answer comes.
-        XCTAssertEqual(Array(listed.prefix(2)), Array(rows("fleet").prefix(2)))
+        XCTAssertEqual(Array(listed.prefix(2)), Array(rows("harbor").prefix(2)))
         // Typed on: the answer is for other words. What it has by name still lists; what was said waits.
-        XCTAssertEqual(rows("fleet b", answer: answer).map { $0.ours ?? $0.session_id }, ["x4"])
-        XCTAssertNil(SessionSearchList.valid(answer, ["fleet", "b"]))
-        XCTAssertNotNil(SessionSearchList.valid(answer, ["fleet"]))
+        XCTAssertEqual(rows("harbor bu", answer: answer).map { $0.ours ?? $0.session_id }, ["x4"])
+        XCTAssertNil(SessionSearchList.valid(answer, ["harbor", "bu"]))
+        XCTAssertNotNil(SessionSearchList.valid(answer, ["harbor"]))
     }
 }
 
@@ -134,7 +134,7 @@ final class SessionBrowserKeyTests: XCTestCase {
         model.sessions = sessions
         model.selected = "s2"
         model.showContinue = true
-        model.found = [outside("recent", "x1", "Fleet budget")]
+        model.found = [outside("recent", "x1", "Harbor budget")]
         let w = Keys.host(ContinueSheet().environmentObject(model), width: 1040, height: 660)
         XCTAssertTrue(w.firstResponder is NSTextView, "the keyboard is in the search field: \(String(describing: w.firstResponder))")
         Keys.type(w, "watcher")
@@ -177,11 +177,11 @@ final class SessionSwitcherKeyTests: XCTestCase {
     func testTypingNarrowsAndReturnOpensTheOnePicked() throws {
         let w = window()
         spin()
-        type(w, "fleet")
+        type(w, "harbor")
         key(w, 125, String(UnicodeScalar(NSDownArrowFunctionKey)!))
         key(w, 36, "\r")
-        XCTAssertEqual(opened.map(\.ours), ["s1"], "fleet lists s3, s1, a1: one down is s1")
-        XCTAssertEqual(asked.last, "fleet")
+        XCTAssertEqual(opened.map(\.ours), ["s1"], "harbor lists s3, s1, a1: one down is s1")
+        XCTAssertEqual(asked.last, "harbor")
         // Up again, past the top, stays on the first.
         key(w, 126, String(UnicodeScalar(NSUpArrowFunctionKey)!))
         key(w, 126, String(UnicodeScalar(NSUpArrowFunctionKey)!))

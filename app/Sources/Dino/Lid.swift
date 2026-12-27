@@ -53,7 +53,9 @@ struct LidSection: View {
                     power("setup") { ok in if ok { set { $0.enabled = true } } }
                 }
             ))
-            .disabled(store.settings == nil || busy)
+            // The first time, macOS asks for the password on the Mac dinod runs on.
+            .disabled(store.settings == nil || busy || DinoEnvironment.isRemote && ready != true && !lid.enabled)
+            .help(DinoEnvironment.remote.map { r in ready == true ? "" : "Turn this on once on \(r.host): macOS asks for an administrator's password there." } ?? "")
             .orgLocked("machine.lid")
             .settingAnchor("lid")
             if lid.enabled {
@@ -87,14 +89,14 @@ struct LidSection: View {
                         set { $0.enabled = false }
                         power("remove")
                     }
-                    .disabled(busy)
-                    .help("Removes dino's permission to run “pmset -a disablesleep 0” and “1”")
+                    .disabled(busy || DinoEnvironment.isRemote)
+                    .help(DinoEnvironment.remote.map { "Remove it on \($0.host): macOS asks for an administrator's password there." } ?? "Removes dino's permission to run “pmset -a disablesleep 0” and “1”")
                 }
             }
         } header: {
             Text("Lid Closed")
         } footer: {
-            Footnote("Your Mac sleeps normally again when the work is done, when it's unplugged (unless “Also on battery” is on), when the battery runs low, when it gets too hot, or when the time limit is reached. Sleep also turns back on if dino's background service stops, and whenever your Mac restarts. The display still turns off.\n\nThe first time, macOS asks for your password. It lets dino turn sleep off and on, and nothing else.")
+            Footnote("Your Mac still sleeps when the work is done, the battery runs low or it gets too hot. The first time, macOS asks for an administrator's password, so dino can turn sleep off and on, nothing else.")
         }
         .onAppear { power("status") }
     }

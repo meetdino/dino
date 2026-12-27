@@ -152,13 +152,16 @@ fn call(name: &str, args: &Value, me: Option<&str>) -> anyhow::Result<String> {
         }
         "send_message" => {
             let id = resolve(&mut ask, &arg("session").unwrap_or_default())?;
-            ask(Request::Message { id: id.clone(), text: arg("text").unwrap_or_default(), by: me.map(Into::into) })?;
-            Ok(format!("Sent to session {id}. Use read_session to see its answer once it's done."))
+            match ask(Request::Message { id: id.clone(), text: arg("text").unwrap_or_default(), by: me.map(Into::into) })? {
+                // Relayed for the user (WhatsApp's receiver): it waits its turn rather than being refused.
+                Response::Queued { why, .. } => Ok(format!("Queued for session {id}, not sent yet: {why}. dino types it in once it's ready.")),
+                _ => Ok(format!("Sent to session {id}. Use read_session to see its answer once it's done.")),
+            }
         }
         "create_session" => {
             let launcher = arg("agent").filter(|a| !a.is_empty()).unwrap_or_else(|| "claude".into());
             let req = Request::Start { launcher, cwd: arg("cwd"), prompt: arg("prompt"), worktree: args["worktree"].as_bool().unwrap_or(false), by: me.map(Into::into) };
-            let Response::Created { id } = ask(req)? else { anyhow::bail!("unexpected reply from dino") };
+            let Response::Created { id, .. } = ask(req)? else { anyhow::bail!("unexpected reply from dino") };
             let Response::State { sessions, .. } = ask(Request::State)? else { return Ok(format!("Started session {id}.")) };
             Ok(match sessions.iter().find(|s| s.id == id) {
                 Some(s) => format!("Started {}", describe(s, &sessions, me)),
@@ -174,18 +177,34 @@ fn resolve(ask: &mut impl FnMut(Request) -> anyhow::Result<Response>, key: &str)
     let key = key.trim();
     anyhow::ensure!(!key.is_empty(), "say which session (its id or name, from list_sessions)");
     let Response::State { sessions, .. } = ask(Request::State)? else { anyhow::bail!("unexpected reply from dino") };
-    sessions
-        .iter()
-        .find(|s| s.id == key)
-        .or_else(|| sessions.iter().find(|s| s.name == key))
-        .or_else(|| sessions.iter().find(|s| s.name.eq_ignore_ascii_case(key)))
-        .map(|s| s.id.clone())
-        .ok_or_else(|| anyhow::anyhow!("no session {key:?}; list_sessions shows them"))
+    match pick(&sessions, key) {
+        Ok(s) => Ok(s.id.clone()),
+        Err(many) if many.is_empty() => anyhow::bail!("no session {key:?}; list_sessions shows them"),
+        Err(many) => anyhow::bail!("{key:?} could be any of {}: say which by its id", many.iter().map(|s| format!("{} (id {})", s.name, s.id)).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// The session `key` names: the one with that id, else that name (dino's, or the one the user gave
+/// it), then in any case. Only whole: a message would go to another whose name starts the same when
+/// the one meant is gone. None or more than one: the ones it could be (none, or the choice to offer).
+pub(crate) fn pick<'a>(sessions: &'a [SessionInfo], key: &str) -> Result<&'a SessionInfo, Vec<&'a SessionInfo>> {
+    let key = key.trim();
+    let names = |s: &'a SessionInfo| std::iter::once(s.name.as_str()).chain(s.label.as_deref());
+    let tries: [&dyn Fn(&'a SessionInfo) -> bool; 3] = [&|s| s.id == key, &|s| names(s).any(|n| n == key), &|s| names(s).any(|n| n.eq_ignore_ascii_case(key))];
+    for matches in tries {
+        let found: Vec<&SessionInfo> = sessions.iter().filter(|s| matches(s)).collect();
+        match found.len() {
+            0 => continue,
+            1 => return Ok(found[0]),
+            _ => return Err(found),
+        }
+    }
+    Err(vec![])
 }
 
 /// One line about session `s`, for the agent.
 fn describe(s: &SessionInfo, all: &[SessionInfo], me: Option<&str>) -> String {
-    let mut parts = vec![format!("id {}", s.id), format!("{} ({})", s.name, s.agent_id), status(s), s.cwd.clone()];
+    let mut parts = vec![format!("id {}", s.id), format!("{} ({})", s.name, s.agent()), status(s), s.cwd.clone()];
     if let Some(b) = branch(&s.cwd) {
         parts.push(format!("branch {b}"));
     }
@@ -210,7 +229,7 @@ fn describe(s: &SessionInfo, all: &[SessionInfo], me: Option<&str>) -> String {
 fn status(s: &SessionInfo) -> String {
     let quiet = s.output_ms_ago.is_none_or(|ms| ms > 2500);
     match s.activity.as_deref() {
-        _ if s.exited => "exited".into(),
+        _ if s.exited => s.running_elsewhere.as_ref().map_or("exited".into(), |e| format!("not here: its conversation runs {}", e.place)),
         Some(a) if a.starts_with("needs:") => format!("waiting on the user ({})", &a[6..]),
         _ if s.in_flight == 0 && s.activity.as_deref() != Some("working") && quiet => "idle".into(),
         Some("working") => "working".into(),
@@ -246,6 +265,24 @@ mod tests {
         let refused = handle(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send_message","arguments":{}}}), None, true).unwrap();
         assert_eq!(refused["error"]["code"], -32602);
         assert_eq!(handle(&json!({"jsonrpc":"2.0","id":4,"method":"nope"}), None, false).unwrap()["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn sessions_are_picked_by_id_or_whole_name() {
+        let s = |id: &str, name: &str, label: Option<&str>| SessionInfo { id: id.into(), name: name.into(), label: label.map(Into::into), ..Default::default() };
+        let all = [s("a1", "claude", None), s("a2", "claude-2", Some("Login fix")), s("b7", "Codex", None)];
+        let got = |key: &str| pick(&all, key).map(|s| s.id.as_str()).map_err(|m| m.len());
+        // An exact name over the longer one it starts; the name the user gave it.
+        for (key, id) in [("a2", "a2"), ("claude", "a1"), ("CLAUDE", "a1"), ("codex", "b7"), ("login fix", "a2")] {
+            assert_eq!(got(key), Ok(id), "{key}");
+        }
+        // Only whole names: with `claude` gone, its name doesn't reach `claude-2`.
+        for key in ["nope", "", "cod", "log"] {
+            assert_eq!(got(key), Err(0), "{key}");
+        }
+        assert!(pick(&all[1..], "claude").is_err());
+        // Two of one name: which, rather than the first.
+        assert_eq!(pick(&[s("x", "claude", None), s("y", "claude", None)], "claude").unwrap_err().len(), 2);
     }
 
     #[test]

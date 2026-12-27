@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{Agent, ControlKind, StatusSource, Wiring, strings};
+use super::{Agent, ControlKind, Says, StatusSource, Wiring, strings};
 use crate::claude_config;
 use crate::found::{self, FoundSession, Source};
 use crate::history::{self, Turn};
@@ -34,6 +34,21 @@ fn interactive(v: Value, pid: u32) -> Option<Value> {
 /// The live session file of an interactive Claude, if `pid` is one.
 fn live(pid: u32) -> Option<Value> {
     interactive(session_file(pid)?, pid)
+}
+
+/// The rows of Claude's input on its `screen`: between the last two rules it draws.
+fn input(screen: &str) -> Option<Vec<&str>> {
+    let rows: Vec<&str> = screen.lines().map(str::trim).collect();
+    let rule = |rows: &[&str]| rows.iter().rposition(|l| l.starts_with("──"));
+    let end = rule(&rows)?;
+    Some(rows[rule(&rows[..end])? + 1..end].to_vec())
+}
+
+/// What session file `v` says its Claude is doing, as `FoundSession::status` has it (Claude Code
+/// 2.1.357): "busy" on a turn; "needs" (`waiting`) at a permission prompt, a plan to approve or a
+/// question; "idle"; "shell", idle with a background command running.
+fn status_in(v: &Value) -> Option<String> {
+    v["status"].as_str().map(|s| if s == "waiting" { "needs" } else { s }.into())
 }
 
 /// Whether Claude Code would take bypass in its cycle without asking first, for a session in
@@ -270,19 +285,17 @@ impl Agent for Claude {
         None
     }
 
-    // Shift+Tab, Claude Code 2.1: manual → accept edits → plan → bypass (when started with it
-    // allowed) → auto (when the account and model have it) → manual.
-    fn mode_cycle(&self, args: &[String]) -> Option<(&'static str, Vec<&'static str>)> {
-        let bypass = args.iter().enumerate().any(|(i, a)| {
-            matches!(a.as_str(), "--dangerously-skip-permissions" | "--allow-dangerously-skip-permissions" | "--permission-mode=bypassPermissions")
-                || (a == "--permission-mode" && args.get(i + 1).is_some_and(|v| v == "bypassPermissions"))
-        });
-        let mut order = vec!["ask", "edits", "plan"];
-        if bypass {
-            order.push("bypass");
-        }
-        order.push("auto");
-        Some(("\x1b[Z", order))
+    /// `waiting` for as long as a permission prompt (a subagent's as well), a question or a menu is
+    /// up, whatever its hooks say meanwhile (2.1.358).
+    fn says(&self, pid: u32) -> Option<Says> {
+        let file = session_file(pid)?;
+        Some(match status_in(&file)?.as_str() {
+            "busy" => Says::Works,
+            // One the user opened: `/model`, `/config`.
+            "needs" if file["waitingFor"] == "dialog open" => Says::Asks("A menu is open in Claude".into()),
+            "needs" => Says::Asks("Claude asks".into()),
+            _ => Says::Rests,
+        })
     }
 
     // Bypass in Shift+Tab's cycle from the start, so switching into it is a keypress. Only once
@@ -368,6 +381,12 @@ impl Agent for Claude {
         (vec![], vec![flag.into(), uuid])
     }
 
+    // Long and old, it asks whether to go on from a summary instead, that chosen (2.1.358): from this
+    // many tokens on, more than any has. There may be nobody to answer.
+    fn in_full(&self) -> Option<(&'static str, &'static str)> {
+        Some(("CLAUDE_CODE_RESUME_TOKEN_THRESHOLD", "1000000000"))
+    }
+
     // `--resume <parent> --fork-session` copies the conversation into a new one (Claude Code 2.1),
     // given its id up front with `--session-id`. The copy starts without the original's "allow for
     // this session" grants.
@@ -404,9 +423,41 @@ impl Agent for Claude {
         true
     }
 
-    /// Its permission and trust dialogs each end in "Esc to cancel".
+    /// Its dialogs before its session file says so (the folder's trust, its warning about bypass,
+    /// whether to resume in full) each end in "enter to confirm · esc to cancel", or to decline.
     fn asking(&self, screen: &str) -> Option<String> {
-        screen.contains("Esc to cancel").then(|| "Claude asks".into())
+        let screen = screen.to_lowercase();
+        (screen.contains("esc to cancel") || screen.contains("enter to confirm · esc to")).then(|| "Claude asks".into())
+    }
+
+    // Said below its input, or by the mark that begins it: ❯ for a message, `!` for a command.
+    fn takes_no_message(&self, screen: &str) -> Option<String> {
+        let below = |says: &str| screen.lines().rev().take_while(|l| !l.starts_with("──")).any(|l| l.trim_start().starts_with(says));
+        if below("Showing detailed transcript") {
+            return Some("transcript is open at the Mac (Ctrl+O closes it)".into());
+        }
+        if below("search prompts:") {
+            return Some("earlier prompts are being searched at the Mac (Esc ends that)".into());
+        }
+        if below("-- VISUAL") {
+            return Some("input is in vim's visual mode at the Mac (Esc leaves it)".into());
+        }
+        let mark = input(screen)?.first()?.split('\u{a0}').next()?;
+        let other = mark.chars().count() == 1 && mark != "❯";
+        other.then(|| format!("input is in its {mark} mode at the Mac, where a message is something else (Backspace leaves it)"))
+    }
+
+    fn input_empty(&self, screen: &str) -> Option<bool> {
+        Some(self.input_text(screen).is_some_and(|t| t.trim().is_empty()))
+    }
+
+    fn input_text(&self, screen: &str) -> Option<String> {
+        let rows = input(screen)?.join("\n");
+        Some(rows.strip_prefix('❯').map(String::from).unwrap_or(rows))
+    }
+
+    fn starting(&self, pid: u32) -> bool {
+        session_file(pid).is_none()
     }
 
     fn asks_trust(&self) -> bool {
@@ -423,11 +474,6 @@ impl Agent for Claude {
 
     fn status_source(&self) -> StatusSource {
         StatusSource::Hooks
-    }
-
-    /// Claude reports `busy`/`idle` in `~/.claude/sessions/<pid>.json`.
-    fn busy(&self, pid: u32) -> Option<bool> {
-        Some(session_file(pid)?["status"].as_str()? == "busy")
     }
 
     // `agents` (the list of its background sessions, one of them opened from it) and `attach <id>`:
@@ -468,17 +514,29 @@ impl Agent for Claude {
         true
     }
 
+    // A settings file of the user's with them, for the rules in it (Claude goes by the last one
+    // given), not dino's. Settings given in place may hold keys: only that there were some.
     fn portable_flags(&self, args: &[String]) -> Vec<String> {
-        found::drop_flags(
-            args,
-            &["--resume", "-r", "--session-id", "--settings", "--teleport", "--from-pr", "--output-format", "--input-format"],
-            &["--continue", "-c", "--fork-session", "--print", "-p"],
-        )
+        let dinos = |v: &str| Path::new(v).starts_with(crate::config_dir().join("run"));
+        let mut kept: Vec<String> = vec![];
+        for a in args.iter().flat_map(|a| a.strip_prefix("--settings=").map_or(vec![a.as_str()], |v| vec!["--settings", v])) {
+            match kept.last().map(String::as_str) {
+                Some("--settings") if dinos(a) => drop(kept.pop()),
+                Some("--settings") if a.trim_start().starts_with('{') => kept.push(super::SETTINGS_IN_PLACE.into()),
+                _ => kept.push(a.into()),
+            }
+        }
+        found::drop_flags(&kept, &["--resume", "-r", "--session-id", "--teleport", "--from-pr", "--output-format", "--input-format"], &["--continue", "-c", "--fork-session", "--print", "-p"])
     }
 
     /// Claude Code writes `~/.claude/sessions/<pid>.json` for every live process, in the config
     /// folder it runs with: those dino knows of.
     fn running(&self, procs: &crate::procinfo::Procs) -> Vec<FoundSession> {
+        self.running_on(procs, &|_| true)
+    }
+
+    // Only the session files are read for the rest: a title is looked for in its transcript.
+    fn running_on(&self, procs: &crate::procinfo::Procs, wanted: &dyn Fn(&str) -> bool) -> Vec<FoundSession> {
         let mut out = vec![];
         let files = claude_config::homes().into_iter().flat_map(|c| std::fs::read_dir(c.join("sessions")).into_iter().flatten().flatten());
         for e in files {
@@ -489,7 +547,7 @@ impl Agent for Claude {
             let Some(v) = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
             let (Some(pid), Some(sid)) = (v["pid"].as_u64(), v["sessionId"].as_str()) else { continue };
             let pid = pid as u32;
-            if v["kind"].as_str().is_some_and(|k| k != "interactive") || !found::started_before(procs.get(&pid), &v["startedAt"]) {
+            if !wanted(sid) || v["kind"].as_str().is_some_and(|k| k != "interactive") || !found::started_before(procs.get(&pid), &v["startedAt"]) {
                 continue;
             }
             let title = history::claude_title(sid).or_else(|| v["name"].as_str().map(String::from)).unwrap_or_else(|| "Claude Code session".into());
@@ -502,7 +560,7 @@ impl Agent for Claude {
                 cwd: v["cwd"].as_str().map(String::from),
                 updated_at: v["updatedAt"].as_u64().map_or(0, |ms| ms / 1000),
                 pid: Some(pid),
-                status: v["status"].as_str().map(String::from),
+                status: status_in(&v),
                 terminal,
                 args,
                 url: None,
@@ -513,8 +571,28 @@ impl Agent for Claude {
         out
     }
 
-    /// Its native binary is named after its version (`…/claude/versions/2.1.288`); the installer's
-    /// link is `claude`.
+    // `-p`, and the options that only work with it (Claude Code 2.1.357's help says which): Claude
+    // leaves at once given some of them without it. (Its prompt is taken out of its arguments as
+    // it starts: see `launch_prompt`.)
+    fn reopened(&self, args: &[String]) -> Option<Vec<String>> {
+        super::runs_with(args, &["-p", "--print"], &[]).then(|| {
+            let mut out = vec![];
+            let mut args = args.iter();
+            while let Some(a) = args.next() {
+                match a.split('=').next().unwrap_or(a) {
+                    "-p" | "--print" | "--forward-subagent-text" | "--include-hook-events" | "--include-partial-messages" | "--no-session-persistence" | "--replay-user-messages" => {}
+                    "--output-format" | "--input-format" | "--json-schema" | "--max-budget-usd" => {
+                        if !a.contains('=') {
+                            args.next();
+                        }
+                    }
+                    _ => out.push(a.clone()),
+                }
+            }
+            out
+        })
+    }
+
     // `-p` and its formats (the Agent SDK's way in), and its commands that aren't a conversation.
     fn headless(&self, args: &[String]) -> bool {
         super::runs_with(
@@ -546,6 +624,8 @@ impl Agent for Claude {
         )
     }
 
+    /// Its native binary is named after its version (`…/claude/versions/2.1.288`); the installer's
+    /// link is `claude`.
     fn may_be(&self, comm: &str) -> bool {
         !self.free && (comm.contains("/claude/versions/") || comm.rsplit('/').next() == Some("claude"))
     }
@@ -568,7 +648,7 @@ impl Agent for Claude {
             .unwrap_or_else(|| "Claude Code".into());
         s.cwd = v["cwd"].as_str().map(String::from);
         s.updated_at = v["updatedAt"].as_u64().map_or(0, |ms| ms / 1000);
-        s.status = v["status"].as_str().map(String::from);
+        s.status = status_in(&v);
         s.args = self.portable_flags(&found::args_of(pid));
         Some(s)
     }
@@ -624,7 +704,7 @@ impl Agent for Claude {
     }
 
     fn turns(&self, text: &str, path: &Path, start: u64) -> Vec<Turn> {
-        history::claude_turns(text, history::is_subagent(path).then_some(start == 0))
+        history::claude_turns_at(text, history::is_subagent(path).then_some(start == 0), Some(start))
     }
 
     /// As `recent` lists them, each in the file a page of it is read from (`transcript`: the
@@ -709,7 +789,34 @@ mod tests {
         let usage = history::claude_usage_files();
         assert!(usage.contains(&transcript) && usage.contains(&subagent));
         assert_eq!(claude.conversation_of(pid).as_deref(), Some(uuid.as_str()));
-        assert_eq!(claude.busy(pid), Some(true));
+        assert_eq!((claude.busy(pid), claude.says(pid)), (Some(true), Some(Says::Works)));
+        std::fs::write(config.join(format!("sessions/{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"{uuid}","status":"waiting","waitingFor":"permission prompt"}}"#)).unwrap();
+        assert_eq!((claude.busy(pid), claude.says(pid)), (Some(false), Some(Says::Asks("Claude asks".into()))));
+        std::fs::write(config.join(format!("sessions/{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"{uuid}","status":"waiting","waitingFor":"dialog open"}}"#)).unwrap();
+        assert_eq!(claude.says(pid), Some(Says::Asks("A menu is open in Claude".into())));
+        // As it starts, its question is on the screen a moment before its file has it. Not so what
+        // the conversation above its input says.
+        std::fs::write(config.join(format!("sessions/{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"{uuid}","status":"idle"}}"#)).unwrap();
+        let footer = "enter to confirm · esc to";
+        for how in ["cancel", "decline", "resume"] {
+            assert!(claude.asks(Some(pid), &format!("❯ 1. Yes\n  2. No\n  {footer} {how}\n\n")).is_some(), "{how}");
+        }
+        let box_ = |said: &str| format!("⏺ hi\n\n────\n{said}\n────\n  ⏵⏵ auto mode on\n");
+        assert_eq!(["❯\u{a0}", "❯ us", "❯\n  us", "! ls", "❯\n"].map(|s| claude.input_empty(&box_(s))), [true, false, false, false, true].map(Some));
+        assert_eq!(claude.input_empty("⏺ hi\n\n"), Some(false), "none on the screen");
+        let open = "❯ us\n────\n  Showing detailed transcript · ctrl+o to toggle\n";
+        assert_eq!(claude.input_empty(open), Some(false), "not to be seen");
+        let why = |s: &str| claude.takes_no_message(s).unwrap_or_default();
+        assert!(why(open).starts_with("transcript is open"));
+        // As Claude Code 2.1.358 draws them.
+        assert!(why("⏺ hi\n────\n!\n────\n  ! for shell mode").contains("its ! mode") && why(&box_("!\u{a0}ls")).contains("its ! mode"));
+        assert!(why("────\n❯\u{a0}hi\n────\n  search prompts: hi  ⏵⏵ auto mode on").contains("searched"));
+        assert!(why("────\n❯\n────\n  -- VISUAL -- ⏵⏵ auto mode on").contains("visual"));
+        for fine in ["❯", "❯\u{a0}! ls", "❯\n  Showing detailed transcript", "❯ a\n!"] {
+            assert_eq!(why(&box_(fine)), "", "{fine:?}");
+        }
+        assert_eq!(why("⏺ hi\n!\n") + &why("────\n❯\n────\n  -- INSERT -- ⏵⏵ auto mode on"), "");
+        assert_eq!(claude.asks(Some(pid), &format!("It says {footer} cancel\n────\n❯ \n────\n  ⏵⏵ auto mode on\n")), None);
         std::fs::remove_dir_all(&config).unwrap();
     }
 

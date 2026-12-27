@@ -1,8 +1,9 @@
 import SwiftUI
 
-// Two layers, as agreed for dino: the tabs along the top are what's open (every shell, and the
-// agents you opened), like Ghostty's; the sidebar is every agent, open or not. Closing a tab closes
-// what's in it, as in a terminal: a shell ends, an agent is archived (Archived has it to resume).
+// Two layers: the tabs along the top are the terminals (every shell, one with an agent typed into
+// it included), like Ghostty's; the sidebar is every agent, and one picked there shows in the
+// terminal area without a tab. Closing a tab ends its shells, as in a terminal; an agent in a split
+// with one stays, in the sidebar.
 
 extension SessionInfo {
     /// The agent it runs: its own, or the one typed into the shell while it runs there, which is
@@ -18,23 +19,24 @@ extension SessionInfo {
 }
 
 extension DinoModel {
-    /// The sessions the sidebar lists: agents, including one started by hand in a shell.
-    var sidebarSessions: [SessionInfo] { sessions.filter { !$0.plainShell } }
+    /// The sessions the sidebar lists: agents, including one started by hand in a shell, but not a
+    /// run with no screen to open.
+    var sidebarSessions: [SessionInfo] { sessions.filter { !$0.plainShell && $0.headless != true } }
 
-    /// Drop tabs whose session is gone and give every new shell one, wherever it was started
+    /// Drop tabs whose shell is gone and give every new shell one, wherever it was started
     /// (⌘T, `dino .`, an agent's tool). Called with the sessions dinod reports.
     func syncTabs(_ next: [SessionInfo]) {
-        let live = Set(next.map(\.id))
-        var t = tabs.filter { live.contains($0) }
+        let shells = Set(next.filter { $0.agent_id == "shell" }.map(\.id))
+        var t = tabs.filter { shells.contains($0) }
         for s in next where s.agent_id == "shell" && !t.contains(s.id) {
             t.append(s.id)
         }
         if t != tabs { tabs = t }
     }
 
-    /// A tab for session `id`, right after the current one, unless it has one.
+    /// A tab for shell `id`, right after the current one, unless it has one. An agent has none.
     func openTab(_ id: String) {
-        guard !id.contains(":"), !tabs.contains(id) else { return }
+        guard !tabs.contains(id), sessions.first(where: { $0.id == id })?.agent_id == "shell" else { return }
         let at = selected.flatMap { tabs.firstIndex(of: $0) }.map { $0 + 1 } ?? tabs.endIndex
         tabs.insert(id, at: at)
     }
@@ -67,81 +69,112 @@ extension DinoModel {
         select(shown[((at + step) % shown.count + shown.count) % shown.count])
     }
 
-    /// Close tab `id` without asking: its shells end (⌘Z brings them back for a while) and, with
-    /// `archiving`, its agents are archived; otherwise they only leave the tabs. The next tab along
-    /// takes over, as in Ghostty.
-    func dropTab(_ id: String, archiving: Bool = false) {
+    /// Close tab `id` without asking: its shells end (⌘Z brings them back for a while); an agent in
+    /// its split stays, in the sidebar. The next tab along takes over, as in Ghostty.
+    func dropTab(_ id: String) {
         let shown = shownTabs
         let at = shown.firstIndex(of: tab(of: id) ?? id) ?? 0
         let members = split(of: id)?.panes ?? [id]
         let before = layoutBefore()
         tabs.removeAll { members.contains($0) }
-        let inTab = members.compactMap { m in sessions.first { $0.id == m } }
-        let shells = inTab.filter { $0.agent_id == "shell" }.map(\.id)
-        let agents = archiving ? inTab.filter { $0.agent_id != "shell" }.map(\.id) : []
-        // ⌘Z puts it back: a shell is kept by dinod until the time to undo is up. An archived
-        // agent comes back from Archived instead.
-        if agents.count < inTab.count {
-            closed(since: before, members: members, shells: shells, name: "Close Tab") { [weak self] in
-                self?.dropTab(id, archiving: archiving)
-            }
+        let shells = members.filter { m in sessions.first { $0.id == m }?.agent_id == "shell" }
+        // ⌘Z puts it back: a shell is kept by dinod until the time to undo is up.
+        closed(since: before, members: members, shells: shells, name: "Close Tab") { [weak self] in
+            self?.dropTab(id)
         }
         for m in shells { endShell(m) }
         let rest = shownTabs
         if rest.isEmpty {
-            selected = nil
+            // The last tab: an agent it was split with is still there to show.
+            select(members.first { m in sessions.contains { $0.id == m && $0.agent_id != "shell" } })
         } else if members.contains(selected ?? "") || selected == nil {
             select(rest[min(at, rest.count - 1)])
         }
-        for a in agents { archiveNow(a) }
     }
 }
 
-/// The tabs along the top of the terminal area.
+/// The tabs, in the window's toolbar. With none, an agent shown on its own, its name is there.
 struct TabStrip: View {
     @EnvironmentObject var model: DinoModel
-    @Environment(\.colorScheme) private var colorScheme
+    /// The toolbar can make it narrower than all its tabs (see `GivesWay`).
+    @State private var gives = false
 
     var body: some View {
+        let shown = model.shownTabs
         let current = model.tab(of: model.selected)
-        HStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 1) {
-                    ForEach(model.shownTabs, id: \.self) { id in
-                        if let s = model.sessions.first(where: { $0.id == id }) {
-                            TabItem(session: s, selected: id == current)
+        HStack(spacing: 2) {
+            if !shown.isEmpty {
+                ScrollViewReader { strip in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 0) {
+                            ForEach(shown, id: \.self) { id in
+                                if let s = model.sessions.first(where: { $0.id == id }) {
+                                    TabItem(session: s, selected: id == current)
+                                }
+                            }
                         }
+                        // They share the room there is, down to a tab's narrowest; then they scroll.
+                        .containerRelativeFrame(.horizontal) { room, _ in max(room, CGFloat(shown.count) * TabItem.narrowest) }
                     }
+                    // Sideways only, and only once the tabs overflow: not even a bounce while they fit.
+                    .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
+                    .onChange(of: current) { if let current { strip.scrollTo(current) } }
+                    // As a window opens, it has no width to scroll in yet.
+                    .onGeometryChange(for: CGFloat.self, of: \.size.width) { _ in if let current { strip.scrollTo(current) } }
                 }
+                .frame(idealWidth: gives ? CGFloat(shown.count) * TabItem.widest : TabItem.narrowest)
+            } else if let s = model.selectedSession {
+                Text(model.tabName(s)).font(.subheadline).lineLimit(1).truncationMode(.middle).padding(.leading, 9)
+                    .frame(maxWidth: gives ? TabItem.widest : TabItem.narrowest)
             }
             Button { model.newShell() } label: {
-                Image(systemName: "plus").font(.system(size: 11)).frame(width: 24, height: 22)
+                Image(systemName: "plus").font(.system(size: 11)).frame(width: 24, height: 26).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .help("New tab: a shell in \(shortPath(model.folder.path)) (⌘T)")
             .accessibilityLabel("New Tab")
         }
-        .frame(height: 22)
-        .background {
-            // In light mode the bar is near white, as the selected tab is: a shade darker, so the
-            // tab you're on stands out, as in Safari and Xcode. Dark mode's contrast is already there.
-            ZStack {
-                Rectangle().fill(.bar)
-                if colorScheme == .light { Color.black.opacity(0.06) }
-            }
-        }
-        .overlay(alignment: .bottom) { Divider() }
+        .frame(height: 26)
+        .background(GivesWay(gives: $gives))
     }
 }
 
+/// Lets the toolbar make the item it's in narrower than its ideal width, down to its least. SwiftUI
+/// has it all or nothing: an item that doesn't fit whole goes in the » menu, with those beside it.
+private struct GivesWay: NSViewRepresentable {
+    /// Set once it does: until then an item has to ask for no more than surely fits.
+    @Binding var gives: Bool
+
+    final class Probe: NSView {
+        var found: () -> Void = {}
+
+        override func viewDidMoveToWindow() {
+            guard let toolbar = window?.toolbar, let item = toolbar.items.compactMap(\.view).first(where: isDescendant) else { return }
+            // No "Icon and Text" in a tab's right-click: labels under the buttons make the bar taller.
+            if #available(macOS 15, *) { toolbar.allowsDisplayModeCustomization = false }
+            item.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+            DispatchQueue.main.async(execute: found)
+        }
+    }
+
+    func makeNSView(context _: Context) -> Probe {
+        let probe = Probe()
+        probe.found = { gives = true }
+        return probe
+    }
+
+    func updateNSView(_: Probe, context _: Context) {}
+}
+
 private struct TabItem: View {
+    static let narrowest: CGFloat = 100, widest: CGFloat = 200
     @EnvironmentObject var model: DinoModel
     let session: SessionInfo
     let selected: Bool
     @State private var hovering = false
 
-    /// The agent this tab is: its own, or one typed into the shell.
+    /// The agent typed into the shell, while one runs there.
     private var tabAgent: String? { session.plainShell ? nil : session.agent }
 
     var body: some View {
@@ -172,29 +205,24 @@ private struct TabItem: View {
                     .background(Capsule().fill(SessionStatus.needsYou.color.opacity(0.25)))
                     .help(unseen.map(\.text).joined(separator: "\n"))
             }
+            Spacer(minLength: 0)
             Button { model.closeTab(session) } label: {
                 Image(systemName: "xmark").font(.system(size: 8, weight: .semibold))
                     .frame(width: 16, height: 16).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .opacity(hovering || selected ? 1 : 0)
-            .help(session.tmux != nil ? "Close this tab and detach from tmux (⌘W). The session keeps running in tmux."
-                : session.agent_id == "shell" ? "Close this tab (⌘W)" : "Close this tab (⌘W). \(session.display) stops and is archived, to resume from Archived.")
+            .help(session.tmux != nil ? "Close this tab and detach from tmux (⌘W). The session keeps running in tmux." : "Close this tab (⌘W)")
             .accessibilityLabel(session.tmux != nil ? "Detach" : "Close Tab")
         }
         .font(.subheadline)
         .foregroundStyle(selected ? .primary : .secondary)
         .padding(.leading, 9).padding(.trailing, 4)
-        .frame(minWidth: 80, maxWidth: 200, minHeight: 22)
-        .background(selected ? Color(nsColor: .textBackgroundColor) : .clear)
-        // An agent's tab carries its colour along the top, as its chip in the sidebar; shells don't.
-        .overlay(alignment: .top) {
-            if let agent = tabAgent {
-                Rectangle().fill(AgentBadge.color(agent).opacity(selected ? 0.8 : 0.4)).frame(height: 1.5)
-            }
-        }
+        .frame(minWidth: Self.narrowest, maxWidth: Self.widest, minHeight: 26)
+        .background(selected ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear))
         // A program's progress along the bottom, over the tab: nothing moves when it comes or goes.
         .overlay(alignment: .bottom) { TabProgress(signal: PaneSignals.of(session.id)) }
+        .clipShape(Capsule())
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onTapGesture { model.select(session.id) }
@@ -318,7 +346,7 @@ struct TmuxSuggestion: View {
             .controlSize(.small)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(.bar)
+            .background(.bar, ignoresSafeAreaEdges: [])
             .overlay(alignment: .bottom) { Divider() }
         }
     }

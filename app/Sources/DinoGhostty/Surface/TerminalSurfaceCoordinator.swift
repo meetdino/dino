@@ -548,6 +548,12 @@ final class TerminalSurfaceCoordinator {
 
     private func tearDownSurface(removingBridgeFrom controller: TerminalController?) {
         TerminalDebugLog.log(.lifecycle, "tear down surface")
+        // A slow one is in the app's log: a slow close or quit says where its time went.
+        let began = ProcessInfo.processInfo.systemUptime
+        defer {
+            let took = ProcessInfo.processInfo.systemUptime - began
+            if took > 0.05 { NSLog("dino terminal: tearing down a surface took %.3f s", took) }
+        }
         releaseDisplayLink()
         surfaceSession?.clearSurface(ifMatches: surface?.rawValue)
         surfaceSession = nil

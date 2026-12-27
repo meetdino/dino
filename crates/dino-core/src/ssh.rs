@@ -153,7 +153,9 @@ pub fn remote_command(host: &str, folder: &str, program: &Program, args: &[Strin
             let s = quote(session);
             if *resume {
                 // In its config folder there, which `CLAUDE_CONFIG_DIR` moves.
-                script += &format!("if ls \"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}\"/projects/*/{s}.jsonl >/dev/null 2>&1; then set -- --resume {s}; else set -- --session-id {s}; fi\n");
+                let (k, v) = crate::agent::agent("claude").and_then(|a| a.in_full()).unwrap();
+                script +=
+                    &format!("if ls \"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}\"/projects/*/{s}.jsonl >/dev/null 2>&1; then set -- --resume {s}; export {k}={v}; else set -- --session-id {s}; fi\n");
             } else {
                 script += &format!("set -- --session-id {s}\n");
             }
@@ -290,7 +292,7 @@ mod tests {
         std::fs::create_dir_all(home.join("my proj")).unwrap();
         // A stand-in agent that prints where it runs and what it got.
         let fake = bin.join("claude");
-        std::fs::write(&fake, "#!/bin/sh\necho \"cwd=$(pwd) args=$*\"\n").unwrap();
+        std::fs::write(&fake, "#!/bin/sh\necho \"cwd=$(pwd) args=$* full=$CLAUDE_CODE_RESUME_TOKEN_THRESHOLD\"\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -303,7 +305,7 @@ mod tests {
         std::fs::create_dir_all(home.join(".claude/projects/x")).unwrap();
         std::fs::write(home.join(".claude/projects/x/abc.jsonl"), "").unwrap();
         let (_, out) = run(&remote_command("devbox", "~/my proj", &claude, &[]), &home);
-        assert!(out.contains("args=--resume abc"), "{out}");
+        assert!(out.contains("args=--resume abc full=1000000000"), "{out}");
         // A host whose Claude keeps its records elsewhere: there, and only there.
         let config = home.join("claude-work");
         let (_, out) = run_with(&remote_command("devbox", "~/my proj", &claude, &[]), &home, &[("CLAUDE_CONFIG_DIR", &config)]);

@@ -1,6 +1,8 @@
 //! Three devices editing the same settings, offline and online, with changes delivered late, out of
 //! order and more than once: once everything has reached everyone, all three hold the same state.
 
+include!("../../../scripts/test_home.rs");
+
 use dino_sync::hlc::{Clock, FutureStamp, Hlc, MAX_SKEW_MS};
 use dino_sync::merge::{Store, WriteError};
 use dino_sync::record::{Record, RecordId};

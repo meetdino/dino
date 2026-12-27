@@ -152,7 +152,7 @@ struct FallbackSection: View {
             }
             let steps = setting.steps
             if steps.isEmpty {
-                Text("No fallbacks. Sessions stop at the limit, as they would without dino.")
+                Text("None. Sessions stop at the limit.")
                     .foregroundStyle(.secondary)
             }
             ForEach(Array(steps.enumerated()), id: \.offset) { i, step in
@@ -183,7 +183,7 @@ struct FallbackSection: View {
         } header: {
             Text("When \(launcher.label) Hits a Limit")
         } footer: {
-            Footnote("When \(launcher.label)'s provider hits a usage limit, such as a plan's usage window or an empty balance, dino sends its requests to these fallbacks in order. The session shows which one is answering. Once the limit resets, the original provider takes over again at the start of the next turn. Short rate limits don't count. Only providers that support \(launcher.label)'s API are offered. A Claude subscription is only ever used by Claude Code.")
+            Footnote("Used in order, until the limit resets.")
         }
         .disabled(locked)
     }
@@ -261,6 +261,7 @@ struct FallbackSection: View {
 struct FallbackChip: View {
     let fallback: FallbackInfo
     var usage: [RouteUsage] = []
+    @State private var showing = false
 
     var body: some View {
         if fallback.isAccount {
@@ -276,18 +277,28 @@ struct FallbackChip: View {
         }
     }
 
+    /// The route answering, by name, in orange; why, and since when, in its tooltip and in the
+    /// popover a click opens. No capsule of its own: the toolbar draws one around it.
     private var chip: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "arrow.triangle.branch").font(.caption)
-            Text(fallback.label).lineLimit(1)
+        Button { showing.toggle() } label: {
+            Label(fallback.name, systemImage: "arrow.triangle.branch")
+                .labelStyle(.titleAndIcon)
+                .lineLimit(1)
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 4)
         }
-        .font(.callout)
-        .foregroundStyle(.orange)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(Color.orange.opacity(0.12), in: Capsule())
+        .buttonStyle(.plain)
         .help(FallbackChip.detail(fallback, usage))
-        .accessibilityElement(children: .combine)
+        .accessibilityLabel(fallback.label)
+        .popover(isPresented: $showing, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(fallback.label).font(.headline)
+                Text(FallbackChip.detail(fallback, usage)).font(.callout).foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(12)
+            .frame(width: 320, alignment: .leading)
+        }
     }
 
     static func detail(_ f: FallbackInfo, _ usage: [RouteUsage]) -> String {
@@ -334,5 +345,15 @@ struct LimitNotice: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+/// 46k, 200k, 1.05M: for sizes, where tokens()'s decimal would be noise.
+func roundTokens(_ n: UInt64) -> String {
+    switch n {
+    case ..<1000: "\(n)"
+    case 1_000..<999_500: "\(Int((Double(n) / 1e3).rounded()))k"
+    case 999_500..<999_995_000: (Double(n) / 1e6).formatted(.number.precision(.fractionLength(0...2))) + "M"
+    default: (Double(n) / 1e9).formatted(.number.precision(.fractionLength(0...2))) + "B"
     }
 }

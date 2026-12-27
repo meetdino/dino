@@ -2,6 +2,8 @@
 //! budget. dinod scans when the app asks, every 3 s while it's open, so a scan's CPU over 3 s is
 //! what "On this Mac" costs dinod at idle.
 
+include!("../../../scripts/test_home.rs");
+
 mod lab;
 
 use std::time::{Duration, Instant};

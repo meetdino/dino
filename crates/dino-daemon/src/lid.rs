@@ -116,7 +116,7 @@ fn agents(d: &Daemon) -> (usize, bool) {
         let st = crate::stats(d, s);
         // An agent typed into a shell is the shell's agent (see `typed`); otherwise only hooks
         // reporting from the shell say it's working.
-        if s.agent_id == "shell" && s.typed().is_none() {
+        if s.agent_now() == "shell" {
             working += usize::from(st.activity == Some(Activity::Working));
             continue;
         }

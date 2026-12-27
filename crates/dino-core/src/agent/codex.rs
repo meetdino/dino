@@ -533,10 +533,6 @@ impl Agent for Codex {
 
     // ⌃C twice at its prompt: the first says how to quit, the second quits, saying how to come
     // back. A signal leaves its screen behind (Codex 0.160.1 draws in the terminal's own screen).
-    fn quit_keys(&self) -> &'static [u8] {
-        b"\x03\x03"
-    }
-
     // `codex fork <id> [prompt]` (Codex 0.160): a new conversation, its rollout naming the original
     // as `forked_from_id`; its id is known once the rollout is open. Started anywhere but the
     // original's folder it asks which folder to work in, unless told with `-C`.
@@ -621,6 +617,11 @@ impl Agent for Codex {
             }
         }
         out
+    }
+
+    // `codex exec`, whose own options (`--json`, `--skip-git-repo-check`…) `codex resume` refuses.
+    fn reopened(&self, args: &[String]) -> Option<Vec<String>> {
+        super::runs_with(args, &[], &["exec", "e"]).then(|| super::known_options(args, &CLI))
     }
 
     // Every command but `resume` and `fork` (its TUI on a past session) runs headless or isn't a
@@ -979,6 +980,5 @@ mod tests {
         assert_eq!(resumed_in(&args(&["fork", id])), None, "a fork is a new conversation");
         // What a person types to continue it, without the notices dino asks of its own sessions.
         assert_eq!(Codex.resume_args(id), (vec!["resume".to_string()], vec![id.to_string()]));
-        assert_eq!(Codex.quit_keys(), b"\x03\x03");
     }
 }

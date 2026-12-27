@@ -69,7 +69,7 @@ struct ClaudeTokenSection: View {
         } header: {
             Text("Claude Code on SSH Hosts")
         } footer: {
-            Footnote("Claude Code on SSH hosts can't sign in through a browser, so dino signs it in with one of your accounts. On this Mac, only while Claude Code isn't signed in here, unless you turn that on. Only Claude Code sessions that dino starts use it.")
+            Footnote("There's no browser to sign in with there, so dino uses one of your accounts.")
         }
         // Which account signs in follows the list above as accounts are added and removed.
         .task {

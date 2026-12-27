@@ -1,6 +1,6 @@
 //! Talking to dinod: start it on demand, make requests, attach terminal streams.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -40,10 +40,13 @@ pub fn connect() -> io::Result<UnixStream> {
     // late one from launchd from being a second dinod.
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("daemon").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-    // Own session, so it outlives this terminal.
+    // Own session, so it outlives this terminal. No signal held back, as an attach has them (`relay`).
     unsafe {
         cmd.pre_exec(|| {
             libc_setsid();
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
             Ok(())
         });
     }
@@ -62,7 +65,13 @@ pub enum Restarted {
     /// dinod was asked to stop meanwhile (`dino stop`), and stops: whoever asked wants it stopped,
     /// and the next one started is this dino anyway.
     Stopped,
+    /// dinod couldn't become this dino and is left stopped (`or_stop`), and why; or wasn't running.
+    Left(Option<String>),
 }
+
+/// How long dinod has to answer that it can't become another dino, or to let the connection go
+/// as it does: it saves its sessions and their screens first, which takes moments.
+const BECOMES_WITHIN: Duration = Duration::from_secs(20);
 
 /// Have the running dinod become this dino (the one at this path now: an update put it in the
 /// place of the one dinod runs), its sessions going on in their terminals (`Request::Handover`).
@@ -70,16 +79,29 @@ pub enum Restarted {
 /// it answers that it can't (an older dinod doesn't know the request), and is stopped; or the
 /// dino taking over ends (it couldn't read what it was handed, or didn't get to serving). A dinod
 /// asked to stop meanwhile stops, and stays stopped.
-pub fn restart() -> io::Result<Restarted> {
+///
+/// `or_stop`: where it doesn't come through, dinod is left stopped for whoever asked to start: the
+/// app, which registers its launch agent again first when an update changed it.
+pub fn restart(or_stop: bool) -> io::Result<Restarted> {
     let path = ipc::socket_path();
     let Ok(mut asked) = UnixStream::connect(&path) else {
+        if or_stop {
+            return Ok(Restarted::Left(None));
+        }
         connect()?;
         return Ok(Restarted::Started);
     };
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     ipc::write_json(&mut asked, &Request::Handover { exe: Some(exe) })?;
-    // It only answers when it can't; becoming this dino closes its end.
-    if let Ok((_, answer)) = ipc::read_frame(&mut asked) {
+    // It only answers when it can't; becoming this dino closes its end. One that does neither is
+    // stuck, and isn't waited for: what runs this goes on (the app opens again).
+    // (macOS refuses a timeout on a connection already let go: reading that one says so at once.)
+    let _ = asked.set_read_timeout(Some(BECOMES_WITHIN));
+    let answer = ipc::read_frame(&mut asked);
+    if answer.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)) {
+        return Err(io::Error::other(format!("dino's background service didn't answer in {} s when asked to become this dino; it was left as it is", BECOMES_WITHIN.as_secs())));
+    }
+    if let Ok((_, answer)) = answer {
         let why = match serde_json::from_slice(&answer) {
             Ok(Response::Stopping) => return Ok(Restarted::Stopped),
             Ok(Response::Error { message }) => message,
@@ -90,6 +112,9 @@ pub fn restart() -> io::Result<Restarted> {
         while UnixStream::connect(&path).is_ok() && Instant::now() < gone {
             std::thread::sleep(Duration::from_millis(50));
         }
+        if or_stop {
+            return Ok(Restarted::Left(Some(why)));
+        }
         connect()?;
         return Ok(Restarted::Resumed(why));
     }
@@ -97,10 +122,14 @@ pub fn restart() -> io::Result<Restarted> {
     let until = Instant::now() + Duration::from_secs(45);
     while Instant::now() < until {
         let Ok(mut s) = UnixStream::connect(&path) else {
+            let why = "this dino couldn't take the running sessions over".to_string();
+            if or_stop {
+                return Ok(Restarted::Left(Some(why)));
+            }
             connect()?;
-            return Ok(Restarted::Resumed("this dino couldn't take the running sessions over".into()));
+            return Ok(Restarted::Resumed(why));
         };
-        s.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
         if ipc::write_json(&mut s, &Request::Version).is_ok() && ipc::read_frame(&mut s).is_ok() {
             return Ok(Restarted::Kept);
         }
@@ -148,6 +177,11 @@ impl Control {
         let (_, payload) = ipc::read_frame(&mut self.0)?;
         serde_json::from_slice(&payload).map_err(io::Error::other)
     }
+}
+
+/// The session this runs in, by id.
+pub fn session() -> Option<String> {
+    std::env::var("DINO_SESSION").ok().filter(|s| !s.is_empty())
 }
 
 pub fn request(req: &Request) -> io::Result<Response> {
@@ -241,45 +275,139 @@ fn visible(bytes: &[u8]) -> bool {
 
 /// `dino attach <id>`: relay between this terminal and the session. When its program ends the
 /// last screen stays up, and Enter resumes it in place; exits once the session is removed.
-/// Meant to run inside a real terminal surface (Ghostty), which does all the rendering.
+/// Meant to run inside a real terminal surface (Ghostty), which does all the rendering. Ends, and
+/// quietly, once the terminal has gone (the window or the app it was in closed): the session runs
+/// on in dinod.
 pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
-    // Size changes come as SIGWINCH, taken by a thread of its own below: blocked here, before any
-    // other thread starts, so none of those gets it. A handler of its own keeps it from being
-    // dropped as ignored.
+    match relay(id, fresh) {
+        Err(e) if e.downcast_ref::<io::Error>().and_then(io::Error::get_ref).is_some_and(|e| e.is::<Closed>()) => Ok(()),
+        other => other,
+    }
+}
+
+/// This terminal's output; an error writing it that says it has gone is `Closed`.
+struct Screen(io::Stdout);
+
+impl Write for Screen {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes).map_err(closed)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush().map_err(closed)
+    }
+}
+
+/// The terminal `dino attach` runs in has gone.
+#[derive(Debug)]
+struct Closed;
+
+impl std::fmt::Display for Closed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the terminal closed")
+    }
+}
+
+impl std::error::Error for Closed {}
+
+fn closed(e: io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(libc::EIO | libc::EPIPE | libc::ENXIO) => io::Error::other(Closed),
+        _ => e,
+    }
+}
+
+/// This terminal as attach has it: 0 as it was found, 1 raw, 2 showing the session too.
+static TERMINAL: AtomicU8 = AtomicU8::new(0);
+
+/// This terminal in raw mode, until dropped or, where nothing is dropped, a panic (a release build
+/// aborts on one) or an exit that says so (`leave`).
+struct Raw;
+
+impl Raw {
+    fn on() -> io::Result<Raw> {
+        crossterm::terminal::enable_raw_mode()?;
+        TERMINAL.store(1, Ordering::SeqCst);
+        let said = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = leave();
+            said(info);
+        }));
+        Ok(Raw)
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        let _ = leave();
+    }
+}
+
+/// The terminal as it was found, once: out of raw mode, and, once it showed the session, the modes
+/// that left on undone.
+fn leave() -> io::Result<()> {
+    match TERMINAL.swap(0, Ordering::SeqCst) {
+        0 => Ok(()),
+        1 => crossterm::terminal::disable_raw_mode(),
+        _ => restore_terminal(&mut Screen(io::stdout())),
+    }
+}
+
+/// The way to dinod: none until it has answered, what's typed meanwhile kept for then.
+#[derive(Default)]
+struct Link {
+    to: Option<UnixStream>,
+    typed: Vec<u8>,
+}
+
+impl Link {
+    fn send(&mut self, kind: u8, payload: &[u8]) {
+        match &mut self.to {
+            // A failed write means the socket dropped; the reader reconnects, so keep going.
+            Some(s) => drop(ipc::write_frame(s, kind, payload)),
+            None if kind == ipc::DATA => self.typed.extend_from_slice(payload),
+            None => {}
+        }
+    }
+}
+
+/// How long after Ctrl-C an attach dinod hasn't answered ends: one that's only slow (another Mac's)
+/// answers sooner, and Ctrl-C is the program's then.
+const GIVES_UP: Duration = Duration::from_secs(2);
+
+fn relay(id: &str, fresh: bool) -> anyhow::Result<()> {
+    // Raw before anything else: what's typed as this starts is the program's too, and until then the
+    // terminal makes Enter a line feed and takes Ctrl-C and Ctrl-Z for itself. An error is only one
+    // once there's something to attach to.
+    let raw = Raw::on();
+    // What was typed before that, in a line of the terminal's own.
+    let mut cooked: libc::c_int = 0;
+    if raw.is_ok() && io::stdin().is_terminal() {
+        // SAFETY: FIONREAD writes one int.
+        unsafe { libc::ioctl(0, libc::FIONREAD, &mut cooked) };
+    }
+    // Size changes come as SIGWINCH, and what ends this as the others, taken by a thread of its own
+    // below: blocked here, before any other thread starts, so none of those gets them. A handler of
+    // its own keeps SIGWINCH from being dropped as ignored.
     extern "C" fn winched(_: libc::c_int) {}
     let winch = unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGWINCH);
+        for sig in [libc::SIGWINCH, libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+            libc::sigaddset(&mut set, sig);
+        }
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         libc::signal(libc::SIGWINCH, winched as extern "C" fn(libc::c_int) as libc::sighandler_t);
         set
     };
     let (cols, rows) = crossterm::terminal::size()?;
-    let stream = attach_retrying(|| attach_connection(fresh), id, cols, rows)?;
-    let mut reader = stream.try_clone()?;
-    let writer = Arc::new(Mutex::new(stream));
-    crossterm::terminal::enable_raw_mode()?;
-    // In a dino pane (`--fresh`), what ran before attach (login(1)'s "Last login: …") isn't the
-    // session's: start from a clean screen and scrollback, then its own replay. In someone's own
-    // terminal, their scrollback stays.
-    if fresh {
-        let mut out = io::stdout();
-        let _ = out.write_all(dino_daemon::START_OVER);
-        let _ = out.flush();
-    }
-    // This terminal reports its focus (mode 1004) to dinod, not to the program: the session's size
-    // follows the client the user is looking at, and dinod tells the program if it asked. Kept on
-    // whatever the program turns off. The terminal answers at once with the focus it has.
-    let mut out = io::stdout();
-    out.write_all(FOCUS_ON)?;
-    out.flush()?;
     // As this terminal last reported it: 0 not yet, 1 lost, 2 gained. Told again after a reattach.
     let focus = Arc::new(AtomicU8::new(0));
     // The session's program has ended: keys don't go to it, Enter resumes it.
     let ended = Arc::new(AtomicBool::new(false));
 
-    let (w, end, sid, fo) = (writer.clone(), ended.clone(), id.to_string(), focus.clone());
+    let link = Arc::new(Mutex::new(Link::default()));
+    let (w, end, sid, fo) = (link.clone(), ended.clone(), id.to_string(), focus.clone());
     std::thread::spawn(move || {
         let mut stdin = io::stdin();
         let mut buf = [0u8; 8192];
@@ -288,15 +416,33 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
                 Ok(n) => n,
                 // A signal isn't the end of input; stopping here would leave a pane that ignores keys.
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                // The terminal has gone: nothing comes from it again, nor goes to it.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EIO | libc::ENXIO)) => std::process::exit(0),
+                Err(e) => {
+                    let _ = leave();
+                    crate::out::error(&anyhow::anyhow!("couldn't read this terminal: {e}"));
+                    std::process::exit(1);
+                }
             };
             if n == 0 {
-                break;
+                // Input from elsewhere (a pipe, /dev/null) ended: the terminal is still there, and
+                // left as it was found, once dinod has what came of it, or has said no.
+                while w.lock().unwrap().to.is_none() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if !stdin.is_terminal() {
+                    let _ = leave();
+                }
+                std::process::exit(0);
             }
+            // Enter, as that line has it.
+            let line = n.min(cooked as usize);
+            buf[..line].iter_mut().filter(|b| **b == b'\n').for_each(|b| *b = b'\r');
+            cooked -= line as libc::c_int;
             let (keys, focused) = take_focus(&buf[..n]);
             if let Some(on) = focused {
                 fo.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-                let _ = ipc::write_frame(&mut *w.lock().unwrap(), ipc::FOCUS, &[on as u8]);
+                w.lock().unwrap().send(ipc::FOCUS, &[on as u8]);
             }
             if keys.is_empty() {
                 continue;
@@ -312,11 +458,22 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
                 }
                 continue;
             }
-            // A failed write means the socket dropped; the reader below reconnects, so keep going.
-            let _ = ipc::write_frame(&mut *w.lock().unwrap(), ipc::DATA, &keys);
+            let mut link = w.lock().unwrap();
+            link.send(ipc::DATA, &keys);
+            if link.to.is_none() && keys.contains(&3) && stdin.is_terminal() {
+                let w = w.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(GIVES_UP);
+                    let link = w.lock().unwrap();
+                    if link.to.is_none() {
+                        let _ = leave();
+                        std::process::exit(130);
+                    }
+                });
+            }
         }
     });
-    let w = writer.clone();
+    let w = link.clone();
     std::thread::spawn(move || {
         // A run of size changes (a window dragged, the sidebar sliding in, a split moving) reaches
         // the program as its first and its settled size, not every frame between: an inline TUI
@@ -331,10 +488,19 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
             {
                 last = size;
                 sent = Instant::now();
-                let _ = ipc::write_frame(&mut *w.lock().unwrap(), ipc::RESIZE, &ipc::resize_payload(size.0, size.1));
+                w.lock().unwrap().send(ipc::RESIZE, &ipc::resize_payload(size.0, size.1));
             }
             let mut sig = 0;
             unsafe { libc::sigwait(&winch, &mut sig) };
+            if sig != libc::SIGWINCH {
+                // Ended by it, as it would have been, the terminal left as it was found.
+                let _ = leave();
+                unsafe {
+                    libc::signal(sig, libc::SIG_DFL);
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &winch, std::ptr::null_mut());
+                    libc::raise(sig);
+                }
+            }
             if sent.elapsed() < SETTLE {
                 let mut seen = crossterm::terminal::size().ok();
                 let mut still = Instant::now();
@@ -350,7 +516,38 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
         }
     });
 
-    let mut stdout = io::stdout();
+    let stream = attach_retrying(|| attach_connection(fresh), id, cols, rows)?;
+    let mut reader = stream.try_clone()?;
+    let _raw = raw?;
+    TERMINAL.store(2, Ordering::SeqCst);
+    // In a dino pane (`--fresh`), what ran before attach (login(1)'s "Last login: …") isn't the
+    // session's: start from a clean screen and scrollback, then its own replay. In someone's own
+    // terminal, their scrollback stays.
+    let mut stdout = Screen(io::stdout());
+    if fresh {
+        let _ = stdout.write_all(dino_daemon::START_OVER);
+        let _ = stdout.flush();
+    }
+    // This terminal reports its focus (mode 1004) to dinod, not to the program: the session's size
+    // follows the client the user is looking at, and dinod tells the program if it asked. Kept on
+    // whatever the program turns off. The terminal answers at once with the focus it has.
+    stdout.write_all(FOCUS_ON)?;
+    stdout.flush()?;
+    {
+        let mut link = link.lock().unwrap();
+        link.to = Some(stream);
+        // Resized since dinod was told its size.
+        if let Ok(size) = crossterm::terminal::size()
+            && size != (cols, rows)
+        {
+            link.send(ipc::RESIZE, &ipc::resize_payload(size.0, size.1));
+        }
+        let typed = std::mem::take(&mut link.typed);
+        if !typed.is_empty() {
+            link.send(ipc::DATA, &typed);
+        }
+    }
+
     // After a reattach: what's arrived so far, held back (with the old screen left up) until the
     // agent has drawn something, so a restart doesn't blank the pane while it starts.
     let mut held: Option<(Vec<u8>, Instant)> = None;
@@ -411,17 +608,22 @@ pub fn attach_raw(id: &str, fresh: bool) -> anyhow::Result<()> {
             }
         };
         reader = stream.try_clone()?;
-        *writer.lock().unwrap() = stream;
+        link.lock().unwrap().to = Some(stream);
         if let f @ 1..=2 = focus.load(Ordering::Relaxed) {
-            let _ = ipc::write_frame(&mut *writer.lock().unwrap(), ipc::FOCUS, &[(f == 2) as u8]);
+            link.lock().unwrap().send(ipc::FOCUS, &[(f == 2) as u8]);
         }
         ended.store(false, Ordering::Relaxed);
         held = Some((Vec::new(), Instant::now()));
     }
+    Ok(leave()?)
+}
+
+/// Leave the terminal usable: out of raw mode, and modes the session's program may have left on
+/// undone.
+fn restore_terminal(stdout: &mut Screen) -> io::Result<()> {
     crossterm::terminal::disable_raw_mode()?;
-    // Leave the terminal usable: undo modes the app may have left on.
     stdout.write_all(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[?1004l\x1b[?25h\x1b[<u\x1b[0m\r\n")?;
-    Ok(())
+    stdout.flush()
 }
 
 const FOCUS_ON: &[u8] = b"\x1b[?1004h";
@@ -467,6 +669,40 @@ mod tests {
         assert!(!visible(b"\r\n\r\n\x1b[?2026h\x1b[H\x1b[2J\x1b[>4m\x1b]0;\xe2\x9c\xb3 Pelican\x07\x1b]2;x\x1b\\\x1b7\x1b8"));
         assert!(visible(b"\x1b[1m\xe2\x96\x90\xe2\x96\x9b Claude Code"));
         assert!(visible(b"\x1b[31m$ "));
+    }
+
+    /// A panic leaves the terminal as it was, a release build's too, which ends there with nothing
+    /// dropped: this test again, in a terminal of its own.
+    #[test]
+    fn a_panic_leaves_the_terminal_as_it_was() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::process::CommandExt;
+        if std::env::var_os("DINO_TEST_PANICS").is_some() {
+            std::mem::forget(super::Raw::on().unwrap());
+            println!("raw: {}", crossterm::terminal::is_raw_mode_enabled().unwrap());
+            panic!("as it should");
+        }
+        let modes = |fd: &OwnedFd| unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(fd.as_raw_fd(), &mut t), 0);
+            // (PENDIN is the system's own mark, on a terminal back from raw.)
+            (t.c_iflag, t.c_oflag, t.c_lflag & !libc::PENDIN)
+        };
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: two descriptors out, owned here.
+        let (_master, slave) = unsafe {
+            assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+        };
+        let before = modes(&slave);
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        again.args(["--exact", "client::tests::a_panic_leaves_the_terminal_as_it_was", "--nocapture"]).env("DINO_TEST_PANICS", "1").stdin(slave.try_clone().unwrap());
+        // SAFETY: only setsid between fork and exec.
+        unsafe { again.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+        let out = again.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("raw: true") && said.contains("as it should"), "{said}");
+        assert_eq!(modes(&slave), before);
     }
 
     /// dinod let the first two connections go unanswered (stopping, then starting): the third,

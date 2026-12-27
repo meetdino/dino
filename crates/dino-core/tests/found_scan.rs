@@ -2,6 +2,8 @@
 //! agent's stand-in has the name, arguments, terminal (or none), parents and records the real one
 //! would; the scan must list exactly the ones a person could take over, the same way every time.
 
+include!("../../../scripts/test_home.rs");
+
 mod lab;
 
 use std::collections::HashSet;

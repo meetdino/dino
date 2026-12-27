@@ -9,17 +9,44 @@ final class LinkTerminalView: TerminalView {
     private let onOpen: (String) -> Void
     /// Whether the session runs on this Mac: a dropped path means nothing on an SSH host.
     private let local: () -> Bool
+    /// Whether it runs on the Mac dino is connected to, not on an SSH host of that one's.
+    private let there: () -> Bool
     /// What Ghostty calls: the state's callbacks plus link clicks. The view holds it; Ghostty's
     /// reference is weak.
     private var forwarder: LinkForwarder?
     private let highlight = DropHighlight()
+    /// At the pane's bottom edge while something pasted is on its way to the other Mac: Return
+    /// before it's there sends the message without it.
+    let sendingLine = NSTextField(labelWithString: "")
+    /// What's on its way, a name for each paste.
+    private var sending: [String] = [] {
+        didSet {
+            sendingLine.stringValue = "  Sending \(sending.last ?? "")…  "
+            sendingLine.isHidden = sending.isEmpty
+        }
+    }
 
+    /// Never on this Mac while dino is connected to another: its paths are that Mac's.
     init(local: @escaping () -> Bool, onOpen: @escaping (String) -> Void) {
-        self.local = local
+        self.local = { Folders.here && local() }
+        there = { !Folders.here && local() }
         self.onOpen = onOpen
         super.init(frame: .zero)
         highlight.frame = bounds
         addSubview(highlight)
+        sendingLine.isHidden = true
+        sendingLine.font = .preferredFont(forTextStyle: .subheadline)
+        sendingLine.textColor = .secondaryLabelColor
+        sendingLine.drawsBackground = true
+        sendingLine.lineBreakMode = .byTruncatingMiddle
+        sendingLine.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sendingLine.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(sendingLine)
+        NSLayoutConstraint.activate([
+            sendingLine.centerXAnchor.constraint(equalTo: centerXAnchor),
+            sendingLine.bottomAnchor.constraint(equalTo: bottomAnchor),
+            sendingLine.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor),
+        ])
         registerForDraggedTypes(TerminalDrop.types)
         appearance = GhosttyConfig.paneAppearance.flatMap(NSAppearance.init(named:))
         Self.all.add(self)
@@ -68,10 +95,32 @@ final class LinkTerminalView: TerminalView {
     }
 
     /// ⌘V when the clipboard holds only an image: its staged path goes in through the paste path.
-    /// False to let the terminal paste as usual.
+    /// Connected to another Mac, the image is sent there first, as are files. False to let the
+    /// terminal paste as usual.
     func pasteClipboardImage() -> Bool {
+        if there() { return send(TerminalDrop.toSend(), to: DinoEnvironment.socketPath) }
         guard local(), let path = TerminalDrop.clipboardImage() else { return false }
         paste(text: path)
+        return true
+    }
+
+    /// Sends them to the dinod at `socket` and pastes their paths there; false with none to send.
+    func send(_ sent: [TerminalDrop.Sent], to socket: String) -> Bool {
+        let name: String
+        switch sent.first {
+        case nil: return false
+        case .image: name = "image"
+        case let .file(url): name = sent.count > 1 ? "\(sent.count) files" : url.lastPathComponent
+        }
+        sending.append(name)
+        Task { [weak self] in
+            let paths = await Task.detached { Result { try TerminalDrop.send(sent, to: socket) } }.value
+            if let self, let i = sending.firstIndex(of: name) { sending.remove(at: i) }
+            switch paths {
+            case let .success(text): self?.paste(text: text)
+            case let .failure(error): GhosttyActions.model?.error = error.localizedDescription
+            }
+        }
         return true
     }
 
@@ -219,12 +268,29 @@ final class LinkTerminalView: TerminalView {
         scroller?.update(bar)
     }
 
+    /// A ⌘-click from another Mac on a program that takes the mouse (Claude Code's fullscreen): a
+    /// terminal has no way to say ⌘ is down, and the program opens links on the Mac it runs on. With
+    /// ⇧ as well the click is Ghostty's, which opens the link here.
+    nonisolated static func linkClick(_ e: NSEvent, there: Bool, captured: Bool) -> NSEvent {
+        guard there, captured, e.modifierFlags.contains(.command) else { return e }
+        return NSEvent.mouseEvent(
+            with: e.type, location: e.locationInWindow, modifierFlags: e.modifierFlags.union(.shift), timestamp: e.timestamp,
+            windowNumber: e.windowNumber, context: nil, eventNumber: e.eventNumber, clickCount: e.clickCount, pressure: e.pressure) ?? e
+    }
+
+    private func linkClick(_ e: NSEvent) -> NSEvent {
+        Self.linkClick(e, there: there(), captured: terminalState?.surface?.isMouseCaptured == true)
+    }
+
+    override func mouseDown(with event: NSEvent) { super.mouseDown(with: linkClick(event)) }
+    override func mouseUp(with event: NSEvent) { super.mouseUp(with: linkClick(event)) }
+
     /// The pointer moved over this pane while another has the keyboard (Ghostty's
     /// `focus-follows-mouse`, in the key window only).
     var pointerEntered: (() -> Void)?
 
     override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
+        super.mouseMoved(with: linkClick(event))
         if SplitChrome.shared.followsMouse, window?.isKeyWindow == true, terminalState?.isFocused == false {
             pointerEntered?()
         }
@@ -519,10 +585,13 @@ extension DinoModel {
         case .file where session?.host != nil:
             // The path is on the SSH host, not on this Mac.
             NSSound.beep()
+        case .web where DinoEnvironment.isRemote:
+            // A page on that Mac's localhost: this Mac's is another.
+            error = session?.previewReason
         case let .file(path, line):
             var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            if Folders.here, FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+                Finder.reveal(path)
             } else {
                 openFile(path, line: line, session: id)
             }
@@ -562,6 +631,9 @@ enum LinkPolicy {
         switch LinkTarget.resolve(link, cwd: cwd) {
         case let .file(path, _):
             reveal(path)
+        case .web where DinoEnvironment.isRemote:
+            // That Mac's localhost: this one's is another.
+            NSSound.beep()
         case let .web(url), let .elsewhere(url):
             openElsewhere(url)
         case nil:
@@ -576,11 +648,11 @@ enum LinkPolicy {
 
     /// Selects it in a Finder window; nothing is opened.
     static func reveal(_ path: String) {
-        guard FileManager.default.fileExists(atPath: path) else {
+        guard Folders.here, FileManager.default.fileExists(atPath: path) else {
             NSSound.beep()
             return
         }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        Finder.reveal(path)
     }
 
     /// Before handing `url` to whichever app claims its scheme: the whole URL, and that app.

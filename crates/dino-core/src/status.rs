@@ -24,6 +24,10 @@ pub enum Status {
 
 impl Status {
     pub fn of(s: &SessionInfo) -> Status {
+        // Its conversation goes on elsewhere: whether that one works is its agent's to say.
+        if let Some(e) = s.running_elsewhere.as_ref().filter(|_| s.exited) {
+            return if e.busy { Status::Working } else { Status::Idle };
+        }
         if s.exited {
             return if s.exit_code.unwrap_or(0) == 0 { Status::Ended } else { Status::Exited };
         }
@@ -81,7 +85,7 @@ pub fn needs(s: &SessionInfo) -> Option<&str> {
 
 /// An agent rather than a plain shell: one dino started, or one run by hand in a dino shell.
 pub fn is_agent(s: &SessionInfo) -> bool {
-    s.agent_id != "shell" || s.inside.is_some()
+    s.agent() != "shell"
 }
 
 #[cfg(test)]
@@ -112,6 +116,11 @@ mod tests {
         assert_eq!(Status::of(&SessionInfo { in_flight: 1, ..session(None) }), Status::Working);
         assert_eq!(Status::of(&SessionInfo { exited: true, ..session(Some("needs:x")) }), Status::Ended);
         assert_eq!(Status::of(&SessionInfo { exited: true, exit_code: Some(1), ..session(None) }), Status::Exited);
+        let there = |status: &str| {
+            let e = crate::ipc::RunningElsewhere { busy: status == "busy", ..Default::default() };
+            Status::of(&SessionInfo { exited: true, running_elsewhere: Some(e), ..session(None) })
+        };
+        assert_eq!((there("busy"), there("idle")), (Status::Working, Status::Idle), "running elsewhere");
         assert!(Status::NeedsYou < Status::Working && Status::Done < Status::Idle);
     }
 

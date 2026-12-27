@@ -102,6 +102,19 @@ pub type Wiring = (Vec<(String, String)>, Vec<String>);
 pub const KEY_HEADER: &str = "x-dino-key";
 pub const KEY_ENV: &str = "DINO_PROXY_KEY";
 
+/// What an agent's own record says it's doing (see `Agent::says`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Says {
+    Works,
+    /// A dialog is open, whose answer a message's Enter would be: what it is, in a few words.
+    Asks(String),
+    Rests,
+}
+
+/// What stands for settings given on Claude's command line itself (see `portable_flags`): it can't be
+/// started again as it was.
+pub const SETTINGS_IN_PLACE: &str = "(settings given in place)";
+
 pub trait Agent: Sync {
     /// The launcher's agent id: "claude", "codex", "qwen".
     fn id(&self) -> &'static str;
@@ -143,14 +156,13 @@ pub trait Agent: Sync {
     fn screen_mode(&self, _screen: &str) -> Option<String> {
         None
     }
-    /// The key that steps it to its next permission mode in place, without a restart (Claude's
-    /// Shift+Tab), and the modes it steps through in order as far as dino knows, for a session
-    /// started with `args` (its mode flags included). `None` when it has no such key.
-    fn mode_cycle(&self, _args: &[String]) -> Option<(&'static str, Vec<&'static str>)> {
+    /// What its own record says process `pid` is doing now, for an agent that keeps one (Claude's
+    /// session file).
+    fn says(&self, _pid: u32) -> Option<Says> {
         None
     }
-    /// Arguments that put `mode` in its mode key's cycle (see `mode_cycle`) without starting in
-    /// it (Claude's `--allow-dangerously-skip-permissions` for bypass), for a session in `cwd`
+    /// Arguments that put `mode` in its own mode key's cycle (Claude's Shift+Tab) without starting
+    /// in it (Claude's `--allow-dangerously-skip-permissions` for bypass), for a session in `cwd`
     /// whose config folder is `config` (its `CLAUDE_CONFIG_DIR`, if it has one). None when it has
     /// no such flag, or when the flag would bring up a question as it starts.
     fn reach_args(&self, _mode: &str, _cwd: &Path, _config: Option<&Path>) -> Vec<String> {
@@ -261,10 +273,9 @@ pub trait Agent: Sync {
     fn resume_args(&self, session: &str) -> (Vec<String>, Vec<String>) {
         self.session_args(&mut Some(session.to_string()), true)
     }
-    /// What a conversation it resumes keeps as it was saved, whatever its flags say: "model", or a
-    /// mode id. Those can't be changed for a session that has one.
-    fn resume_keeps(&self) -> &'static [&'static str] {
-        &[]
+    /// What its environment says for a conversation it resumes to come back in full, with no question.
+    fn in_full(&self) -> Option<(&'static str, &'static str)> {
+        None
     }
     /// `c`, as it will run when it resumes conversation `session`: what that keeps, and the mode
     /// it falls back to.
@@ -308,8 +319,8 @@ pub trait Agent: Sync {
 
     fn status_source(&self) -> StatusSource;
     /// Whether process `pid` of it is on a turn, when it says; `None` when it doesn't.
-    fn busy(&self, _pid: u32) -> Option<bool> {
-        None
+    fn busy(&self, pid: u32) -> Option<bool> {
+        self.says(pid).map(|now| now == Says::Works)
     }
     /// The conversation process `pid` of it is on, for agents that name it themselves.
     fn conversation_of(&self, _pid: u32) -> Option<String> {
@@ -334,6 +345,37 @@ pub trait Agent: Sync {
     /// a turn (reported as waiting on the user).
     fn asking(&self, _screen: &str) -> Option<String> {
         None
+    }
+    /// Whether its input is empty, as its screen shows it but for what it suggests there (see
+    /// `Pane::undimmed`); `None` when that can't be told.
+    fn input_empty(&self, _screen: &str) -> Option<bool> {
+        None
+    }
+    /// What its screen has in place of an input for messages, if so, in words after its session's
+    /// name ("claude's …"): typed there, a message is lost, or is something else (a command its shell
+    /// runs).
+    fn takes_no_message(&self, _screen: &str) -> Option<String> {
+        None
+    }
+    /// What stands in its input, as its screen shows it; `None` when that can't be told.
+    fn input_text(&self, _screen: &str) -> Option<String> {
+        None
+    }
+    /// Process `pid` hasn't written its record yet, for an agent that does so once it's at its
+    /// input: it may be asking something it starts with.
+    fn starting(&self, _pid: u32) -> bool {
+        false
+    }
+    /// `asking`, of its process `pid`: by its own record where it has one, else by its screen.
+    fn asks(&self, pid: Option<u32>, screen: &str) -> Option<String> {
+        match pid.and_then(|p| self.says(p)) {
+            Some(Says::Asks(what)) => Some(what),
+            Some(Says::Works) => None,
+            // A question it starts with is on its screen before its record has it: in the last line,
+            // where at rest its input's own is, not anywhere in the conversation above.
+            Some(Says::Rests) => self.asking(screen.trim_end().lines().last()?),
+            None => self.asking(screen),
+        }
     }
     /// Its screen can ask what `asking` reads, so it's worth reading.
     fn asks_on_screen(&self) -> bool {
@@ -364,12 +406,6 @@ pub trait Agent: Sync {
     /// (`\x03`) quits some at their prompt, so it's only sent while a turn runs.
     fn interrupt_keys(&self) -> &'static [u8] {
         b"\x1b"
-    }
-    /// What its terminal takes to quit it at its prompt and leave the terminal as it found it, as
-    /// the user would press it; empty when a SIGTERM does that (Claude Code says how to resume and
-    /// goes). Sent to one typed into a dino shell that dino starts again there.
-    fn quit_keys(&self) -> &'static [u8] {
-        b""
     }
     /// With `StatusSource::Polled`: the model conversation `session` is on, as its store says,
     /// when that was written since a process of it started at `since` (seconds); see `log_model`.
@@ -434,6 +470,10 @@ pub trait Agent: Sync {
     /// Its sessions running anywhere on this Mac, among `procs` (every process, listed once for
     /// all agents: see `found::scan`, which picks those a person could take over).
     fn running(&self, procs: &crate::procinfo::Procs) -> Vec<FoundSession>;
+    /// Those of them on a conversation `wanted` says.
+    fn running_on(&self, procs: &crate::procinfo::Procs, wanted: &dyn Fn(&str) -> bool) -> Vec<FoundSession> {
+        self.running(procs).into_iter().filter(|f| wanted(&f.session_id)).collect()
+    }
     /// It, if process `pid` (`comm`, arguments from `args`) is it, run by hand in a dino shell.
     fn inside(&self, pid: u32, comm: &str, args: &dyn Fn() -> Vec<String>) -> Option<FoundSession>;
     /// Whether `comm` may be it, so its arguments are worth reading.
@@ -445,6 +485,17 @@ pub trait Agent: Sync {
     /// person could take over, so never found running "on this Mac".
     fn headless(&self, _args: &[String]) -> bool {
         false
+    }
+    /// Whether arguments `args` have it answer the one prompt in them and leave, drawing no screen
+    /// and taking no input (Claude's `-p`, `codex exec`). Narrower than `headless`, whose servers
+    /// and commands (`claude auth login`, `claude attach`) can have a screen to use.
+    fn is_one_shot(&self, args: &[String]) -> bool {
+        self.reopened(args).is_some()
+    }
+    /// For such a run, the arguments to open its conversation with, to talk to: `args` without its
+    /// prompt and what only a run that leaves takes. `None` for any other.
+    fn reopened(&self, _args: &[String]) -> Option<Vec<String>> {
+        None
     }
     /// What's typed after its command to open again what arguments `args` opened, when that's
     /// conversations running somewhere else shown in this terminal (Claude Code's background
@@ -628,6 +679,33 @@ fn positionals(args: &[String], cli: &Cli) -> Option<Vec<usize>> {
     Some(positional)
 }
 
+/// The options in `args` that `cli` knows, with their values: no other words, no other options.
+pub(crate) fn known_options(args: &[String], cli: &Cli) -> Vec<String> {
+    let is_option = |a: &str| a.len() > 1 && a.starts_with('-');
+    let mut out = vec![];
+    let mut i = 0;
+    while i < args.len() && args[i] != "--" {
+        let name = args[i].split('=').next().unwrap_or_default();
+        let words = args[i + 1..].iter().take_while(|a| !is_option(a)).count();
+        let takes = if args[i].contains('=') || cli.flags.contains(&name) {
+            Some(0)
+        } else if cli.value.contains(&name) {
+            Some(usize::from(i + 1 < args.len()))
+        } else if cli.optional.contains(&name) {
+            Some(words.min(1))
+        } else {
+            cli.variadic.contains(&name).then_some(words)
+        };
+        let known = [cli.flags, cli.value, cli.optional, cli.variadic].iter().any(|l| l.contains(&name));
+        if let Some(n) = takes.filter(|_| known) {
+            out.extend_from_slice(&args[i..=i + n]);
+            i += n;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// The subcommand `args` run, with what follows it, and the options before it; `None` when their
 /// first word isn't one of `cli`'s commands.
 pub(crate) fn command<'a>(args: &'a [String], cli: &Cli) -> Option<(&'a [String], &'a [String])> {
@@ -680,6 +758,25 @@ pub fn check_prompt(prompt: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `c` shows as nothing: white space, a control character, or one of Unicode's
+/// Default_Ignorable_Code_Point (a zero-width space, a direction mark).
+pub fn unseen(c: char) -> bool {
+    let ignorable = matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}');
+    ignorable || c.is_whitespace() || c.is_control()
+}
+
+/// What an agent has for another is a message to it: not one of its commands (`/clear`), nor its
+/// shell's (`!ls`), which it would be by how it begins, whatever that can't be seen comes first (some
+/// of it isn't typed, some the agent drops). No wall: a program of the user's can do all the user can.
+pub fn check_message(text: &str) -> anyhow::Result<()> {
+    if let Some(c @ ('!' | '/')) = text.chars().find(|c| !unseen(*c)) {
+        anyhow::bail!("a message from another agent can't begin with {c}, which would make it a command there: put a word before it");
+    }
+    Ok(())
+}
+
 /// `args` have one of `flags` (alone, or as `--flag=value`), or start with one of `commands`
 /// (after the script, for an agent Node runs: `node /…/bin/qwen serve`).
 pub(crate) fn runs_with(args: &[String], flags: &[&str], commands: &[&str]) -> bool {
@@ -703,6 +800,16 @@ pub(crate) fn control_args(a: &dyn Agent, mode: Option<&str>, model: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_agent_sends_another_is_a_message() {
+        for text in ["!ls", "/clear", " \t\r\n!ls", "\u{a0}/clear", "\u{3000}!ls", "\u{200b}\u{feff}!ls", "\u{1b}/clear", "\u{2060}\u{fe0f} /x", "/Users/me/a.txt is wrong", "!"] {
+            assert!(check_message(text).unwrap_err().to_string().contains("put a word before it"), "{text:?}");
+        }
+        for text in ["see /Users/me/a.txt", "hi!", "two\n!lines", "x\n/clear", "¡hola!", "- !ls", "🙂 /ok", "é", ""] {
+            assert!(check_message(text).is_ok(), "{text:?}");
+        }
+    }
 
     #[test]
     fn a_hand_run_agents_account_comes_from_its_keys_tokens_and_endpoints() {
@@ -774,9 +881,10 @@ mod tests {
         let a = |v: &[&str]| strings(v);
         let claude = agent("claude").unwrap();
         let agents = a(&["agents", "--permission-mode", "bypassPermissions"]);
-        assert_eq!(claude.view(&a(&["--settings", "/run/53/claude-hooks.json", "agents", "--permission-mode", "bypassPermissions"])), Some(agents.clone()));
+        let hooks = crate::config_dir().join("run/53/claude-hooks.json").display().to_string();
+        assert_eq!(claude.view(&a(&["--settings", &hooks, "agents", "--permission-mode", "bypassPermissions"])), Some(agents.clone()));
         assert_eq!(claude.view(&agents), Some(agents), "what's kept reads as the same view");
-        assert_eq!(claude.view(&a(&["--model", "opus", "attach", "79c1e57a", "--settings=/x"])), Some(a(&["--model", "opus", "attach", "79c1e57a"])));
+        assert_eq!(claude.view(&a(&["--model", "opus", "attach", "79c1e57a", "--settings=/x"])), Some(a(&["--model", "opus", "attach", "79c1e57a", "--settings", "/x"])));
         for not in [&["--permission-mode", "bypassPermissions"][..], &["fix it"], &["agents", "--json"], &["attach"], &["mcp", "list"], &["--resume", "x"], &["--unknown", "agents"], &[]] {
             assert_eq!(claude.view(&a(not)), None, "{not:?}");
         }
@@ -790,6 +898,39 @@ mod tests {
             assert_eq!(claude.conversation_in(&a(not)), None, "{not:?}");
         }
         assert!(claude.names_its_conversation() && !agent("codex").unwrap().names_its_conversation());
+    }
+
+    #[test]
+    fn one_shot_runs_answer_a_prompt_and_leave() {
+        let a = |s: &[&str]| strings(s);
+        let (claude, codex) = (agent("claude").unwrap(), agent("codex").unwrap());
+        assert!(claude.is_one_shot(&a(&["-p", "hi", "-w", "x"])) && claude.is_one_shot(&a(&["--model", "opus", "--print", "hi"])));
+        assert!(codex.is_one_shot(&a(&["exec", "hi"])) && codex.is_one_shot(&a(&["e", "hi"])));
+        // With a screen: a prompt to start on, and commands that ask or show something.
+        for args in [&["fix the build"][..], &["--resume", "x"], &["auth", "login"], &["attach", "79c1e57a"], &[]] {
+            assert!(!claude.is_one_shot(&a(args)), "{args:?}");
+        }
+        assert!(!codex.is_one_shot(&a(&["--dangerously-bypass-approvals-and-sandbox", "fix the build"])) && !codex.is_one_shot(&a(&["login"])));
+        assert!(!agent("shell").is_some_and(|s| s.is_one_shot(&a(&["-p"]))));
+    }
+
+    /// Opened to talk to, a run keeps what it ran with (the tools denied it, its sandbox) and
+    /// loses its prompt and what made it leave.
+    #[test]
+    fn a_one_shot_run_opens_to_talk_to_with_what_it_ran_with() {
+        let open = |agent_id: &str, args: &[&str]| agent(agent_id).unwrap().reopened(&strings(args)).map(|a| a.join(" "));
+        let run = ["-p", "--dangerously-skip-permissions", "--output-format", "text", "--disallowed-tools", "Bash(rm:*)", "WebFetch", "--model=opus"];
+        assert_eq!(open("claude", &run).unwrap(), "--dangerously-skip-permissions --disallowed-tools Bash(rm:*) WebFetch --model=opus");
+        assert_eq!(open("claude", &["--output-format=json", "--print"]).unwrap(), "");
+        // Claude leaves at once given these without `-p`.
+        for only in ["--no-session-persistence", "--include-partial-messages", "--replay-user-messages", "--forward-subagent-text", "--include-hook-events"] {
+            assert_eq!(open("claude", &["-p", only, "--model", "opus"]).unwrap(), "--model opus", "{only}");
+        }
+        assert_eq!(open("claude", &["-p", "--json-schema", "{}", "--max-budget-usd", "5", "--verbose"]).unwrap(), "--verbose");
+        assert_eq!(open("claude", &["--model", "opus"]), None);
+        assert_eq!(open("codex", &["exec", "--json", "-s", "read-only", "-c", "a=1", "--skip-git-repo-check", "fix it"]).unwrap(), "-s read-only -c a=1");
+        assert_eq!(open("codex", &["e", "-m", "o3", "--", "fix it"]).unwrap(), "-m o3");
+        assert_eq!(open("codex", &["fix it"]), None);
     }
 
     #[test]
@@ -990,16 +1131,5 @@ mod tests {
         assert_eq!(said("kimi", r#"{"type":"config.update","agentId":"main","modelAlias":"__kimi_env_model__"}"#), None, "its environment's, which `-m` can't name");
         assert_eq!(said("kimi", r#"{"type":"llm.request","agentId":"main","model":"kimi-k2","time":1790739703600}"#), None);
         assert_eq!(said("cursor", r#"{"role":"user","message":{"content":[]}}"#), None, "its record names no model");
-    }
-
-    #[test]
-    fn claude_steps_through_bypass_only_when_started_with_it_allowed() {
-        let claude = agent("claude").unwrap();
-        let cycle = |args: &[&str]| claude.mode_cycle(&strings(args)).map(|(key, order)| (key, order.join(" ")));
-        assert_eq!(cycle(&["--model", "haiku"]), Some(("\x1b[Z", "ask edits plan auto".into())));
-        assert_eq!(cycle(&["--permission-mode", "bypassPermissions"]).unwrap().1, "ask edits plan bypass auto");
-        assert_eq!(cycle(&["--allow-dangerously-skip-permissions"]).unwrap().1, "ask edits plan bypass auto");
-        assert_eq!(cycle(&["--permission-mode", "plan"]).unwrap().1, "ask edits plan auto");
-        assert_eq!(agent("codex").unwrap().mode_cycle(&[]), None);
     }
 }

@@ -55,7 +55,7 @@ pub(crate) fn serve(d: &Arc<Daemon>, req: Request) -> Response {
         Request::Archive { id } => done(archive(d, &id)),
         Request::Archived => Response::Archived { sessions: list(d) },
         Request::Unarchive { id } => match unarchive(d, &id) {
-            Ok(id) => Response::Created { id },
+            Ok(id) => Response::Created { id, given: false },
             Err(e) => Response::Error { message: e.to_string() },
         },
         Request::DeleteArchived { id } => done(delete(d, &id)),
@@ -97,38 +97,9 @@ pub(crate) fn archive(d: &Daemon, id: &str) -> anyhow::Result<()> {
 /// Archive it; `put_away` false keeps its worktree on disk whatever state it's in.
 fn archive_as(d: &Daemon, id: &str, put_away: bool) -> anyhow::Result<()> {
     let s = d.sessions.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or_else(|| anyhow::anyhow!("no session {id}"))?;
-    // A shell's agent typed there comes back in it, on its conversation (see `typed`).
-    let typed = super::typed::saved(d, &s);
-    let agent_session = if s.agent_id == "shell" { None } else { s.agent_session.lock().unwrap().clone().or_else(|| super::conversation_of(&s)) };
-    // The mode it's in, which it may have switched to since it started. Read before any of its
-    // locks is taken below: the pane's reader takes them holding its screen.
-    let controls = if s.agent_id == "shell" { s.controls.clone() } else { super::mode::current(d, &s) };
     let title = super::shown_name(&s);
-    let saved = SavedSession {
-        id: s.id.clone(),
-        name: s.name.clone(),
-        label: s.label.lock().unwrap().clone(),
-        pinned: s.pinned.load(Ordering::Relaxed),
-        launcher: s.launcher.clone(),
-        args: s.args.clone(),
-        cwd: if typed.is_some() { super::resume_folder(&s) } else { s.cwd.display().to_string() },
-        started_at: s.started_at,
-        agent_session,
-        auto: s.auto.lock().unwrap().clone(),
-        controls,
-        scheduled: s.scheduled.clone(),
-        started_by: s.started_by.clone(),
-        messaged_by: s.messaged_by.lock().unwrap().clone(),
-        host: s.host.clone(),
-        ended: false,
-        exit_code: None,
-        route: s.route.clone(),
-        instead_of: s.instead_of.clone(),
-        account: s.account.clone(),
-        forked_from: s.forked_from.lock().unwrap().clone(),
-        fork_pending: s.fork_pending.load(Ordering::Relaxed),
-        typed,
-    };
+    // How it ended, if it had: one that didn't finish is listed (see `headless`).
+    let saved = SavedSession { ended: s.pane.is_exited(), ..super::snapshot(d, &s) };
     let w = if s.host.is_some() { None } else { session_worktree(d, &s.cwd) };
     kill(d, id);
     d.closing.lock().unwrap().remove(id);
@@ -172,11 +143,9 @@ fn base_of(repo: &Path) -> String {
 }
 
 fn list(d: &Daemon) -> Vec<ipc::ArchivedInfo> {
-    d.archived
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|a| ipc::ArchivedInfo {
+    let info = |a: &Archived| {
+        let launched = d.launcher(&a.saved.launcher).map_or_else(|| a.saved.launcher.clone(), |l| l.agent_id);
+        ipc::ArchivedInfo {
             id: a.saved.id.clone(),
             name: a.saved.name.clone(),
             label: a.saved.label.clone(),
@@ -188,11 +157,13 @@ fn list(d: &Daemon) -> Vec<ipc::ArchivedInfo> {
             // A shell's agent typed there is what comes back in it, on its conversation.
             resumable: a.saved.agent_session.is_some() || a.saved.typed.as_ref().is_some_and(|t| t.conversation.is_some()),
             worktree_removed: a.worktree_removed,
-            agent: a.saved.typed.as_ref().map(|t| t.agent.clone()).unwrap_or_else(|| d.launcher(&a.saved.launcher).map_or_else(|| a.saved.launcher.clone(), |l| l.agent_id)),
             agent_session: a.saved.agent_session.clone().or_else(|| a.saved.typed.as_ref().and_then(|t| t.conversation.clone())),
             pinned: a.saved.pinned,
-        })
-        .collect()
+            headless: super::headless(&launched, &a.saved.args, a.saved.ended, a.saved.exit_code),
+            agent: a.saved.typed.as_ref().map(|t| t.agent.clone()).unwrap_or(launched),
+        }
+    };
+    d.archived.lock().unwrap().iter().map(info).collect()
 }
 
 /// Start it again: its worktree made again from the branch if it was put away, its agent's
@@ -200,9 +171,10 @@ fn list(d: &Daemon) -> Vec<ipc::ArchivedInfo> {
 fn unarchive(d: &Daemon, id: &str) -> anyhow::Result<String> {
     let a = d.archived.lock().unwrap().iter().find(|a| a.saved.id == id).cloned().ok_or_else(|| anyhow::anyhow!("nothing archived as {id}"))?;
     // Its conversation is a session's again (continued since): that one, not a second.
-    if let Some(h) = a.saved.agent_session.as_deref().and_then(|c| super::holder(d, c, None)) {
+    let conversation = a.saved.agent_session.as_deref().or_else(|| a.saved.typed.as_ref()?.conversation.as_deref());
+    if let Some(h) = conversation.and_then(|c| super::holder(d, c, false)) {
         if h.pane.is_exited() {
-            super::resume(d, &h.id)?;
+            super::start_again(d, &h)?;
         }
         let mut archived = d.archived.lock().unwrap();
         archived.retain(|o| o.saved.id != id);
@@ -233,12 +205,13 @@ fn unarchive(d: &Daemon, id: &str) -> anyhow::Result<String> {
         let taken = |n: &str| sessions.iter().any(|s| s.name == n);
         let stem = a.saved.name.clone();
         let name = std::iter::once(stem.clone()).chain((2..).map(|n| format!("{stem}-{n}"))).find(|n| !taken(n)).unwrap();
+        let args = super::reopened(d, &a.saved.launcher, a.saved.args.clone());
         // A new id: the old one may be a live session's by now.
-        SavedSession { id: d.next_id.fetch_add(1, Ordering::Relaxed).to_string(), name, cwd: cwd.display().to_string(), ..a.saved.clone() }
+        SavedSession { id: d.next_id.fetch_add(1, Ordering::Relaxed).to_string(), name, args, ended: false, exit_code: None, cwd: cwd.display().to_string(), ..a.saved.clone() }
     };
     // Its usage so far, under the id it had: before it starts, so the start finds it metered.
     crate::stats::seed(d, &saved.id, Some(id), saved.started_at, saved.agent_session.as_deref());
-    let new = spawn(d, Launch { restore: Some(saved.clone()), ..Launch::new(&saved.launcher, saved.args.clone(), Some(saved.cwd.clone())) })?;
+    let new = spawn(d, Launch::of(saved))?;
     let mut archived = d.archived.lock().unwrap();
     archived.retain(|o| o.saved.id != id);
     save_archived(&d.home, &archived);

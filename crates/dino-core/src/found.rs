@@ -105,9 +105,10 @@ pub(crate) fn terminal_and_flags(agent: &dyn Agent, pid: u32) -> (Option<String>
     found
 }
 
-/// The GUI app (or multiplexer) a process lives in, found by walking up its parents.
+/// The GUI app (or multiplexer) a process lives in, found by walking up its parents: not itself,
+/// which may be in a bundle of its own (Claude Code's `claude.app`, 2.1.357).
 pub fn terminal_of(pid: u32) -> Option<String> {
-    let mut p = pid;
+    let mut p = crate::procinfo::parent_of(pid).filter(|&p| p > 1)?;
     for _ in 0..12 {
         // Another user's program (`login`'s) can't be read: passed on the way up.
         let path = crate::procinfo::exe_of(p).unwrap_or_default();
@@ -200,6 +201,12 @@ pub(crate) fn by_hand(agent: &str, pid: u32) -> FoundSession {
         tmux: None,
         unsure: None,
     }
+}
+
+/// Agent `agent` running conversation `conversation` in one of dino's sessions, before its records
+/// say so.
+pub fn running_as(agent: &str, conversation: &str, pid: Option<u32>) -> FoundSession {
+    FoundSession { session_id: conversation.into(), pid, status: Some("starting".into()), ..by_hand(agent, 0) }
 }
 
 /// An agent someone started by hand inside a dino shell: `fg` is the shell's foreground process
@@ -431,33 +438,76 @@ pub fn live() -> Vec<FoundSession> {
     crate::agent::all().into_iter().flat_map(|a| a.running(&procs)).collect()
 }
 
-/// Why dino can't tell which conversation `agent`'s process `pid` is on, asked now; `None` when it
-/// can, or it isn't running.
-pub fn unsure(agent: &str, pid: u32) -> Option<Unsure> {
-    let a = crate::agent::agent(agent)?;
-    a.running(&crate::procinfo::processes()).into_iter().find(|f| f.pid == Some(pid))?.unsure
+/// A process running a conversation (see [`runners`]).
+pub struct Runner {
+    pub found: FoundSession,
+    /// It answers and exits (`claude -p`, `codex exec`): nobody types in it.
+    pub headless: bool,
+    /// Its parents, nearest first, up to launchd.
+    pub parents: Vec<u32>,
+}
+
+/// Agent process with arguments `args` has conversations open for others: Codex's shared server
+/// (`codex app-server`, 0.160.1), which runs every terminal's Codex on its home. Each is that
+/// Codex's, found by its own process.
+fn serves(a: &dyn Agent, args: &[String]) -> bool {
+    a.id() == "codex" && a.headless(args) && !a.is_one_shot(args)
+}
+
+/// What runs the conversations in `wanted` (each its agent's id and its own), by the agents' own
+/// records, headless runs and dinod's own agents included. Only of agents whose records say which
+/// process has a conversation open: a guess could have dino stop an agent for nothing.
+pub fn runners(wanted: &HashSet<(String, String)>) -> Vec<Runner> {
+    let asked = |a: &dyn Agent| wanted.iter().any(|(agent, _)| agent == a.id());
+    let agents: Vec<_> = ["claude", "codex"].into_iter().filter_map(crate::agent::agent).filter(|a| asked(*a)).collect();
+    if agents.is_empty() {
+        return vec![];
+    }
+    let procs = crate::procinfo::processes();
+    let kinds = Kinds { procs: &procs, agents: crate::agent::all(), memo: HashMap::new() };
+    let on = |a: &'static dyn Agent| a.running_on(&procs, &|c| wanted.contains(&(a.id().to_string(), c.to_string())));
+    let found = agents.into_iter().flat_map(|a| on(a).into_iter().map(move |f| (a, f)));
+    found
+        .filter_map(|(a, found)| {
+            let pid = found.pid?;
+            let args = args_of(pid);
+            (!serves(a, &args)).then(|| Runner { headless: a.headless(&args), parents: kinds.ancestors(pid), found })
+        })
+        .collect()
 }
 
 /// The agent's own question on screen, waiting for the user: a permission or trust dialog (its
 /// `asking`); an agent dino can't read this way says nothing.
-pub fn asking(agent: &str, screen: &str) -> bool {
-    crate::agent::agent(agent.trim_end_matches("-free")).and_then(|a| a.asking(screen)).is_some()
+pub fn asking(agent: &str, pid: Option<u32>, screen: &str) -> bool {
+    crate::agent::agent(agent.trim_end_matches("-free")).and_then(|a| a.asks(pid, screen)).is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// dino leaves a conversation another process runs to it: Codex's shared server, which has all
+    /// of them open, taken for one would have dino stop every Codex of its own.
+    #[test]
+    fn codexs_shared_server_runs_no_conversation_of_its_own() {
+        let serves = |agent: &str, args: &[&str]| super::serves(crate::agent::agent(agent).unwrap(), &crate::agent::strings(args));
+        assert!(serves("codex", &["app-server", "--managed-daemon"]) && serves("codex", &["app-server"]));
+        for args in [&[][..], &["resume", "0199"], &["--no-daemon"], &["exec", "resume", "0199", "go on"]] {
+            assert!(!serves("codex", args), "{args:?}");
+        }
+        assert!(!serves("claude", &["-p", "--resume", "x"]) && !serves("claude", &["--input-format", "stream-json"]));
+    }
+
     #[test]
     fn dialogs_waiting_on_the_user() {
-        assert!(asking("claude", "Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"));
-        assert!(!asking("claude", "> write a poem\n  esc to interrupt"));
+        assert!(asking("claude", None, "Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"));
+        assert!(!asking("claude", None, "> write a poem\n  esc to interrupt"));
         // Codex 0.159's approval and trust dialogs, as it draws them.
         let approval = "  Would you like to run the following command?\n\n  $ touch hello.txt\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for this command in this session\n  3. No, and tell Codex what to do differently (esc)";
-        assert!(asking("codex", approval));
-        assert!(asking("codex", "  Trust this folder? Codex can read, edit, and run files here.\n› 1. Trust and continue\n  2. Back"));
-        assert!(!asking("codex", "› Ask Codex to do anything\n  Would you like to know more?"));
-        assert!(!asking("qwen", approval), "an agent dino can't read this way says nothing");
+        assert!(asking("codex", None, approval));
+        assert!(asking("codex", None, "  Trust this folder? Codex can read, edit, and run files here.\n› 1. Trust and continue\n  2. Back"));
+        assert!(!asking("codex", None, "› Ask Codex to do anything\n  Would you like to know more?"));
+        assert!(!asking("qwen", None, approval), "an agent dino can't read this way says nothing");
     }
 
     /// A stand-in for a program named `name`, in `dir`: a shell under that name, which waits for a
@@ -524,7 +574,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let f = found.expect("the stand-in is found");
         assert_eq!((f.agent.as_str(), f.session_id.as_str()), ("claude", ""));
-        assert_eq!(f.args, ["attach", "79c1e57a"]);
+        assert_eq!(f.args, ["attach", "79c1e57a", "--settings", "/x"]);
     }
 
     /// Claude Code told to resume a session that runs in the background shows it as `attach` does,
@@ -611,10 +661,17 @@ mod tests {
 
     #[test]
     fn keeps_permission_and_model_flags_drops_session_flags() {
-        let args: Vec<String> = ["--dangerously-skip-permissions", "--resume", "--model", "opus", "--settings", "{}", "-c"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["--dangerously-skip-permissions", "--resume", "--model", "opus", "-c"].iter().map(|s| s.to_string()).collect();
         let claude = crate::agent::agent("claude").unwrap();
         assert_eq!(claude.portable_flags(&args), ["--dangerously-skip-permissions", "--model", "opus"]);
         let args: Vec<String> = ["--resume", "abc-123", "--permission-mode", "plan"].iter().map(|s| s.to_string()).collect();
         assert_eq!(claude.portable_flags(&args), ["--permission-mode", "plan"]);
+        // A settings file of the user's stays, for the rules in it; dino's doesn't, nor what's in
+        // settings given in place, which may be a key.
+        let settings = |v: &str| claude.portable_flags(&["--settings".into(), v.into(), "--model".into(), "opus".into()]);
+        assert_eq!(settings("/me/rules.json"), ["--settings", "/me/rules.json", "--model", "opus"]);
+        assert_eq!(settings(&crate::config_dir().join("run/3/claude-hooks.json").display().to_string()), ["--model", "opus"]);
+        assert_eq!(settings(r#"{"env":{"KEY":"x"}}"#), ["--settings", crate::agent::SETTINGS_IN_PLACE, "--model", "opus"]);
+        assert_eq!(claude.portable_flags(&[r#"--settings={"env":{}}"#.into()]), ["--settings", crate::agent::SETTINGS_IN_PLACE]);
     }
 }

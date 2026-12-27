@@ -138,6 +138,9 @@ pub enum Request {
         /// The session starting it, by id: a shell whose AI line handed its request on.
         #[serde(default)]
         by: Option<String>,
+        /// The session `dino` was run in for it, by id: an agent's, or the user's own shell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_in: Option<String>,
         /// Run the agent on this provider's model (Settings → Providers) instead of its own account.
         #[serde(default)]
         route: Option<crate::providers::ProviderRoute>,
@@ -152,6 +155,10 @@ pub enum Request {
         /// names for new sessions (Settings → Agents).
         #[serde(default)]
         stay: bool,
+        /// `cwd` was chosen (picked, or typed, in a window that may be on another Mac): refused
+        /// in words when it isn't a folder, rather than started in your home folder.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chosen: bool,
     },
     Kill {
         id: String,
@@ -171,13 +178,6 @@ pub enum Request {
     KeepTerminal {
         id: String,
         on: bool,
-    },
-    /// Change a session's mode, model or effort. The agent restarts, resuming its conversation;
-    /// mid-turn, that waits until the turn is over. Each field replaces the session's, so `None`
-    /// goes back to the agent's own default.
-    SetControls {
-        id: String,
-        controls: Controls,
     },
     /// Stop a background command session `id`'s agent left serving (see `SessionInfo::servers`).
     StopServer {
@@ -283,17 +283,16 @@ pub enum Request {
     },
     /// Forget all usage statistics.
     StatsClear,
-    /// Continue a found session in dino: running ones are handed off (waited on until idle,
-    /// stopped, resumed here). `cwd` is where cloud sessions land.
+    /// Continue a found session in dino, answered at once with its session here. One running
+    /// elsewhere is ended there first, a headless run now, else once its turn is over; its session
+    /// says so meanwhile (`SessionInfo::running_elsewhere`), and removing that calls it off. `cwd` is where cloud sessions land.
     Adopt {
         session: crate::found::FoundSession,
         cwd: Option<String>,
     },
-    /// Stop waiting to continue a conversation in dino (`Adopt`, which waits for its turn to end):
-    /// `id` is the conversation's id, or the process's for one that hasn't named it. The waiting
-    /// request then fails with "cancelled", and the agent runs on where it is. An error when
-    /// nothing waits for it (it may have just moved).
-    CancelTakeOver {
+    /// Session `id`'s conversation goes on in it now: what runs it elsewhere is ended first, as for
+    /// `Adopt`.
+    ContinueHere {
         id: String,
     },
     /// Repos (with their worktrees) and folders where sessions run, plus `folders` the app shows.
@@ -308,7 +307,8 @@ pub enum Request {
     Changes {
         id: String,
     },
-    /// Type `text` into a session, as a paste; `submit` presses Return after it.
+    /// Give `text` to a session's agent, as a paste; `submit` presses Return after it. An error,
+    /// and nothing typed, when no agent is there to read it: a shell's command goes by `SendKeys`.
     SendInput {
         id: String,
         text: String,
@@ -320,6 +320,12 @@ pub enum Request {
     SendKeys {
         id: String,
         text: String,
+    },
+    /// Keep `data` (base64) as a file here, only the user's to read, for a day, and answer its path
+    /// (`Stored`): an image or file pasted in the app on another Mac, whose files agents can't read.
+    PutFile {
+        name: String,
+        data: String,
     },
     /// Interrupt the agent's turn the way its own key does (Esc in most), leaving the session
     /// running: what Stop does while it uses the Mac.
@@ -594,12 +600,54 @@ pub enum Request {
         worktree: Option<String>,
     },
     /// Type `text` into session `id` and submit it, only while it's between turns: refused while
-    /// it works or waits on a permission. `by` is the session sending it.
+    /// it works or waits on a permission. `by` is the session sending it. From WhatsApp's receiver
+    /// (`Receiver`), it's the user's: as `UserMessage`, queued (`Queued`) rather than refused.
     Message {
         id: String,
         text: String,
         by: Option<String>,
     },
+    /// `Message` from the user rather than another session's agent (`dino whatsapp` sends it):
+    /// an agent in bypass mode takes it too, as it takes what the user types. Never a shell. Typed
+    /// in now (`Ok`) when its turn is over, nobody types into it and nothing unsent is in its
+    /// input; else queued (`Queued`), and dinod types each in, in order, once that's so. `from`
+    /// names who sent it, as the client names them, kept with it while it waits (see
+    /// `SessionInfo::queued`). `dino mcp` never sends this.
+    UserMessage {
+        id: String,
+        text: String,
+        #[serde(default)]
+        from: Option<String>,
+    },
+    /// Whether dinod keeps `dino whatsapp run` running, and how it is (`Text`); with `on`, turned
+    /// on or off first (kept, across restarts).
+    WhatsApp {
+        #[serde(default)]
+        on: Option<bool>,
+    },
+    /// Drop the messages queued for session `id` (`Cancelled`).
+    CancelQueued {
+        id: String,
+    },
+    /// WhatsApp's receiver's answer to its `asked` message `n` was sent (`Ok`): its `part`
+    /// (counted from 0), else all of it.
+    Answered {
+        id: String,
+        n: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<u32>,
+    },
+    /// The session WhatsApp talks to (`dino whatsapp`): the one kept, started again in place if
+    /// it ended, or, with `new` or none kept, a new Claude in a folder of its own (answers
+    /// `Created`). What it sends other sessions (`Message` with it as `by`) is the user's: it
+    /// reaches agents in bypass mode and waits its turn as `UserMessage` does.
+    Receiver {
+        #[serde(default)]
+        new: bool,
+    },
+    /// No session is WhatsApp's receiver any more (the bot was unlinked): its messages are an
+    /// agent's again.
+    ReceiverOff,
     /// Answer a question about session `id` (side chat); Claude reads it without disturbing it.
     /// Takes up to minutes; `AskCancel` stops it.
     Ask {
@@ -661,6 +709,13 @@ pub enum Response {
     },
     Created {
         id: String,
+        /// It was there already, with the conversation the new one was to go on with open: what was
+        /// asked is given to it, and nothing is started. False from an older dinod, which doesn't say.
+        #[serde(default)]
+        given: bool,
+    },
+    Stored {
+        path: String,
     },
     ShellOutput {
         output: Option<String>,
@@ -689,6 +744,18 @@ pub enum Response {
     },
     Conversation {
         page: crate::history::Page,
+    },
+    /// A `UserMessage` waits its turn, and why it does.
+    Queued {
+        queued: Queued,
+        why: String,
+    },
+    /// How many queued messages `CancelQueued` dropped, and the `n` of the last queued by then
+    /// (numbers aren't used again): any up to it that are gone weren't sent.
+    Cancelled {
+        count: usize,
+        #[serde(default)]
+        upto: u64,
     },
     Stats {
         report: Box<crate::usage::Report>,
@@ -823,6 +890,16 @@ pub enum Response {
         build: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exe: Option<String>,
+        /// The form this dinod hands its sessions over in, when an app can have it become the dino
+        /// of a new build of itself, its sessions running on (`Request::Handover`), rather than
+        /// stop it first: under launchd, only when what keeps it becomes the new app too. The dino
+        /// to take over says the form it takes (`dino handover-format`): another, or not known,
+        /// and the sessions are stopped and resumed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<u32>,
+        /// It became this dino in place: launchd hasn't started this build.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        took_over: bool,
     },
 }
 
@@ -1164,16 +1241,10 @@ pub struct SessionInfo {
     /// The last local web address the agent printed (a dev server it started), to offer a preview of.
     #[serde(default)]
     pub local_url: Option<String>,
-    /// The mode, model and effort it runs with.
+    /// The mode, model and effort it runs with: its mode and model as the agent says they are
+    /// now (changed in the agent itself: Claude's Shift+Tab, `/model`), else as it was started.
     #[serde(default)]
     pub controls: Controls,
-    /// Asked for mid-turn; applied (by a restart) once the turn is over.
-    #[serde(default)]
-    pub pending: Option<Controls>,
-    /// The permission mode the agent says it's in, in dino's words: it can differ from `controls`
-    /// when changed in the agent itself (Claude's Shift+Tab).
-    #[serde(default)]
-    pub agent_mode: Option<String>,
     /// The model the agent says it's on, as it names it, once it has said since it started:
     /// `controls` shows it over the one it was started with, which it no longer is when changed in
     /// the agent itself (`/model`). Unlike `last_model`, never a side call's (a title, a probe).
@@ -1217,6 +1288,15 @@ pub struct SessionInfo {
     /// The agent's own conversation id, when dino knows it: one conversation is one session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
+    /// Its agent died with nobody asking it to, and dino started it again: how and when it died
+    /// ("was killed by signal 15 at 16:34; resumed"), and what became of the turn that cut off,
+    /// until the user types in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub came_back: Option<String>,
+    /// Another process runs its conversation: the user's, in another terminal or another of
+    /// dino's shells, or a headless one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_elsewhere: Option<RunningElsewhere>,
     /// The name its agent answers to when another session of that agent messages it (Claude
     /// Code's `SendMessage`), while it runs on this Mac; `None` for agents that have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1271,6 +1351,70 @@ pub struct SessionInfo {
     /// one the agent forked itself (Claude's `/branch`, Codex's `/fork`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkedFrom>,
+    /// The user's messages waiting for its turn to end (`UserMessage`), first first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued: Vec<Queued>,
+    /// The `n` of the last queued message typed in; a queued one gone from `queued` with an `n`
+    /// past it was dropped (`CancelQueued`, or the session ended), not sent.
+    #[serde(default)]
+    pub queued_sent: u64,
+    /// Something typed into it since it was last sent may still be in its input: the user's
+    /// messages wait for it to be sent or a turn to start, and other agents' are refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsent: bool,
+    /// WhatsApp's receiver: the messages dinod typed into it for someone whose answers aren't
+    /// sent yet, oldest first (`Answered` once one is).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<Asked>,
+    /// It's the session WhatsApp talks to (`Request::Receiver`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receiver: bool,
+    /// Started to answer one prompt and leave, with no screen to open (`Agent::is_one_shot`: Claude's
+    /// `-p`), unless it ended without finishing: it failed, or was cut short. The app leaves it out of the sidebar; everything else counts it
+    /// as any session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
+}
+
+/// A message dinod typed into WhatsApp's receiver for someone, its answer owed to them: its prompt
+/// is the first in the receiver's conversation at or after `at`, where that ended as it went in.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct Asked {
+    /// Counts up for the receiver, across dinod restarts.
+    pub n: u64,
+    pub from: String,
+    pub at: u64,
+    /// The conversation it went into (`SessionInfo::conversation` may not say yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    /// The parts of its answer sent so far (counted from 0): not sent again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<u32>,
+}
+
+/// A message from the user waiting for its session's turn to end (`Request::UserMessage`).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct Queued {
+    /// Counts up in its session, across dinod restarts.
+    pub n: u64,
+    pub text: String,
+    /// Who sent it, as the client that queued it named them.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// When it was queued, in ms since the epoch.
+    pub at: u64,
+    /// It was given, to an agent killed just then: that may have it or not. Never given again; listed
+    /// a moment, for whoever sent it to be told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given: bool,
+}
+
+impl Queued {
+    /// What's said of one `given`, that may have got there or not.
+    pub fn doubt(&self) -> &'static str {
+        // An agent writes a command down once it has run.
+        if self.text.starts_with(['!', '/']) { "This may not have run to its end" } else { "This may not have arrived" }
+    }
 }
 
 /// The session a fork was made from.
@@ -1282,6 +1426,34 @@ pub struct ForkedFrom {
     pub name: String,
     /// Its conversation, the one forked.
     pub conversation: String,
+}
+
+impl SessionInfo {
+    /// The agent it runs: its own, or the one typed into its shell; "shell" for a plain one.
+    pub fn agent(&self) -> &str {
+        self.inside.as_ref().map_or(&self.agent_id, |f| &f.agent)
+    }
+}
+
+/// What runs a session's conversation when the session itself doesn't, or besides it.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct RunningElsewhere {
+    /// Where, for people: "in iTerm2 (process 123)".
+    pub place: String,
+    /// It answers and exits (`claude -p`): there's no terminal to type to it in.
+    #[serde(default)]
+    pub headless: bool,
+    /// It's on a turn.
+    #[serde(default)]
+    pub busy: bool,
+    /// dino starts the conversation here once that process ends.
+    #[serde(default)]
+    pub then_here: bool,
+    /// That process, and the dino session it runs in when it's one: dinod's own to know.
+    #[serde(skip)]
+    pub pid: Option<u32>,
+    #[serde(skip)]
+    pub session: Option<String>,
 }
 
 /// A session on a fallback route, and why.
@@ -1482,6 +1654,9 @@ pub struct ArchivedInfo {
     pub agent: String,
     pub agent_session: Option<String>,
     pub pinned: bool,
+    /// As `SessionInfo::headless`: the app leaves it out of the archive's list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
 }
 
 /// A worktree dino made, for the Storage list.
@@ -1883,11 +2058,19 @@ mod tests {
         // An older dinod says only its version: no build, no binary.
         let old: Response = serde_json::from_str(r#"{"type":"version","dino":"0.1.3","installed":null}"#).unwrap();
         assert!(matches!(old, Response::Version { build: None, exe: None, .. }));
-        let v = Response::Version { dino: "0.1.4".into(), installed: None, launchd: None, build: Some("c1ddaea2f".into()), exe: Some("/Applications/Dino.app/Contents/Helpers/dino".into()) };
+        let v = Response::Version {
+            dino: "0.1.4".into(),
+            installed: None,
+            launchd: None,
+            build: Some("c1ddaea2f".into()),
+            exe: Some("/Applications/Dino.app/Contents/Helpers/dino".into()),
+            handover: None,
+            took_over: false,
+        };
         let json = serde_json::to_string(&v).unwrap();
         assert_eq!(json, r#"{"type":"version","dino":"0.1.4","installed":null,"build":"c1ddaea2f","exe":"/Applications/Dino.app/Contents/Helpers/dino"}"#);
         // A plain `cargo build` has no build to say: the field isn't sent.
-        let plain = Response::Version { dino: "0.1.4".into(), installed: None, launchd: None, build: None, exe: None };
+        let plain = Response::Version { dino: "0.1.4".into(), installed: None, launchd: None, build: None, exe: None, handover: None, took_over: false };
         assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"type":"version","dino":"0.1.4","installed":null}"#);
     }
 

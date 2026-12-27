@@ -205,6 +205,8 @@ private struct SignedOut: View {
                     Button { sync.act("login") } label: {
                         Text("Sign in with GitHub").fontWeight(.semibold).frame(minWidth: 220)
                     }
+                    .disabled(DinoEnvironment.isRemote)
+                    .help(DinoEnvironment.remote?.signInThere ?? "")
                     .buttonStyle(.borderedProminent)
                     .tint(Brand.green)
                     .controlSize(.extraLarge)
@@ -302,7 +304,7 @@ private struct Ready: View {
                 Button("Sync Now") { sync.act("now") }
             }
         } footer: {
-            Footnote("Settings sync is on. Settings you change from their defaults sync to your other Macs. API keys and tokens, sessions, terminal content and your agents' sign-ins never leave this Mac.")
+            Footnote("API keys, sessions and your agents' sign-ins are never synced.")
         }
         Section {
             if (status?.snapshots ?? 0) > 0 {

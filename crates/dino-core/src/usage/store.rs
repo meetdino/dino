@@ -162,6 +162,10 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
+        // As macOS's own SQLite does by itself: what's moved from the log into the database has
+        // reached the disk, not only its cache, so a power cut can't leave it half written. (Only
+        // a Mac has the difference; elsewhere this does nothing.)
+        db.pragma_update(None, "checkpoint_fullfsync", true)?;
         db.execute_batch(SCHEMA)?;
         Ok(db)
     }

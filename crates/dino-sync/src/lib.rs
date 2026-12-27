@@ -8,6 +8,9 @@
 //! Values travel as plain JSON over TLS: settings aren't secrets, and secrets (API keys, tokens)
 //! never sync. No network code: dinod and the server bring their own.
 
+#[cfg(test)]
+include!("../../../scripts/test_home.rs");
+
 pub mod hlc;
 pub mod merge;
 pub mod record;

@@ -26,9 +26,10 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 
 /// The live processes of terminal session `session` (its program runs as the session's leader,
 /// so the session's id is its pid): the program, whatever it started, in any process group,
-/// including those that outlived it. Zombies are left to whoever reaps them.
+/// including those that outlived it, each with when it started. Zombies are left to whoever reaps
+/// them.
 #[cfg(target_os = "macos")]
-fn session_members(session: u32) -> Vec<libc::pid_t> {
+fn session_members(session: u32) -> Vec<(libc::pid_t, u64)> {
     let mut pids = vec![0 as libc::pid_t; 4096];
     let n = loop {
         let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
@@ -42,51 +43,74 @@ fn session_members(session: u32) -> Vec<libc::pid_t> {
         pids.resize(pids.len() * 2, 0);
     };
     pids.truncate(n);
-    let zombie = |pid: libc::pid_t| {
+    let started = |pid: libc::pid_t| {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
         let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size) };
-        got != size || info.pbi_status == libc::SZOMB
+        (got == size && info.pbi_status != libc::SZOMB).then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
     };
     // A session's id stays taken while any process is in it, so its id names only these.
-    pids.into_iter().filter(|&p| p > 0 && unsafe { libc::getsid(p) } == session as libc::pid_t && !zombie(p)).collect()
+    pids.into_iter().filter(|&p| p > 0 && unsafe { libc::getsid(p) } == session as libc::pid_t).filter_map(|p| Some((p, started(p)?))).collect()
 }
 
 /// `session_members` on Linux: `/proc`'s processes in the session, zombies (`Z` in their stat) left
-/// out.
+/// out, each with its start in clock ticks since boot.
 #[cfg(target_os = "linux")]
-fn session_members(session: u32) -> Vec<libc::pid_t> {
+fn session_members(session: u32) -> Vec<(libc::pid_t, u64)> {
     let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
-    let zombie = |pid: libc::pid_t| {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        // `pid (comm) state …`: the state follows the last `)`.
-        stat.rfind(')').and_then(|i| stat[i + 1..].split_whitespace().next()).is_none_or(|s| s == "Z" || s == "X")
+    let started = |pid: libc::pid_t| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // `pid (comm) state …`: the state follows the last `)`, the start 19 fields on.
+        let rest: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+        (!matches!(*rest.first()?, "Z" | "X")).then(|| rest.get(19)?.parse().ok()).flatten()
     };
-    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<libc::pid_t>().ok())
-        .filter(|&p| p > 0 && unsafe { libc::getsid(p) } == session as libc::pid_t && !zombie(p))
-        .collect()
+    let pids = dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<libc::pid_t>().ok());
+    pids.filter(|&p| p > 0 && unsafe { libc::getsid(p) } == session as libc::pid_t).filter_map(|p| Some((p, started(p)?))).collect()
 }
 
 /// Stop the program `pid` runs as a terminal session's leader, and what it started there (see
 /// `stop_session`): one this process has no pane for.
 pub fn stop(pid: u32) {
-    stop_session(pid)
+    stop_session(pid, session_members(pid))
 }
 
 /// Hangup, then SIGTERM, then SIGKILL, each to every process left in the session, waiting up to
-/// a grace period between them for it to empty.
-fn stop_session(session: u32) {
+/// a grace period between them for it to empty. `known` were in it: its id is its own for as long as
+/// one of those is, and what joined them since is its too; after that it may be another terminal's.
+fn stop_session(session: u32, mut known: Vec<(libc::pid_t, u64)>) {
+    let mut left = || {
+        let now = session_members(session);
+        known = if now.iter().any(|m| known.contains(m)) { now } else { vec![] };
+        known.clone()
+    };
     for (signal, grace) in [(libc::SIGHUP, HANGUP_GRACE), (libc::SIGTERM, TERM_GRACE), (libc::SIGKILL, Duration::from_secs(1))] {
-        let left = session_members(session);
-        if left.is_empty() {
-            return;
-        }
-        for p in left {
+        for (p, _) in left() {
             unsafe { libc::kill(p, signal) };
         }
         let since = Instant::now();
-        while since.elapsed() < grace && !session_members(session).is_empty() {
+        while since.elapsed() < grace {
+            if left().is_empty() {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Wait for this process's child `pid` to end: its exit code, or 128 and the signal that ended it,
+/// as a shell says it.
+fn exit_code_of(pid: u32) -> u32 {
+    let mut status = 0;
+    loop {
+        // SAFETY: `status` is ours; `pid` is this process's child.
+        let got = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        if got == pid as libc::pid_t {
+            return if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) as u32 } else { 128 + libc::WTERMSIG(status) as u32 };
+        }
+        // Not this process's to wait for: it ended as it was handed over, and the dinod before took
+        // how. Not known isn't a clean exit (0, the user quit it).
+        if got < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return 1;
         }
     }
 }
@@ -164,8 +188,11 @@ pub struct Shared {
     /// Total bells rung, for observers that poll.
     pub bells: AtomicU64,
     pub exited: AtomicBool,
-    /// The program's exit code, once it has exited (a signal counts as 1).
+    /// The program's exit code, once it has exited (128 and the signal that ended it, as a shell says it).
     pub exit_code: Mutex<Option<u32>>,
+    /// What its program left running in its terminal as it ended (see `session_members`).
+    left: OnceLock<Vec<(libc::pid_t, u64)>>,
+    stopped: AtomicBool,
     pub title: Mutex<Option<String>>,
     /// Answer the app's terminal queries (cursor position, colors). Turn off while a real
     /// terminal downstream receives the same bytes, or the app gets two answers.
@@ -451,6 +478,40 @@ impl PtyTransport {
         }
         Some(t.c_lflag)
     }
+    /// Ask `ask` of the side that knows what was typed and not read yet: on macOS that's ours, on
+    /// Linux the program's, opened for this and closed again (left open, the program's end would
+    /// never be seen).
+    fn input<T>(&self, ask: impl FnOnce(std::os::fd::RawFd) -> T) -> Option<T> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            // SAFETY: as in `lflag`; what it opens is owned here. Not to become dinod's own terminal.
+            let theirs = unsafe {
+                let fd = libc::ioctl(self.fd?, libc::TIOCGPTPEER, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+                (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))?
+            };
+            // What was just written may be on its way there still: with nothing there yet, a poll waits
+            // for it, so none unread is none. (With some there, how much may be behind a moment.)
+            let mut p = libc::pollfd { fd: theirs.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one pollfd of ours.
+            unsafe { libc::poll(&mut p, 1, 0) };
+            Some(ask(theirs.as_raw_fd()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.fd.map(ask)
+    }
+    /// How much of what was typed the program hasn't read yet.
+    fn unread(&self) -> usize {
+        let mut n: libc::c_int = 0;
+        // SAFETY: a terminal `input` has open; FIONREAD writes one int.
+        let asked = self.input(|fd| unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } == 0);
+        if asked == Some(true) { n.max(0) as usize } else { 0 }
+    }
+    /// Throw that away.
+    fn drop_unread(&self) {
+        // SAFETY: as in `unread`.
+        self.input(|fd| unsafe { libc::tcflush(fd, libc::TCIFLUSH) });
+    }
     /// Whether the program reads a password (see [`Shared::password`]).
     fn password(&self) -> Option<bool> {
         self.lflag().map(|l| l & libc::ICANON != 0 && l & libc::ECHO == 0)
@@ -506,6 +567,8 @@ impl Pane {
             bells: AtomicU64::new(0),
             exited: AtomicBool::new(false),
             exit_code: Mutex::new(None),
+            left: OnceLock::new(),
+            stopped: AtomicBool::new(false),
             title: Mutex::new(None),
             answer_queries: AtomicBool::new(answer_queries),
             transport: OnceLock::new(),
@@ -560,7 +623,11 @@ impl Pane {
         let fd = pair.master.as_raw_fd();
         let transport = PtyTransport { writer: Mutex::new(pair.master.take_writer()?), master: Mutex::new(pair.master), fd };
         let _ = pane.shared.transport.set(transport);
-        pane.run(reader, fd, move || child.wait().map_or(1, |s| s.exit_code()), tap)?;
+        let wait = move || match child.process_id() {
+            Some(pid) => exit_code_of(pid),
+            None => child.wait().map_or(1, |s| s.exit_code()),
+        };
+        pane.run(reader, fd, wait, tap)?;
         Ok(pane)
     }
 
@@ -589,22 +656,8 @@ impl Pane {
         let _ = pane.shared.transport.set(transport);
         // A password prompt it is showing is one still (the terminal says, not the screen).
         pane.look_for_password();
-        let wait = move || {
-            let mut status = 0;
-            // SAFETY: `status` is ours; `pid` is this process's child (it kept its pid).
-            loop {
-                let got = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-                if got == pid as libc::pid_t {
-                    return if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) as u32 } else { 1 };
-                }
-                // Not this process's to wait for: it ended as it was handed over, and the dinod
-                // before took how. Not known isn't a clean exit (0, the user quit it).
-                if got < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                    return 1;
-                }
-            }
-        };
-        pane.run(reader, fd, wait, tap)
+        // It kept its pid, and is this process's child still.
+        pane.run(reader, fd, move || exit_code_of(pid), tap)
     }
 
     /// The master of its PTY, for handing the terminal to the dino that replaces this process.
@@ -679,9 +732,10 @@ impl Pane {
             }
             tap(&[]);
         })?;
-        let shared = pane.shared.clone();
+        let (shared, pid) = (pane.shared.clone(), pane.pid());
         std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
             let code = wait();
+            let _ = shared.left.set(pid.map(session_members).unwrap_or_default());
             // The last screen is final once the output is read, unless something the program left
             // behind keeps the terminal open.
             let since = Instant::now();
@@ -879,12 +933,20 @@ impl Pane {
     /// `HANGUP_GRACE` for what's still there, SIGKILL after `TERM_GRACE`. A program that ignores
     /// the first two (Pi does) still ends. Join the handle to wait for it (dinod exiting).
     pub fn kill(&self) -> Option<std::thread::JoinHandle<()>> {
+        self.shared.stopped.store(true, Ordering::Relaxed);
         let mut killer = self.killer.lock().unwrap().take()?;
         let Some(session) = self.pid() else {
             let _ = killer.kill();
             return None;
         };
-        std::thread::Builder::new().name("pty-stop".into()).spawn(move || stop_session(session)).ok()
+        // None noted, for one that ended: nothing is known to be its.
+        let left = self.shared.left.get().cloned().or_else(|| self.is_exited().then(Vec::new));
+        std::thread::Builder::new().name("pty-stop".into()).spawn(move || stop_session(session, left.unwrap_or_else(|| session_members(session)))).ok()
+    }
+
+    /// It was asked to stop (see `kill`): its end is no accident.
+    pub fn stopping(&self) -> bool {
+        self.shared.stopped.load(Ordering::Relaxed)
     }
 
     /// The program it was started with (a shell, an agent), on this Mac.
@@ -903,6 +965,18 @@ impl Pane {
     /// (and a program starting up may throw it away). False when that can't be told (no PTY here).
     pub fn reads_keys(&self) -> bool {
         self.shared.transport.get().and_then(|t| t.lflag()).is_some_and(|l| l & libc::ICANON == 0)
+    }
+
+    /// How much of what was typed the program hasn't read yet.
+    pub fn unread(&self) -> usize {
+        self.shared.transport.get().map_or(0, |t| t.unread())
+    }
+
+    /// Throw away what was typed and not read yet, before another program reads it.
+    pub fn drop_unread(&self) {
+        if let Some(t) = self.shared.transport.get() {
+            t.drop_unread();
+        }
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -1002,6 +1076,31 @@ impl Pane {
         lines.join("\n")
     }
 
+    /// The screen without what's drawn dim, as an agent draws what it suggests in its empty input
+    /// (Claude); its first letter, under the cursor the agent draws there, is inverse instead.
+    pub fn undimmed(&self) -> String {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let row = |line| {
+            let mut row = grid[Line(line)].clone();
+            let mut dim_after = false;
+            for c in (0..cols).rev() {
+                let cell = &mut row[Column(c)];
+                let blank = cell.c.is_whitespace();
+                let dim = cell.flags.contains(Flags::DIM) || (dim_after && cell.flags.contains(Flags::INVERSE));
+                if dim {
+                    *cell = Cell::default();
+                }
+                if !blank {
+                    dim_after = dim;
+                }
+            }
+            plain_row(&row, cols)
+        };
+        (0..grid.screen_lines() as i32).map(row).collect::<Vec<_>>().join("\n")
+    }
+
     /// The screen's last `n` lines with something on them, top to bottom: a look at its bottom
     /// (an agent's footer) without the rest of it.
     pub fn last_lines(&self, n: usize) -> String {
@@ -1092,8 +1191,12 @@ impl Pane {
     /// breaks, DEL, C1) are dropped, so it can't end the bracketed paste early (`ESC[201~`) and go
     /// on to press keys in the program (`ESC[Z`, Shift+Tab).
     pub fn paste(&self, text: &str) {
-        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        self.write(pasted(text, bracketed));
+        self.write(self.pasted(text));
+    }
+
+    /// What `paste` writes.
+    pub fn pasted(&self, text: &str) -> String {
+        pasted(text, self.term.lock().mode().contains(TermMode::BRACKETED_PASTE))
     }
 }
 
@@ -1128,9 +1231,11 @@ fn kitty(mode: TermMode) -> u8 {
 }
 
 /// What a paste of `text` sends: no control characters but tab and line breaks, so it can't end
-/// itself or press keys; bracketed, or with each line break as Return.
+/// itself or press keys, nor direction marks (a phone puts them around names and numbers), which
+/// Claude takes out itself and then doesn't send until Return is pressed again; bracketed, or with each line break as Return.
 fn pasted(text: &str, bracketed: bool) -> String {
-    let text: String = text.chars().filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control()).collect();
+    let mark = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+    let text: String = text.chars().filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control() && !mark(c)).collect();
     if bracketed { format!("\x1b[200~{text}\x1b[201~") } else { text.replace("\r\n", "\r").replace('\n', "\r") }
 }
 
@@ -1420,6 +1525,8 @@ fn sgr_color(c: AColor, base: u8, bright: u8, ext: u8) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    include!("../../../scripts/test_home.rs");
+
     use super::*;
 
     #[test]
@@ -1438,6 +1545,66 @@ mod tests {
         assert!(session_members(session).is_empty(), "all of it, SIGKILLed");
         assert!(started.elapsed() >= HANGUP_GRACE + TERM_GRACE - Duration::from_millis(100), "each was given its time");
         assert!(pane.kill().is_none(), "once");
+    }
+
+    /// A program that ended days ago left its number for another to have: a terminal, an agent's
+    /// command, leading a session of its own. Closing the ended one, or stopping dinod, leaves that be.
+    #[test]
+    fn an_ended_program_is_never_taken_for_what_has_its_number_now() {
+        use std::os::unix::process::CommandExt;
+        let mut other = std::process::Command::new("/bin/sleep");
+        // SAFETY: setsid is async-signal-safe.
+        unsafe { other.arg("60").pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }) };
+        let mut other = other.spawn().unwrap();
+        let mut ended = Pane::emulator(80, 24, false);
+        ended.pid = OnceLock::from(other.id());
+        ended.killer = Mutex::new(Some(Box::new(Adopted(other.id()))));
+        ended.mark_exited();
+        if let Some(stopping) = ended.kill() {
+            stopping.join().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(other.try_wait().unwrap().is_none(), "it runs on");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// What a phone puts around a name or a number isn't typed; what emoji and Persian are made of is.
+    #[test]
+    fn direction_marks_arent_typed() {
+        assert_eq!(pasted("\u{200e}call \u{2068}Lars\u{2069} \u{202a}+47 1\u{202c}\u{feff}\u{61c}", false), "call Lars +47 1");
+        for whole in ["👨\u{200d}👩\u{200d}👧", "می\u{200c}خواهم", "❤\u{fe0f}", "🏴\u{e0067}\u{e0062}\u{e007f}"] {
+            assert_eq!(pasted(whole, false), whole);
+        }
+    }
+
+    /// Claude's input, as Claude Code 2.1.358 draws it: what it suggests isn't there, focused or not;
+    /// what's typed is, with the cursor on it too.
+    #[test]
+    fn what_an_agent_suggests_isnt_among_whats_typed() {
+        let shown = |bytes: &str| {
+            let pane = Pane::emulator(60, 4, false);
+            pane.feed(bytes.as_bytes());
+            pane.undimmed().trim_end().to_string()
+        };
+        assert_eq!(shown("❯\u{a0}\x1b[7mT\x1b[0;2mry\x1b[0m \x1b[2m\"edit\x1b[0m \x1b[2mit\"\x1b[0m"), "❯");
+        assert_eq!(shown("❯\u{a0}\x1b[2mTry \"edit it\"\x1b[0m"), "❯");
+        assert_eq!(shown("❯\u{a0}\x1b[7mA\x1b[0m \x1b[2mtest\x1b[0m"), "❯");
+        assert_eq!(shown("❯\u{a0}\x1b[7mx\x1b[0m"), "❯\u{a0}x");
+        assert_eq!(shown("❯\u{a0}/mod\x1b[7m \x1b[0m\x1b[2m[model]\x1b[0m"), "❯\u{a0}/mod");
+    }
+
+    /// What a program left running in its terminal still stops as that's closed, and what that has
+    /// started since (a server that restarts its child).
+    #[test]
+    fn what_an_ended_program_left_running_stops_with_its_terminal() {
+        let pane = shell("trap '' HUP; (/bin/sleep 0.5; /bin/sleep 60; /usr/bin/true) & exit 0");
+        wait_for("its end", || pane.is_exited());
+        let session = pane.pid().unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(session_members(session).len(), 2, "the one it left, and that one's second");
+        pane.kill().unwrap().join().unwrap();
+        assert!(session_members(session).is_empty());
     }
 
     #[test]
@@ -1498,6 +1665,28 @@ mod tests {
             assert!(since.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// That something typed isn't read is known the moment it's written; it can be thrown away before
+    /// something else reads it, and asking leaves the program's end to be seen.
+    #[test]
+    fn whats_typed_and_not_read_is_known_and_can_be_thrown_away() {
+        let pane = shell("stty raw -echo; printf ready; sleep 3; head -c 3; exit 0");
+        wait_for("it ready", || pane.text(0).contains("ready"));
+        for _ in 0..5 {
+            pane.write(b"0123456789".to_vec());
+            assert!(pane.unread() > 0);
+            pane.write(b"0123456789".to_vec());
+            wait_for("all of it", || pane.unread() == 20);
+            pane.drop_unread();
+            assert_eq!(pane.unread(), 0);
+        }
+        pane.write(b"abc".to_vec());
+        wait_for("it read", || pane.text(0).contains("readyabc"));
+        wait_for("its end", || {
+            pane.unread();
+            pane.is_exited()
+        });
     }
 
     #[test]

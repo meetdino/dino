@@ -118,14 +118,26 @@ pub enum Activity {
     Done,
 }
 
+/// How dino begins what it tells an agent whose turn its death cut off.
+pub const GO_ON: &str = "From dino: this agent";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionStats {
     pub activity: Option<Activity>,
+    /// Turns started: times its activity became `Working` from none or a finished turn, not from
+    /// a permission prompt answered (the same turn going on).
+    #[serde(default)]
+    pub turns: u64,
     /// Counts the questions its hooks asked (a permission prompt), so the same words asked again
     /// are told apart from the last time.
     pub questions: u64,
+    /// What its last permission request asks, until it's seen answered (see `Stats::answered`).
+    pub asking: Option<String>,
+    /// Its turn began with dino telling it to go on (`GO_ON`).
+    pub told: bool,
     pub requests: u64,
+    /// Model calls out now, but for its subagents' (Claude's say which are): those go on between turns.
     pub in_flight: u32,
     pub errors: u64,
     pub usage: Usage,
@@ -236,7 +248,11 @@ impl SessionStats {
             self.agent_model = Some(m.into());
         }
         match event {
-            "UserPromptSubmit" => self.last_error = None,
+            "UserPromptSubmit" => {
+                self.turns += 1;
+                self.last_error = None;
+                self.told = v["prompt"].as_str().is_some_and(|p| p.trim_start().starts_with(GO_ON));
+            }
             "Stop" => self.last_error = self.limit_error.clone(),
             // What the failed call said; the hook's own words when dino didn't see it.
             "StopFailure" => {
@@ -473,24 +489,19 @@ impl Stats {
         });
     }
 
-    /// The question `asked` was answered or dismissed although no hook said so (Esc on a permission
-    /// prompt fires none): the turn is over. A newer question since is left alone.
-    pub fn end_question(&self, id: &str, asked: &str) {
-        self.update(id, |s| {
-            if matches!(&s.activity, Some(Activity::NeedsPermission(m)) if m == asked) {
-                s.activity = Some(Activity::Done);
-            }
-        });
-    }
-
-    /// The question `asked` was answered and the agent went on (an approved tool runs), although
-    /// no hook said so: it's working. A newer question since is left alone.
-    pub fn question_answered(&self, id: &str, asked: &str) {
+    /// The question `asked` is over although no hook said so (an approved tool runs, Esc fires none):
+    /// its agent goes on. A newer question since is left alone.
+    pub fn question_over(&self, id: &str, asked: &str) {
         self.update(id, |s| {
             if matches!(&s.activity, Some(Activity::NeedsPermission(m)) if m == asked) {
                 s.activity = Some(Activity::Working);
             }
         });
+    }
+
+    /// Session `id`'s agent asks nothing now, as its own record says.
+    pub fn answered(&self, id: &str) {
+        self.update(id, |s| s.asking = None);
     }
 
     /// Where the agent's turn is, as its own record says (Codex's rollout and notices): what the
@@ -523,6 +534,9 @@ impl Stats {
     /// The agent is starting over: what it said about itself no longer holds.
     pub fn restarted(&self, id: &str) {
         self.update(id, |s| {
+            // Taken for the new one's, a message was typed in as it started: its text ended up in
+            // Claude's input, and its Return nowhere.
+            s.activity = None;
             s.agent_mode = None;
             s.agent_model = None;
             // The prompts the last one scheduled ended with it; one resuming its conversation
@@ -691,7 +705,14 @@ impl Stats {
     }
 
     pub(crate) fn update(&self, id: &str, f: impl FnOnce(&mut SessionStats)) {
-        f(self.sessions.lock().unwrap().entry(id.to_string()).or_default());
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions.entry(id.to_string()).or_default();
+        let going = matches!(s.activity, Some(Activity::Working | Activity::NeedsPermission(_)));
+        f(s);
+        // (One that reports its turns says when each begins, see `turn_hook`.)
+        if !going && s.activity == Some(Activity::Working) && (s.tracked || !s.hooked) {
+            s.turns += 1;
+        }
     }
 }
 
@@ -1412,10 +1433,11 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
     // A Claude account's refusal counts for the model it refused (see `Limited::model`).
     let scope: Option<String> = model.clone().filter(|_| provider == "anthropic");
     let spare = |s: &Signer| st.stats.limited_for(&key_of(s), scope.as_deref()).is_none();
+    let own = is_model_call && who.subagent.is_none();
     if is_model_call {
         st.stats.update(&session, |s| {
             s.requests += 1;
-            s.in_flight += 1;
+            s.in_flight += u32::from(own);
             s.last_request = Some(Instant::now());
             if let Some(m) = &model {
                 s.last_model = Some(m.clone());
@@ -1427,7 +1449,7 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
             }
         });
     }
-    let mut guard = is_model_call.then(|| InFlight { stats: st.stats.clone(), session: session.clone() });
+    let mut guard = own.then(|| InFlight { stats: st.stats.clone(), session: session.clone() });
 
     // What the session falls back to, if anything: only for the APIs that answer a turn, and not
     // for an agent that wanted the ChatGPT plan's stream put together.
@@ -2200,11 +2222,6 @@ impl Drop for Tap {
                     s.context.insert(model, u.total_input());
                 }
             }
-            // The agent hung up mid-answer with nothing else in flight: the user interrupted the
-            // turn (Esc). Claude Code fires no hook for that, so the turn would look busy forever.
-            if aborted && s.in_flight <= 1 && s.activity == Some(Activity::Working) {
-                s.activity = Some(Activity::Done);
-            }
         });
     }
 }
@@ -2248,8 +2265,7 @@ fn on_hook(st: &AppState, session: &str, body: &[u8]) -> StatusCode {
         "Stop" | "StopFailure" => st.stats.tools_done(session),
         _ => {}
     }
-    // A subagent's own tool calls: the parent's turn may be over (background agents), and the
-    // subagent's model calls show as the session thinking anyway.
+    // A subagent's own tool calls: the parent's turn may be over (background agents).
     let from_subagent = v["agent_id"].is_string();
     let activity = match event {
         "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure" if from_subagent => None,
@@ -2276,8 +2292,12 @@ fn on_hook(st: &AppState, session: &str, body: &[u8]) -> StatusCode {
         // A notification about the same prompt shouldn't clobber the more specific tool name.
         st.stats.update(session, |s| {
             if !(event == "Notification" && matches!(s.activity, Some(Activity::NeedsPermission(_)))) {
-                if matches!(a, Activity::NeedsPermission(_)) {
+                if let Activity::NeedsPermission(what) = &a {
                     s.questions += 1;
+                    // A notification's words are of any question.
+                    if event == "PermissionRequest" {
+                        s.asking = Some(what.clone());
+                    }
                 }
                 s.activity = Some(a);
             }
@@ -2738,6 +2758,8 @@ pub(crate) fn error_message(body: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    include!("../../../scripts/test_home.rs");
+
     use super::*;
 
     #[test]
@@ -2777,7 +2799,10 @@ mod tests {
 
         // Hooks: a side call failing after a good turn shows nothing.
         let mut s = SessionStats::default();
+        s.turn_hook("UserPromptSubmit", &json!({"prompt": format!("{GO_ON} was killed by signal 9 at 16:34, …")}));
+        assert!(s.told, "a turn dino told it to go on with");
         s.turn_hook("UserPromptSubmit", &json!({"permission_mode": "plan"}));
+        assert!(!s.told, "the next is one like any other");
         assert_eq!(s.agent_mode.as_deref(), Some("plan"));
         s.turn_hook("Stop", &json!({}));
         s.call_failed("503 Grammar compilation is temporarily unavailable.".into());
@@ -2815,6 +2840,27 @@ mod tests {
         s.limit_error = None;
         s.turn_hook("Stop", &json!({}));
         assert_eq!(s.last_error, None);
+    }
+
+    /// A turn starts when it goes to work from nothing or a finished turn; a permission prompt
+    /// answered is the same turn going on.
+    #[test]
+    fn turns_count_starts_not_prompts_answered() {
+        let stats = Stats::default();
+        let turns = || stats.session("1").turns;
+        stats.report("1", Activity::Working);
+        assert_eq!(turns(), 1);
+        stats.report("1", Activity::Working);
+        stats.report("1", Activity::NeedsPermission("Bash".into()));
+        stats.report("1", Activity::Working);
+        assert_eq!(turns(), 1, "approved: the same turn");
+        stats.report("1", Activity::Done);
+        stats.report("1", Activity::Working);
+        assert_eq!(turns(), 2);
+        stats.report("1", Activity::NeedsPermission("Bash".into()));
+        stats.report("1", Activity::Done);
+        stats.report("1", Activity::Working);
+        assert_eq!(turns(), 3, "declined, then a new one");
     }
 
     /// Over real connections: a coding plan gets its own key and never the agent's credentials (a
@@ -2955,7 +3001,11 @@ mod tests {
     #[test]
     fn a_call_says_whose_it_is_and_which_answer() {
         use std::io::{Read, Write};
-        let (up, _from_up) = stand_in(|_| {
+        let stats: Arc<Mutex<Option<Arc<Stats>>>> = Default::default();
+        let out_now: Arc<Mutex<Vec<u32>>> = Default::default();
+        let (seen, watched) = (out_now.clone(), stats.clone());
+        let (up, _from_up) = stand_in(move |_| {
+            seen.lock().unwrap().extend(watched.lock().unwrap().as_ref().map(|s| s.session("9").in_flight));
             let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01A\",\"model\":\"claude-haiku-5-5\",\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}\n\n\
                         event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n\
                         event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
@@ -2963,6 +3013,7 @@ mod tests {
         });
         let proxy = Proxy::start(HashMap::new()).unwrap();
         proxy.set_plans(HashMap::from([("a".to_string(), plan::Plan { name: "Plan A".into(), anthropic: Some(up.clone()), openai: None, key: "key-a".into() })]));
+        *stats.lock().unwrap() = Some(proxy.stats.clone());
         let here = format!("127.0.0.1:{}", proxy.port);
         let send = |headers: &str| {
             let path = proxy.base_url("9", "plan/a").strip_prefix(&format!("http://{here}")).unwrap().to_string() + "/v1/messages?beta=true";
@@ -2991,6 +3042,7 @@ mod tests {
         let s = proxy.stats.session("9");
         assert_eq!((s.usage.total_input(), s.usage.output), (309, 21));
         assert_eq!((s.subagent_usage.total_input(), s.subagent_usage.output), (103, 7), "one subagent call");
+        assert_eq!((out_now.lock().unwrap().clone(), s.in_flight), (vec![1, 0, 1], 0), "the session's own calls");
         // And the live rate: 21 tokens in a few ms, over its 10 s, once their second is over.
         let mut rate = 0;
         while rate < 2 && since.elapsed() < std::time::Duration::from_secs(5) {

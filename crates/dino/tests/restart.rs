@@ -2,6 +2,8 @@
 //! place and its sessions go on in their terminals, the same programs; whenever that doesn't come
 //! through, dinod starts as after `dino stop` and they resume.
 
+include!("../../../scripts/test_home.rs");
+
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -30,7 +32,11 @@ impl Dir {
     }
 
     fn dino(&self, args: &[&str]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dino"));
+        self.command(env!("CARGO_BIN_EXE_dino"), args).output().unwrap()
+    }
+
+    fn command(&self, program: &str, args: &[&str]) -> Command {
+        let mut cmd = Command::new(program);
         cmd.args(args)
             .env_clear()
             .env("HOME", self.0.join("home"))
@@ -38,14 +44,19 @@ impl Dir {
             .env("HISTFILE", "/dev/null")
             .env("DINO_HOME", self.0.join("dino"))
             .env("PATH", "/usr/bin:/bin")
-            .env("SHELL", "/bin/sh")
+            // One with a line editor, to type at: macOS's sh is bash, Linux's is often dash, which has none.
+            .env("SHELL", if cfg!(target_os = "macos") { "/bin/sh" } else { "/bin/bash" })
             .env("TERM", "xterm-256color")
+            // Neither the internet nor this Mac's Ollama: whether dinod's connections to those are
+            // up yet was one open file more or less.
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("OLLAMA_HOST", "127.0.0.1:9")
             .current_dir(self.0.join("home"))
             .stdin(Stdio::null());
         if let Some(test) = self.1 {
             cmd.env("DINO_HANDOVER_TEST", test);
         }
-        cmd.output().unwrap()
+        cmd
     }
 
     fn ask(&self, r: &Request) -> Response {
@@ -61,11 +72,22 @@ impl Dir {
         String::from_utf8_lossy(&new.stdout).trim().to_string()
     }
 
+    /// `keys` typed in session `id`'s shell, once it's at its prompt.
+    fn type_in(&self, id: &str, keys: &str) {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            match self.ask(&Request::SendKeys { id: id.into(), text: keys.into() }) {
+                Response::Ok => return,
+                r => assert!(Instant::now() < until, "{r:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// The shell in session `id` and the dinod it runs under, by pid, as the shell says them.
     fn pids(&self, id: &str, name: &str) -> (u32, u32) {
         let file = self.0.join(name);
-        let typed = self.ask(&Request::SendInput { id: id.into(), text: format!("echo $$ $PPID > {}.part; mv {0}.part {0}", file.display()), submit: true });
-        assert!(matches!(typed, Response::Ok), "{typed:?}");
+        self.type_in(id, &format!("echo $$ $PPID > {}.part; mv {0}.part {0}\r", file.display()));
         let until = Instant::now() + Duration::from_secs(20);
         loop {
             if let Ok(said) = std::fs::read_to_string(&file) {
@@ -131,10 +153,10 @@ fn sessions_go_on_in_their_terminals_when_dinod_becomes_another_dino() {
     let dir = Dir::new("keeps", None);
     let (open, closed) = (dir.shell(), dir.shell());
     // Its shell says something that only its screen keeps.
-    assert!(matches!(dir.ask(&Request::SendInput { id: open.clone(), text: "echo before-$((6 * 7))".into(), submit: true }), Response::Ok));
+    dir.type_in(&open, "echo before-$((6 * 7))\r");
     // And where it is, as a shell with dino's integration does at each prompt.
     let says = r"cd /usr && printf '\033]7;file://localhost/usr\007'";
-    assert!(matches!(dir.ask(&Request::SendInput { id: open.clone(), text: says.into(), submit: true }), Response::Ok));
+    dir.type_in(&open, &format!("{says}\r"));
     let (open_before, closed_before) = (dir.pids(&open, "open-1"), dir.pids(&closed, "closed-1"));
     assert_eq!(open_before.1, closed_before.1, "one dinod");
     assert_eq!(dir.shell_cwd(&open).as_deref(), Some("/usr"));
@@ -175,7 +197,7 @@ fn a_turn_under_way_is_still_one_after_dinod_becomes_another_dino() {
     };
     // What it draws while it works, a line every two seconds; and its hook says a turn began.
     let draws = "while :; do printf .; sleep 2; done";
-    assert!(matches!(dir.ask(&Request::SendInput { id: id.clone(), text: draws.into(), submit: true }), Response::Ok));
+    dir.type_in(&id, &format!("{draws}\r"));
     let hooks = std::fs::read_to_string(dir.0.join(format!("dino/run/{id}/claude-hooks.json"))).unwrap();
     let url = hooks.split('"').find(|part| part.starts_with("http://127.0.0.1:")).expect("its hook's address");
     let (at, path) = url.trim_start_matches("http://").split_once('/').unwrap();
@@ -185,13 +207,38 @@ fn a_turn_under_way_is_still_one_after_dinod_becomes_another_dino() {
     let mut answer = String::new();
     let _ = hook.read_to_string(&mut answer);
     assert!(answer.starts_with("HTTP/1.1 200"), "{}", answer.lines().next().unwrap_or_default());
-    assert_eq!(activity().as_deref(), Some("working"));
+    // It shows as working, which on a busy machine isn't yet so when the hook has its answer.
+    let until = Instant::now() + Duration::from_secs(15);
+    while activity().as_deref() != Some("working") {
+        assert!(Instant::now() < until, "the turn never showed as one: {:?}", activity());
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     assert!(dir.restart().contains("kept running"));
     for _ in 0..30 {
         assert_eq!(activity().as_deref(), Some("working"));
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Text typed into a session and not sent is still known to be there to the dino that takes
+/// over: a message from the user waits for it rather than join it.
+#[test]
+fn unsent_text_is_still_unsent_after_dinod_becomes_another_dino() {
+    let dir = Dir::new("draft", None);
+    let id = dir.shell();
+    let unsent = || {
+        let Response::State { sessions, .. } = dir.ask(&Request::State) else { panic!("no state") };
+        sessions.into_iter().find(|s| s.id == id).unwrap().unsent
+    };
+    assert!(!unsent());
+    dir.type_in(&id, "echo half");
+    assert!(unsent());
+    assert!(dir.restart().contains("kept running"));
+    assert!(unsent(), "the dino that took over knows of it");
+    // Sent.
+    dir.type_in(&id, "\r");
+    assert!(!unsent());
 }
 
 /// The dino that takes over ends rather than hold the sessions where nothing reaches them: dinod
@@ -217,13 +264,10 @@ fn sessions_resume_when_the_dino_taking_over_never_gets_to_serving() {
     resumes_when_the_dino_taking_over("hangs");
 }
 
-/// A dinod from before this (it doesn't know the request) is stopped and started, as it always was.
-#[test]
-fn a_dinod_that_cannot_hand_over_is_stopped_and_started() {
-    let dir = Dir::new("older", None);
-    let socket = dir.socket();
+/// A dinod from before this, which doesn't know the request: it says so and stops when asked to.
+fn older(socket: PathBuf) -> std::thread::JoinHandle<Vec<String>> {
     let listener = UnixListener::bind(&socket).unwrap();
-    let older = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut asked = vec![];
         for mut s in listener.incoming().flatten() {
             let Ok((_, body)) = ipc::read_frame(&mut s) else { continue };
@@ -241,11 +285,77 @@ fn a_dinod_that_cannot_hand_over_is_stopped_and_started() {
             }
         }
         asked
-    });
+    })
+}
+
+/// A dinod from before this is stopped and started, as it always was.
+#[test]
+fn a_dinod_that_cannot_hand_over_is_stopped_and_started() {
+    let dir = Dir::new("older", None);
+    let older = older(dir.socket());
     let said = dir.restart();
     assert_eq!(older.join().unwrap(), ["handover", "shutdown"]);
     assert!(said.contains("your sessions resume") && said.contains("unknown variant"), "{said}");
     assert!(matches!(dir.ask(&Request::Version), Response::Version { .. }), "dinod started");
+}
+
+/// The app asks for it to be left stopped instead (`--or-stop`): it starts dinod itself, having
+/// registered its launch agent again, as it did before dinod could become another dino.
+#[test]
+fn a_dinod_that_cannot_hand_over_is_left_stopped_when_asked() {
+    let dir = Dir::new("left", None);
+    let older = older(dir.socket());
+    let out = dir.dino(&["restart", "--or-stop"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.starts_with("Stopped dino's background service") && said.contains("unknown variant"), "{said}");
+    assert_eq!(older.join().unwrap(), ["handover", "shutdown"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(UnixStream::connect(dir.socket()).is_err(), "dinod was started");
+    // And one that isn't running stays so.
+    assert!(String::from_utf8_lossy(&dir.dino(&["restart", "--or-stop"]).stdout).contains("isn't running"));
+    assert!(UnixStream::connect(dir.socket()).is_err(), "dinod was started");
+}
+
+/// A dinod that ends once asked, letting go of every connection as soon as it's made, is waited out:
+/// `dino restart` says how it went, not "Invalid argument" (macOS's answer to a timeout set on one).
+#[test]
+fn a_dinod_letting_go_of_every_connection_is_waited_out() {
+    let dir = Dir::new("lets-go", None);
+    let (listener, socket) = (UnixListener::bind(dir.socket()).unwrap(), dir.socket());
+    let ending = std::thread::spawn(move || {
+        drop(ipc::read_frame(&mut listener.accept().unwrap().0).unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut let_go = 0;
+        while Instant::now() < until {
+            let_go += listener.accept().is_ok() as u32;
+        }
+        let _ = std::fs::remove_file(&socket);
+        let_go
+    });
+    let out = dir.dino(&["restart", "--or-stop"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("couldn't take the running sessions over"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ending.join().unwrap() > 0);
+}
+
+/// A dinod that neither answers nor lets go isn't waited for without end: what an update runs
+/// after `dino restart` (the app opening again) still comes.
+#[test]
+fn a_dinod_that_never_answers_is_not_waited_for_without_end() {
+    let dir = Dir::new("stuck", None);
+    let listener = UnixListener::bind(dir.socket()).unwrap();
+    let stuck = std::thread::spawn(move || {
+        let (held, _) = listener.accept().unwrap();
+        std::thread::sleep(Duration::from_secs(40));
+        drop(held);
+    });
+    let since = Instant::now();
+    let out = dir.dino(&["restart"]);
+    assert!(!out.status.success() && since.elapsed() < Duration::from_secs(35), "{:?} after {:?}", out.status, since.elapsed());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("didn't answer"), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_file(dir.socket());
+    drop(stuck);
 }
 
 /// Only what dinod hands over stays open in the dino it becomes: what a library had opened
@@ -256,12 +366,14 @@ fn no_more_files_are_open_after_each_time_dinod_becomes_another_dino() {
     let dir = Dir::new("files", Some("open"));
     let id = dir.shell();
     let (shell, dinod) = dir.pids(&id, "before");
-    // Its count once it has settled after becoming this dino, the lowest of a few looks (a
-    // connection, a look at a repository come and go).
+    // Its count once it has settled after becoming this dino, the middle one of a few looks (a
+    // connection, a look at a repository come and go, and its own connections come a moment later).
     let settled = |n: &str| {
         assert!(dir.restart().contains("kept running"));
         assert_eq!(dir.pids(&id, n), (shell, dinod));
-        (0..20).map(|_| (std::thread::sleep(Duration::from_millis(100)), open_files(dinod)).1).min().unwrap()
+        let mut looks: Vec<usize> = (0..20).map(|_| (std::thread::sleep(Duration::from_millis(100)), open_files(dinod)).1).collect();
+        looks.sort_unstable();
+        looks[looks.len() / 2]
     };
     let first = settled("first");
     let later = [settled("second"), settled("third"), settled("fourth")];
@@ -299,4 +411,61 @@ fn a_stop_asked_while_dinod_becomes_another_dino_stops_it_for_good() {
     }
     std::thread::sleep(Duration::from_millis(500));
     assert!(UnixStream::connect(dir.socket()).is_err(), "dinod was started again after dino stop");
+}
+
+/// Under launchd dinod is kept by the app's executable, which an update replaces too. Only one
+/// kept by an executable that says it can become the new one hands its sessions over, and it
+/// tells that executable to once dinod itself is the new dino.
+#[test]
+fn what_keeps_dinod_is_told_to_become_the_new_app_once_dinod_is_the_new_dino() {
+    let keeps = r#"trap 'echo told > "$TOLD"' USR2; "$DINO" daemon > /dev/null 2>&1 & while kill -0 $! 2> /dev/null; do wait; done"#;
+    // As launchd starts it: with the launch agent's name (none is registered under this one).
+    let kept = |dir: &Dir, becomes: bool| {
+        let mut host = dir.command("/bin/sh", &["-c", keeps]);
+        host.env("DINO", env!("CARGO_BIN_EXE_dino")).env("TOLD", dir.0.join("told")).env(dino_core::LAUNCHD_ENV, "dev.dino.test.restart");
+        if becomes {
+            host.env("DINO_HOST_BECOMES", "1");
+        }
+        let host = host.spawn().unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while UnixStream::connect(dir.socket()).is_err() {
+            assert!(Instant::now() < until, "dinod didn't start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        host
+    };
+    let version = |dir: &Dir| {
+        let Response::Version { handover, took_over, launchd, .. } = dir.ask(&Request::Version) else { panic!("no version") };
+        assert_eq!(launchd.as_deref(), Some("dev.dino.test.restart"));
+        (handover, took_over)
+    };
+
+    // Kept by something that can't: an app has to stop it to update it.
+    let plain = Dir::new("plain-host", None);
+    let mut host = kept(&plain, false);
+    assert_eq!(version(&plain), (None, false));
+    drop(plain);
+    host.wait().unwrap();
+
+    let dir = Dir::new("host", None);
+    let told = dir.0.join("told");
+    let mut host = kept(&dir, true);
+    let format: u32 = String::from_utf8_lossy(&dir.dino(&["handover-format"]).stdout).trim().parse().unwrap();
+    assert_eq!(version(&dir), (Some(format), false));
+    let id = dir.shell();
+    let (shell, _) = dir.pids(&id, "before");
+
+    assert!(dir.restart().contains("kept running"));
+    let until = Instant::now() + Duration::from_secs(10);
+    while !told.exists() {
+        assert!(Instant::now() < until, "what keeps dinod wasn't told");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // It can again, as the dino it became: what keeps it said so to the one before.
+    assert_eq!(version(&dir), (Some(format), true));
+    // The shell it types into doesn't know of any of it.
+    assert_eq!(dir.pids(&id, "after").0, shell);
+
+    drop(dir);
+    host.wait().unwrap();
 }

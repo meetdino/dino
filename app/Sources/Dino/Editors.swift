@@ -58,6 +58,7 @@ struct ExternalEditor: Identifiable, Equatable {
 
     /// Open a file, at `line` where the editor can be told one.
     func open(_ path: String, line: Int?) {
+        guard Folders.here else { return NSSound.beep() }
         let file = URL(fileURLWithPath: path)
         if let line {
             let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
@@ -82,6 +83,7 @@ struct ExternalEditor: Identifiable, Equatable {
 
     /// Open a folder: a window on it for an editor, a shell there for a terminal.
     func openFolder(_ folder: String) {
+        guard Folders.here else { return NSSound.beep() }
         let url = URL(fileURLWithPath: folder, isDirectory: true)
         if bundleID == Self.finder {
             NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -105,8 +107,9 @@ struct ExternalEditor: Identifiable, Equatable {
 }
 
 /// The apps in `ExternalEditor.known` that are installed, looked up by bundle id wherever they live.
+/// None while connected to another Mac: its files aren't this Mac's to open.
 func installedEditors() -> [ExternalEditor] {
-    ExternalEditor.known.filter { $0.appURL != nil }
+    Folders.here ? ExternalEditor.known.filter { $0.appURL != nil } : []
 }
 
 /// Session → Open In: the session's folder in another app.

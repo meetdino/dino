@@ -34,6 +34,7 @@ pub mod transcript;
 pub mod triggers;
 pub mod trust;
 pub mod usage;
+pub mod whatsapp;
 pub mod worktree;
 
 /// A coding agent (or plain program) dino knows how to launch.
@@ -277,13 +278,16 @@ pub fn launchd_record() -> PathBuf {
 }
 
 /// `~/.config/dino`, or `$DINO_HOME` (a second, isolated dino: tests, development).
+/// Left when dinod stops because it was asked to (`dino stop`, quitting with Stop, an update, a
+/// signal) and removed when one starts: a client that loses dinod with no mark lost it to a crash,
+/// and may start it again.
+pub fn stopped_mark() -> PathBuf {
+    config_dir().join("dinod.stopped")
+}
+
 pub fn config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("DINO_HOME") {
         return PathBuf::from(dir);
-    }
-    // Tests never write the user's own dino: a session's files there belong to a running dinod.
-    if cfg!(test) {
-        return std::env::temp_dir().join(format!("dino-core-test-{}", std::process::id()));
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     // `$XDG_CONFIG_HOME/dino` on Linux when it's set; ~/.config/dino is its default anyway.
@@ -320,6 +324,8 @@ pub fn load_keys() -> std::collections::HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
+    include!("../../../scripts/test_home.rs");
+
     use super::*;
 
     /// With no file descriptor left (dinod at its limit, say), ids still come from the OS's random

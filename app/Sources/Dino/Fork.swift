@@ -54,7 +54,6 @@ extension DinoModel {
         }.value
         forking = nil
         guard let new else { return }
-        if !tabs.contains(new), let at = tabs.firstIndex(of: id) { tabs.insert(new, at: at + 1) }
         select(new)
     }
 }
@@ -81,7 +80,7 @@ struct ForkSheet: View {
             Label("Fork “\(session.display)”", systemImage: "arrow.triangle.branch")
                 .font(.title2.weight(.semibold))
                 .lineLimit(1)
-            Text("Starts a new session with a copy of this conversation, made by \(agentName), with the same model and mode. The original session doesn't change.\(session.agent.hasPrefix("claude") ? " Permissions you allowed only for this session don't carry over." : "")")
+            Text("A copy of this conversation. The original doesn't change.\(session.agent.hasPrefix("claude") ? " Permissions you allowed only for this session don't carry over." : "")")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             LabeledContent("Name") {

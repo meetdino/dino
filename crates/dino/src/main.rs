@@ -15,6 +15,7 @@ mod stats;
 #[cfg(target_os = "linux")]
 mod systemd;
 mod tui;
+mod whatsapp;
 
 use std::time::Instant;
 
@@ -57,7 +58,10 @@ const USAGE: &str = "Sessions
   dino ls [--usage] [--json]        list sessions, the ones that need you first
   dino status [--tmux]              sum up agents in a line; --tmux for tmux's status bar
   dino new [--worktree] [--stay] <agent> [--on <provider> <model>] [args...]
-                                    start a session in the background and print its id
+                                    start a session in the background and print its id; `claude -p
+                                    --resume <id> \"…\"` on a conversation a session has open is given
+                                    to that session, only the prompt, and prints its id (piped, says
+                                    so on stderr)
   dino attach | resume | kill <id>  open a session here, resume an ended one, or close one into
                                     Archived, where the app and dino-tui bring it back
   dino tui [args...]                open dino-tui, dino's terminal UI, here (installed first if missing)
@@ -91,6 +95,8 @@ Setup
   dino ai suggest|agent -- <request> | search [--json|--pick]
                                     the shell's AI line and history search
   dino mcp [--read-only]            serve dino's sessions to agents over MCP (stdio)
+  dino whatsapp [status]|on|off|link|allow <number>|disallow <number>|allowed|unlink|run
+                                    check on and message your agents from WhatsApp
   dino ping | stop | restart | daemon | --version
 
 Every command accepts `-h` or `--help` for its usage.";
@@ -137,7 +143,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ("mcp", "dino mcp [--read-only]"),
     ("ping", "dino ping"),
     ("stop", "dino stop"),
-    ("restart", "dino restart"),
+    ("restart", "dino restart [--or-stop]"),
     ("daemon", "dino daemon"),
     ("version", "dino version"),
 ];
@@ -156,6 +162,7 @@ fn detailed_command_help(command: &str) -> Option<&'static str> {
         "ai" => Some(ai::USAGE),
         "search" => Some(search::USAGE),
         "build-cache" => Some(BUILD_CACHE_USAGE),
+        "whatsapp" => Some(whatsapp::USAGE),
         _ => None,
     }
 }
@@ -245,6 +252,7 @@ fn dino() -> anyhow::Result<()> {
         Some("tui") => return tui::run(&cli[1..]),
         Some("status") => return cmd_status(cli.iter().any(|a| a == "--tmux")),
         Some("mcp") => return mcp::serve(cli.iter().any(|a| a == "--read-only")),
+        Some("whatsapp") => return whatsapp::run(&cli[1..]),
         // Wired in by dinod around the user's own statusline (see `dino_core::statusline`).
         Some("statusline") => std::process::exit(dino_core::statusline::run(cli.get(1..).unwrap_or_default())),
         Some("--version" | "-V" | "version") => {
@@ -296,11 +304,37 @@ fn dino() -> anyhow::Result<()> {
                 [on, provider, model, args @ ..] if on == "--on" => (Some(ProviderRoute { provider: provider.clone(), model: model.clone(), format: None, name: String::new() }), args.to_vec()),
                 args => (None, args.to_vec()),
             };
-            let req =
-                Request::New { launcher: agent.clone(), args, cwd, cols, rows, worktree, controls: Default::default(), host: None, prompt: None, by: None, route, reveal: false, tmux: None, stay };
-            let id = created(client::request(&req)?)?;
+            let req = Request::New {
+                launcher: agent.clone(),
+                args,
+                cwd,
+                cols,
+                rows,
+                worktree,
+                controls: Default::default(),
+                host: None,
+                prompt: None,
+                by: None,
+                run_in: client::session(),
+                route,
+                reveal: false,
+                tmux: None,
+                stay,
+                chosen: false,
+            };
+            let made = client::request(&req)?;
+            let given = matches!(made, Response::Created { given: true, .. });
+            let id = created(made)?;
             // Piped, only the id, for `id=$(dino new claude)`.
-            if out::tty() {
+            if given {
+                let there = format!("to session {id}, which has that conversation open");
+                if out::tty() {
+                    println!("Given {there}. `dino attach {id}` opens it here.");
+                } else {
+                    eprintln!("given {there}");
+                    println!("{id}");
+                }
+            } else if out::tty() {
                 // Its agent was at its limit: another one started (Settings → Agents).
                 if let Ok(Response::State { sessions, .. }) = client::request(&Request::State)
                     && let Some(s) = sessions.iter().find(|s| s.id == id)
@@ -362,10 +396,12 @@ fn dino() -> anyhow::Result<()> {
         // What an update runs once the new dino is in place (the app, `dino`'s own update).
         Some("restart") => {
             // Said piped too: how it went is what the command is asked for.
-            let said = match client::restart()? {
+            let said = match client::restart(cli.iter().any(|a| a == "--or-stop"))? {
                 client::Restarted::Started => "Started dino's background service.".to_string(),
                 client::Restarted::Kept => "dino's background service is this dino now. Your sessions kept running.".to_string(),
                 client::Restarted::Resumed(why) => format!("Restarted dino's background service: your sessions resume. They couldn't be kept running: {}.", printable(&why)),
+                client::Restarted::Left(None) => "dino's background service isn't running.".to_string(),
+                client::Restarted::Left(Some(why)) => format!("Stopped dino's background service: it couldn't become this dino ({}). Your sessions resume when it starts.", printable(&why)),
                 client::Restarted::Stopped => "dino's background service was asked to stop meanwhile, and stops. It starts as this dino the next time you open dino or run a dino command.".to_string(),
             };
             println!("{said}");
@@ -483,13 +519,15 @@ fn cmd_open(folder: &str, rest: &[String]) -> anyhow::Result<()> {
         host: None,
         prompt: None,
         by: None,
+        run_in: client::session(),
         route: None,
         reveal: true,
         tmux: None,
         stay: false,
+        chosen: false,
     };
     let id = match client::request(&req)? {
-        Response::Created { id } => id,
+        Response::Created { id, .. } => id,
         Response::Error { message } => return Err(hinted(message)),
         _ => return Err(unexpected()),
     };
@@ -509,7 +547,7 @@ fn say(what: &str) {
 /// dinod's answer to a command that makes something: its id.
 fn created(resp: Response) -> anyhow::Result<String> {
     match resp {
-        Response::Created { id } => Ok(id),
+        Response::Created { id, .. } => Ok(id),
         Response::Error { message } => Err(hinted(message)),
         _ => Err(unexpected()),
     }
@@ -707,7 +745,7 @@ fn cmd_ls(args: &[String]) -> anyhow::Result<()> {
                 serde_json::json!({
                     "id": s.id,
                     "name": name(s),
-                    "agent": s.inside.as_ref().map_or(&s.agent_id, |f| &f.agent),
+                    "agent": s.agent(),
                     "status": SessionStatus::of(s).key(),
                     "needs": status::needs(s),
                     "folder": s.shell_cwd.as_deref().unwrap_or(&s.cwd),
@@ -755,7 +793,7 @@ fn ls_table(sessions: &[SessionInfo], usage: bool) -> (Vec<Column>, Vec<Vec<Cell
         .iter()
         .map(|s| {
             let st = SessionStatus::of(s);
-            let agent = printable(s.inside.as_ref().map_or(&s.agent_id, |f| &f.agent));
+            let agent = printable(s.agent());
             let when = last_active(s).map_or_else(|| Cell::new("-").raw(""), |t| Cell::new(out::ago(out::now().saturating_sub(t))).raw(out::iso(t)));
             let mut row = vec![
                 Cell::new(printable(&s.id)),
@@ -842,7 +880,7 @@ fn cmd_power(action: &str) -> anyhow::Result<()> {
 
 /// A session as the staying-awake line names it: "Claude Code: Fix the build", a shell by its name.
 fn awake_session_name(s: &SessionInfo) -> String {
-    let agent = s.inside.as_ref().map_or(s.agent_id.as_str(), |f| f.agent.as_str());
+    let agent = s.agent();
     if agent == "shell" { name(s) } else { format!("{}: {}", agent_name(agent), name(s)) }
 }
 
@@ -877,7 +915,7 @@ fn cmd_build_cache(args: &[String]) -> anyhow::Result<()> {
         }
         ["install"] => {
             let id = match client::request(&Request::BuildCacheInstall)? {
-                Response::Created { id } => id,
+                Response::Created { id, .. } => id,
                 Response::Error { message } => return Err(hinted(message)),
                 _ => return Err(unexpected()),
             };
@@ -1800,13 +1838,11 @@ fn cmd_continue(prefix: &str) -> anyhow::Result<()> {
     }
     let index = continue_target(&sessions, prefix).map_err(anyhow::Error::msg)?;
     let session = sessions.remove(index);
-    let title = printable(&session.title);
-    if session.pid.is_some() {
-        eprintln!("Moving “{title}” into dino once its current turn finishes…");
-    }
+    let (title, running) = (printable(&session.title), session.pid.is_some());
     let id = created(client::request(&Request::Adopt { session, cwd: None })?)?;
     if out::tty() {
-        println!("Continuing “{title}” as session {id}. `dino attach {id}` opens it here.");
+        let then = if running { ", once its turn there is over" } else { "" };
+        println!("Continuing “{title}” as session {id}{then}. `dino attach {id}` opens it here.");
     } else {
         println!("{id}");
     }
@@ -1815,6 +1851,8 @@ fn cmd_continue(prefix: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    include!("../../../scripts/test_home.rs");
+
     use super::*;
 
     fn found_session(id: &str, agent: &str, title: &str, cwd: &str) -> dino_core::found::FoundSession {

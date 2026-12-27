@@ -1122,6 +1122,19 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// dino's own SQLite is as careful with stats.db as macOS's: what a checkpoint writes reaches the
+    /// disk (`F_FULLFSYNC`), which only Apple's build does unasked. Set on each connection, so a
+    /// store opened again has it too.
+    #[test]
+    fn stats_db_survives_a_power_cut_as_with_apples_sqlite() {
+        let (s, dir) = store();
+        let on = |s: &Store| s.db().query_row("PRAGMA checkpoint_fullfsync", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(on(&s), 1);
+        drop(s);
+        assert_eq!(on(&Store::open_at(&dir.join("stats.db")).unwrap()), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A stats.db from before answer ids: the columns are added, Claude's answers read before get
     /// theirs from their key, and subagents' records are read again to say they were subagents'.
     /// A call the proxy carried then gets the id of the answer with the same counts near it, and
