@@ -44,7 +44,8 @@ impl Dir {
             .env("HISTFILE", "/dev/null")
             .env("DINO_HOME", self.0.join("dino"))
             .env("PATH", "/usr/bin:/bin")
-            .env("SHELL", "/bin/sh")
+            // One with a line editor, to type at: macOS's sh is bash, Linux's is often dash, which has none.
+            .env("SHELL", if cfg!(target_os = "macos") { "/bin/sh" } else { "/bin/bash" })
             .env("TERM", "xterm-256color")
             // Neither the internet nor this Mac's Ollama: whether dinod's connections to those are
             // up yet was one open file more or less.

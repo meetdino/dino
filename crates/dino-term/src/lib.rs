@@ -478,19 +478,39 @@ impl PtyTransport {
         }
         Some(t.c_lflag)
     }
-    /// How much of what was typed the program hasn't read yet. Only macOS says, of a pty's own side.
+    /// Ask `ask` of the side that knows what was typed and not read yet: on macOS that's ours, on
+    /// Linux the program's, opened for this and closed again (left open, the program's end would
+    /// never be seen).
+    fn input<T>(&self, ask: impl FnOnce(std::os::fd::RawFd) -> T) -> Option<T> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            // SAFETY: as in `lflag`; what it opens is owned here. Not to become dinod's own terminal.
+            let theirs = unsafe {
+                let fd = libc::ioctl(self.fd?, libc::TIOCGPTPEER, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+                (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))?
+            };
+            // What was just written may be on its way there still: with nothing there yet, a poll waits
+            // for it, so none unread is none. (With some there, how much may be behind a moment.)
+            let mut p = libc::pollfd { fd: theirs.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one pollfd of ours.
+            unsafe { libc::poll(&mut p, 1, 0) };
+            Some(ask(theirs.as_raw_fd()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.fd.map(ask)
+    }
+    /// How much of what was typed the program hasn't read yet.
     fn unread(&self) -> usize {
         let mut n: libc::c_int = 0;
-        // SAFETY: as in `lflag`; FIONREAD writes one int.
-        let asked = cfg!(target_os = "macos") && self.fd.is_some_and(|fd| unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } == 0);
-        if asked { n.max(0) as usize } else { 0 }
+        // SAFETY: a terminal `input` has open; FIONREAD writes one int.
+        let asked = self.input(|fd| unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } == 0);
+        if asked == Some(true) { n.max(0) as usize } else { 0 }
     }
     /// Throw that away.
     fn drop_unread(&self) {
-        if let Some(fd) = self.fd {
-            // SAFETY: as in `lflag`.
-            unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
-        }
+        // SAFETY: as in `unread`.
+        self.input(|fd| unsafe { libc::tcflush(fd, libc::TCIFLUSH) });
     }
     /// Whether the program reads a password (see [`Shared::password`]).
     fn password(&self) -> Option<bool> {
@@ -947,7 +967,7 @@ impl Pane {
         self.shared.transport.get().and_then(|t| t.lflag()).is_some_and(|l| l & libc::ICANON == 0)
     }
 
-    /// How much of what was typed the program hasn't read yet, as far as the system says.
+    /// How much of what was typed the program hasn't read yet.
     pub fn unread(&self) -> usize {
         self.shared.transport.get().map_or(0, |t| t.unread())
     }
@@ -1645,6 +1665,28 @@ mod tests {
             assert!(since.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// That something typed isn't read is known the moment it's written; it can be thrown away before
+    /// something else reads it, and asking leaves the program's end to be seen.
+    #[test]
+    fn whats_typed_and_not_read_is_known_and_can_be_thrown_away() {
+        let pane = shell("stty raw -echo; printf ready; sleep 3; head -c 3; exit 0");
+        wait_for("it ready", || pane.text(0).contains("ready"));
+        for _ in 0..5 {
+            pane.write(b"0123456789".to_vec());
+            assert!(pane.unread() > 0);
+            pane.write(b"0123456789".to_vec());
+            wait_for("all of it", || pane.unread() == 20);
+            pane.drop_unread();
+            assert_eq!(pane.unread(), 0);
+        }
+        pane.write(b"abc".to_vec());
+        wait_for("it read", || pane.text(0).contains("readyabc"));
+        wait_for("its end", || {
+            pane.unread();
+            pane.is_exited()
+        });
     }
 
     #[test]
