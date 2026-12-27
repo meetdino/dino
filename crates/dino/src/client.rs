@@ -95,7 +95,8 @@ pub fn restart(or_stop: bool) -> io::Result<Restarted> {
     ipc::write_json(&mut asked, &Request::Handover { exe: Some(exe) })?;
     // It only answers when it can't; becoming this dino closes its end. One that does neither is
     // stuck, and isn't waited for: what runs this goes on (the app opens again).
-    asked.set_read_timeout(Some(BECOMES_WITHIN))?;
+    // (macOS refuses a timeout on a connection already let go: reading that one says so at once.)
+    let _ = asked.set_read_timeout(Some(BECOMES_WITHIN));
     let answer = ipc::read_frame(&mut asked);
     if answer.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)) {
         return Err(io::Error::other(format!("dino's background service didn't answer in {} s when asked to become this dino; it was left as it is", BECOMES_WITHIN.as_secs())));
@@ -128,7 +129,7 @@ pub fn restart(or_stop: bool) -> io::Result<Restarted> {
             connect()?;
             return Ok(Restarted::Resumed(why));
         };
-        s.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
         if ipc::write_json(&mut s, &Request::Version).is_ok() && ipc::read_frame(&mut s).is_ok() {
             return Ok(Restarted::Kept);
         }

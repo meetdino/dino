@@ -316,6 +316,29 @@ fn a_dinod_that_cannot_hand_over_is_left_stopped_when_asked() {
     assert!(UnixStream::connect(dir.socket()).is_err(), "dinod was started");
 }
 
+/// A dinod that ends once asked, letting go of every connection as soon as it's made, is waited out:
+/// `dino restart` says how it went, not "Invalid argument" (macOS's answer to a timeout set on one).
+#[test]
+fn a_dinod_letting_go_of_every_connection_is_waited_out() {
+    let dir = Dir::new("lets-go", None);
+    let (listener, socket) = (UnixListener::bind(dir.socket()).unwrap(), dir.socket());
+    let ending = std::thread::spawn(move || {
+        drop(ipc::read_frame(&mut listener.accept().unwrap().0).unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut let_go = 0;
+        while Instant::now() < until {
+            let_go += listener.accept().is_ok() as u32;
+        }
+        let _ = std::fs::remove_file(&socket);
+        let_go
+    });
+    let out = dir.dino(&["restart", "--or-stop"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("couldn't take the running sessions over"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ending.join().unwrap() > 0);
+}
+
 /// A dinod that neither answers nor lets go isn't waited for without end: what an update runs
 /// after `dino restart` (the app opening again) still comes.
 #[test]
