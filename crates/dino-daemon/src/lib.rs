@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use dino_core::agent::{Says, StatusSource, agent};
 use dino_core::controls::{self, Controls, Knobs};
 use dino_core::found::{self, FoundSession, Source};
-use dino_core::ipc::{self, LauncherInfo, QuotaInfo, Request, Response, SessionInfo, WindowInfo};
+use dino_core::ipc::{self, LauncherInfo, QuotaInfo, Request, Response, SessionInfo};
 use dino_core::models::Catalog;
 use dino_core::providers::{Format, ProviderRoute, pick_format, route_path};
 use dino_core::said::Said;
@@ -3343,14 +3343,10 @@ fn state(d: &Daemon) -> Response {
             }
         })
         .collect();
+    claude_accounts::forget_another(d);
     let quotas = ["anthropic", "chatgpt"]
         .iter()
-        .filter_map(|p| {
-            d.proxy
-                .stats
-                .quota(p)
-                .map(|q| QuotaInfo { provider: p.to_string(), windows: q.windows.into_iter().map(|(name, w)| WindowInfo { name, utilization: w.utilization, resets_at: w.resets_at }).collect() })
-        })
+        .filter_map(|p| d.proxy.stats.quota(p).map(|q| QuotaInfo { provider: p.to_string(), windows: q.windows.into_iter().map(accounts::window).collect() }))
         .collect();
     let limits = fallbacks::limits(d);
     let leftovers = d.leftovers.lock().unwrap().iter().map(|(l, _)| l.clone()).collect();
@@ -7855,7 +7851,7 @@ while (1) {
         let d = test_daemon(vec![sh("claude")]);
         let claude = d.launcher("claude").unwrap();
         let now = now_secs();
-        let full = |resets: u64| Quota { windows: vec![("7d".into(), Window { utilization: 1.0, resets_at: Some(resets), status: None })] };
+        let full = |resets: u64| Quota { windows: vec![("7d".into(), Window { utilization: 1.0, resets_at: Some(resets), status: None, seen_at: None })] };
         let at = |routed: bool| schedule::at_limit_routed(&d, &claude, || routed);
         let quotas = |key: &str, q: Quota| d.proxy.stats.quotas.lock().unwrap().insert(key.into(), q);
 
@@ -7882,7 +7878,7 @@ while (1) {
         assert!(fallbacks::limits(&d).is_empty(), "nor do new sessions start with another agent");
         // Room left on account 2's own windows: the same.
         let key = dino_proxy::accounts::key(two);
-        quotas(&key, Quota { windows: vec![("5h".into(), Window { utilization: 0.3, resets_at: Some(now + 600), status: None })] });
+        quotas(&key, Quota { windows: vec![("5h".into(), Window { utilization: 0.3, resets_at: Some(now + 600), status: None, seen_at: None })] });
         assert_eq!(at(true), None);
 
         // Account 2's window used up too, back sooner than its own: skipped until then.

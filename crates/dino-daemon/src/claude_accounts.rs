@@ -221,6 +221,7 @@ fn forget_orgs() {
 
 pub(crate) fn info(d: &Daemon) -> ClaudeAccountsInfo {
     own_soon();
+    forget_another(d);
     let have = accounts();
     let tokens: Vec<&str> = have.iter().map(|(_, t)| t.as_str()).collect();
     let (own, others) = d.proxy.claude_accounts(&tokens);
@@ -448,6 +449,19 @@ fn own_soon() {
     }
 }
 
+/// Claude Code signed in as someone else, by what `claude auth status` just said: what its calls
+/// said before is of another account. Said a while ago, it may be what's old: asked again first.
+pub(crate) fn forget_another(d: &Daemon) {
+    let Some(org) = own().and_then(|o| o.org) else { return };
+    if d.proxy.stats.org("anthropic").is_some_and(|heard| heard != org) {
+        if OWN.lock().unwrap().as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60)) {
+            d.proxy.stats.forget_own();
+        } else {
+            own_soon();
+        }
+    }
+}
+
 /// Ask `claude auth status` again, on a thread of its own; once at a time.
 fn refresh_own() {
     // Tests say who account 1 is (`own_seen`), never a late answer of Claude Code's.
@@ -618,6 +632,42 @@ mod tests {
         }
         let _ = std::fs::remove_file(names_file());
         *NAMES.lock().unwrap() = None;
+        *OWN.lock().unwrap() = None;
+    }
+
+    /// Two seats of one team have the same organization and limits of their own: two lines, each with
+    /// its own use, and Claude Code isn't at its limit while one has room. Claude Code signed in to
+    /// another organization: nothing of the seat before it is said of the new account.
+    #[test]
+    fn two_seats_of_one_team_are_two_accounts() {
+        let _one = crate::tests::claude_accounts_lock();
+        let d = crate::tests::shell_daemon_for_accounts();
+        let seat = "sk-ant-oat01-SEATSEATSEATSEATSEATSEATSEATSEATSEATSEATSEATSEAT";
+        let signed_in = |org: &str| own_seen(Some(OwnLogin { org: Some(org.into()), ..Default::default() }));
+        signed_in("org-team");
+        serve(&d, "add", Some(seat.into()), None, vec![]).unwrap();
+        remember_org(seat, "org-team");
+        let back = crate::now_secs() + 7200;
+        let set = |key: &str, used: f32| {
+            let windows = serde_json::json!({ "windows": [["7d", { "utilization": used, "resets_at": back, "status": null }]] });
+            d.proxy.stats.quotas.lock().unwrap().insert(key.into(), serde_json::from_value(windows).unwrap());
+        };
+        let claude = dino_core::ipc::LauncherInfo { agent_id: "claude".into(), ..d.launcher("shell").unwrap() };
+        let at_limit = || crate::schedule::at_limit_routed(&d, &claude, || true).is_some();
+        let lines = |l: Vec<ClaudeAccountInfo>| l.iter().map(|a| (a.number, a.answering, a.spent, a.windows.first().map(|w| w.utilization))).collect::<Vec<_>>();
+        set("anthropic", 0.1);
+        set(&dino_proxy::accounts::key(seat), 1.0);
+        let both = [(1, true, false, Some(0.1)), (2, false, true, Some(1.0))];
+        assert_eq!((lines(info(&d).accounts), lines(now(&d).unwrap())), (both.to_vec(), both.to_vec()));
+        assert!(!at_limit());
+        set("anthropic", 1.0);
+        assert!(at_limit(), "both used up");
+
+        d.proxy.stats.orgs.lock().unwrap().insert("anthropic".into(), "org-team".into());
+        assert_eq!(lines(info(&d).accounts)[0], (1, true, true, Some(1.0)), "still the same account");
+        signed_in("org-other");
+        assert_eq!(lines(info(&d).accounts), [(1, true, false, None), (2, false, true, Some(1.0))]);
+        serve(&d, "remove", None, Some(2), vec![]).unwrap();
         *OWN.lock().unwrap() = None;
     }
 

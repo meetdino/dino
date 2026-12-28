@@ -621,7 +621,7 @@ pub(crate) fn at_limit_routed(d: &Daemon, l: &LauncherInfo, routed: impl FnOnce(
     };
     let q = d.proxy.stats.quota(provider)?;
     let now = now_secs();
-    let (name, w) = q.windows.iter().find(|(_, w)| w.utilization >= 1.0 && w.resets_at.is_none_or(|r| r > now))?;
+    let (name, w) = q.windows.iter().find(|(name, w)| dino_proxy::accounts::of_account(name) && w.utilization >= 1.0 && w.resets_at.is_none_or(|r| r > now))?;
     let until = w.resets_at.map(|r| format!(" until {}", clock(r))).unwrap_or_default();
     Some(format!("{} is at its {name} limit{until}", l.label))
 }

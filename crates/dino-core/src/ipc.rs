@@ -1861,7 +1861,8 @@ pub struct AccountInfo {
     /// account from an older dinod.
     #[serde(default)]
     pub chosen: bool,
-    /// Found at its subscription limit, and not tried again yet.
+    /// Found at its subscription limit, and not tried again yet; or one of its windows was used up
+    /// when last heard from, and hasn't reset (it can be `answering` still, until it refuses a call).
     pub spent: bool,
     /// Found turned off by its organization (Anthropic refuses every call it signs), and not tried
     /// again yet: `spent` too, but nothing resets it.
@@ -1874,7 +1875,7 @@ pub struct AccountInfo {
     #[serde(default)]
     pub retry_at: Option<u64>,
     /// Its usage windows ("5h", "7d") as Anthropic last reported them on a call it signed; empty
-    /// until it signed one.
+    /// until it signed one. One whose reset has passed says nothing of now (see `AccountInfo::week`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<WindowInfo>,
     /// What it's called: the name the user gave it, else for account 1 the email Claude Code is
@@ -1906,6 +1907,17 @@ impl AccountInfo {
     pub fn label(&self) -> String {
         account_label(self.number, self.name.as_deref())
     }
+
+    /// The longest of its windows, its week as a rule: the one still running at `now` (unix
+    /// seconds), whose use holds (`true`); else the last one it had, over since, which says only
+    /// when it reset. `None`: nothing is known of its use. The app's `ClaudeAccountInfo.week` is
+    /// the same.
+    pub fn week(&self, now: u64) -> Option<(&WindowInfo, bool)> {
+        let own = || self.windows.iter().filter_map(|w| Some((w, w.hours()?)));
+        let holds = |w: &WindowInfo| w.resets_at.is_none_or(|r| r > now);
+        let running = own().filter(|(w, _)| holds(w)).max_by_key(|(_, h)| *h);
+        running.map(|(w, _)| (w, true)).or_else(|| own().max_by_key(|(_, h)| *h).map(|(w, _)| (w, false)))
+    }
 }
 
 /// A Claude account as dino says it: `name`, or "Account <n>" without one.
@@ -1924,6 +1936,18 @@ pub struct WindowInfo {
     pub name: String,
     pub utilization: f32,
     pub resets_at: Option<u64>,
+    /// When its use was reported (unix seconds), once that's over an hour ago: it may be more by
+    /// now, the account used elsewhere. `None` also from an older dinod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<u64>,
+}
+
+impl WindowInfo {
+    /// How long it is: "5h", "7d". `None` for a window of some models alone ("7d_oi").
+    pub fn hours(&self) -> Option<u64> {
+        let days = self.name.strip_suffix('d').and_then(|n| n.parse::<u64>().ok()).map(|n| n * 24);
+        days.or_else(|| self.name.strip_suffix('h')?.parse().ok())
+    }
 }
 
 /// A provider's model and what dino makes of it for each agent, the one to run it in first.

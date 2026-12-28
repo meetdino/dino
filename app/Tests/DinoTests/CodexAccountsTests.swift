@@ -20,26 +20,26 @@ final class CodexAccountsTests: XCTestCase {
         XCTAssertEqual(AccountsSection.about(work, .codex), "work@example.com · Account 2")
         let own = account(#"{"number":1,"answering":false,"spent":true,"resets_at":1790000000,"name":"me@example.com","email":"me@example.com"}"#)
         XCTAssertEqual(AccountsSection.about(own, .codex), "Codex's sign-in")
-        XCTAssertTrue(AccountsSection.status(own).hasPrefix("At its limit until"))
-        XCTAssertEqual(AccountsSection.status(work), "Answering now")
+        XCTAssertTrue(own.state.hasPrefix("At its limit until"))
+        XCTAssertEqual(work.state, "Chosen, answering now, use not known yet")
         // Claude's as before.
         let claude = try! JSONDecoder().decode(ClaudeAccountInfo.self, from: Data(#"{"number":3,"answering":false,"spent":false}"#.utf8))
         XCTAssertEqual(claude.short, "Claude account 3")
         // Signed out: said so, whatever else it was found.
         let out = account(#"{"number":3,"answering":false,"spent":false,"signed_out":true}"#)
         XCTAssertTrue(out.isSignedOut)
-        XCTAssertEqual(AccountsSection.status(out), "Signed out: sign in to it again")
+        XCTAssertEqual(out.state, "Signed out: sign in to it again")
         XCTAssertFalse(plain.isSignedOut, "from an older dinod, or signed in")
         // It answered with an error: said so, with what.
         let odd = account(#"{"number":2,"answering":false,"spent":false,"trouble":"ChatGPT answered 400: bad header"}"#)
-        XCTAssertEqual(AccountsSection.status(odd), "Didn't answer (ChatGPT answered 400: bad header)")
+        XCTAssertEqual(odd.state, "Didn't answer (ChatGPT answered 400: bad header)")
         // At one model's limit alone: which model and until when, not "didn't answer".
         let fable = account(#"{"number":2,"answering":false,"spent":false,"retry_at":1790000000,"resets_at":1790500000,"model_limit":"claude-fable-5-2"}"#)
         XCTAssertEqual(fable.modelLimit?.model, "fable-5-2")
         XCTAssertEqual(fable.modelLimit?.back, 1_790_000_000, "when dino asks it for that model again")
-        XCTAssertEqual(AccountsSection.status(fable), "Ready, but at fable-5-2's limit until \(Clock.short(1_790_000_000))")
+        XCTAssertEqual(fable.state, "At fable-5-2's limit until \(Clock.short(1_790_000_000)), use not known yet")
         let on = account(#"{"number":2,"answering":true,"spent":false,"model_limit":"claude-fable-5-2"}"#)
-        XCTAssertEqual(AccountsSection.status(on), "Answering now, but at fable-5-2's limit")
+        XCTAssertEqual(on.state, "Answering now, at fable-5-2's limit, use not known yet")
         XCTAssertEqual(AccountsKind.codex.title, "ChatGPT Accounts for Codex")
         XCTAssertEqual(AccountsKind.claude.title, "Claude Accounts")
     }

@@ -11,7 +11,8 @@ struct ClaudeAccountInfo: Codable, Equatable, Identifiable {
     /// 1. While it's at its limit, the accounts after it answer, then the ones before it. Nil from
     /// an older dinod, which has no choice.
     var chosen: Bool?
-    /// Found at its subscription limit, and not tried again yet.
+    /// Found at its subscription limit, and not tried again yet; or, from a dinod that says so, with
+    /// a window used up when last heard from.
     var spent: Bool
     /// Found turned off by its organization: Anthropic refuses its calls, and nothing resets it.
     /// Spent too. Nil from an older dinod.
@@ -67,11 +68,61 @@ struct ClaudeAccountInfo: Codable, Equatable, Identifiable {
     static var ownShort = "Claude account 1"
     /// Codex's own login the same way: "ChatGPT", as dinod calls it, is this.
     static var codexOwnShort = "ChatGPT account 1"
-    /// "5h 27% · 7d 98% used", as Anthropic last reported them; nil until a call did.
+    /// "5h 27% · 7d 98% used": every window whose last reading still holds, for a tooltip.
     var usage: String? {
         let w = (windows ?? []).filter { $0.isWindow && !$0.isPast }
         guard !w.isEmpty else { return nil }
         return w.map { "\($0.name) \(Int((Double($0.utilization) * 100).rounded()))%" }.joined(separator: " · ") + " used"
+    }
+
+    /// The longest of its windows, its week as a rule: the one still running, whose use holds; else
+    /// the last one it had, over since, which says only when it reset. Nil: nothing is known of its
+    /// use. As dinod's `AccountInfo::week`.
+    var week: (window: WindowInfo, holds: Bool)? {
+        let all = (windows ?? []).filter { $0.hours != nil }
+        let longest = { (w: [WindowInfo]) in w.max { ($0.hours ?? 0) < ($1.hours ?? 0) } }
+        return longest(all.filter { !$0.isPast }).map { ($0, true) } ?? longest(all).map { ($0, false) }
+    }
+
+    /// How much of its week it has used and when that resets, as last reported, or that dino doesn't
+    /// know: "91% of its week used as of 2d ago, resets Fri 14:00", "use not known since its week
+    /// reset 3d ago", "use not known yet". What's past by its age: a weekday could be last week's
+    /// or the next. `dino claude-token` says the same.
+    var use: String {
+        guard let (w, holds) = week else { return "use not known yet" }
+        if !holds { return "use not known since its \(w.span) reset" + (w.resets_at.map { " \(ago($0))" } ?? "") }
+        return "\(w.percent) of its \(w.span) used" + (w.as_of.map { " as of \(ago($0))" } ?? "") + (w.resets_at.map { ", resets \(Clock.short($0))" } ?? "")
+    }
+
+    /// The same for the sidebar's list, short: "91% of week, resets Fri 14:00", "use not known".
+    var briefUse: String {
+        guard let (w, holds) = week, holds else { return "use not known" }
+        return "\(w.atLeast) of \(w.span)" + (w.resets_at.map { ", resets \(Clock.short($0))" } ?? "")
+    }
+
+    /// What it's doing now, and what dino knows of its use: "Answering now, 27% of its week used,
+    /// resets Fri 14:00", "At its limit until 14:00", "Use not known yet".
+    var state: String {
+        var said: [String] = []
+        if chosenByYou { said.append("chosen") }
+        if answering { said.append("answering now") }
+        let again = retry_at.map { ", trying again at \(Clock.short($0))" } ?? ""
+        // What it can't do now, which says it all; or else how much of it is used.
+        if isSignedOut {
+            said.append("signed out: sign in to it again")
+        } else if let t = trouble {
+            said.append("didn't answer (\(t))\(again)")
+        } else if turned_off == true {
+            said.append("turned off\(again)")
+        } else if spent {
+            said.append(resets_at.map { "at its limit until \(Clock.short($0))" } ?? "at its limit\(again)")
+        } else {
+            // At the limit of one model alone, it still answers the others.
+            if let m = modelLimit { said.append("at \(m.model)'s limit" + (m.back.map { " until \(Clock.short($0))" } ?? "")) }
+            said.append(use)
+        }
+        let line = said.joined(separator: ", ")
+        return line.prefix(1).uppercased() + line.dropFirst()
     }
 }
 
@@ -260,21 +311,13 @@ struct AccountsSection: View {
                         Text(about).font(.callout).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
                     }
                 }
-                let s = status(a)
                 HStack(spacing: 5) {
-                    Circle().fill(s.color).frame(width: 7, height: 7)
-                    Text(s.text)
-                    if a.chosenByYou {
-                        Text("·")
-                        Text("Chosen")
-                    }
-                    if let u = a.usage {
-                        Text("·")
-                        Text(u).monospacedDigit()
-                    }
+                    Circle().fill(color(a)).frame(width: 7, height: 7)
+                    Text(a.state).monospacedDigit()
                 }
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .help(a.usage ?? "")
             }
             Spacer()
             Menu {
@@ -329,22 +372,8 @@ struct AccountsSection: View {
         }
     }
 
-    /// "Answering now", "Ready", "At its limit until 14:00".
-    private func status(_ a: ClaudeAccountInfo) -> (text: String, color: Color) {
-        (Self.status(a), a.answering ? .green : a.spent || a.isSignedOut || a.trouble != nil || a.model_limit != nil ? .orange : .secondary)
-    }
-
-    static func status(_ a: ClaudeAccountInfo) -> String {
-        if a.isSignedOut { return "Signed out: sign in to it again" }
-        if let t = a.trouble { return a.retry_at.map { "Didn't answer (\(t)), trying again at \(Clock.short($0))" } ?? "Didn't answer (\(t))" }
-        if let m = a.modelLimit {
-            return (a.answering ? "Answering now" : "Ready") + ", but at \(m.model)'s limit" + (m.back.map { " until \(Clock.short($0))" } ?? "")
-        }
-        if a.answering { return "Answering now" }
-        guard a.spent else { return "Ready" }
-        if let t = a.resets_at { return "At its limit until \(Clock.short(t))" }
-        if let t = a.retry_at { return "At its limit, trying again at \(Clock.short(t))" }
-        return "At its limit"
+    private func color(_ a: ClaudeAccountInfo) -> Color {
+        a.answering ? .green : a.spent || a.isSignedOut || a.trouble != nil || a.model_limit != nil ? .orange : .secondary
     }
 
     private func call(_ action: String, value: String? = nil, account: UInt32? = nil, order: [UInt32] = [], then: @escaping @MainActor (Result<ClaudeAccountsInfo, Error>) -> Void = { _ in }) {
@@ -529,7 +558,7 @@ private struct AddClaudeAccountSheet: View {
     private var done: some View {
         let n = addedNumber ?? 0
         return VStack(alignment: .leading, spacing: 14) {
-            outcome("checkmark.circle.fill", .green, "Account \(n) added", added?.usage.map { "Signed in · \($0)" } ?? "Signed in")
+            outcome("checkmark.circle.fill", .green, "Account \(n) added", added.flatMap { $0.week?.holds == true ? "Signed in · \($0.use)" : nil } ?? "Signed in")
             if let note = pasted == nil ? current?.error : nil {
                 Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
