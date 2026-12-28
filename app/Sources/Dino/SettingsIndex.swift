@@ -6,7 +6,7 @@ import SwiftUI
 enum SettingsPane: String, CaseIterable, Identifiable {
     case account
     case general, appearance, notifications, updates
-    case shell, ai, quick, tmux
+    case shell, ai, quick
     case agents, defaults, limits, claude
     case providers, models, keys
     case git, worktrees, repos, ssh
@@ -45,7 +45,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .shell: "Shell"
         case .ai: "AI in the Shell"
         case .quick: "Quick Terminal"
-        case .tmux: "tmux"
         case .agents: "Agents"
         case .defaults: "New Sessions"
         case .limits: "Limits & Fallbacks"
@@ -76,7 +75,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .shell: "terminal"
         case .ai: "sparkles"
         case .quick: "rectangle.topthird.inset.filled"
-        case .tmux: "rectangle.split.3x1"
         case .agents: "cpu"
         case .defaults: "slider.horizontal.3"
         case .limits: "gauge.with.dots.needle.67percent"
@@ -112,7 +110,7 @@ struct SettingsGroup: Hashable {
     /// for what's set per machine, as Claude's "This computer".
     static let all: [SettingsGroup] = [
         SettingsGroup(title: "", panes: [.general, .appearance, .notifications, .updates]),
-        SettingsGroup(title: "Terminal", panes: [.shell, .ai, .quick, .tmux]),
+        SettingsGroup(title: "Terminal", panes: [.shell, .ai, .quick]),
         SettingsGroup(title: "Agents", panes: [.agents, .defaults, .limits, .claude]),
         SettingsGroup(title: "Models", panes: [.providers, .models, .keys]),
         SettingsGroup(title: "Code", panes: [.git, .worktrees, .repos, .ssh]),
@@ -229,8 +227,6 @@ extension SettingsEntry {
         .init(id: "shell-agents", pane: .shell, title: "Show agents started in a shell in the sidebar",
               detail: "An agent you run in a dino shell becomes a session like any dino starts.",
               synonyms: ["claude in shell", "codex", "typed agent", "detect", "sidebar"], keys: ["machine.shell_agents"]),
-        .init(id: "tmux-zsh", pane: .shell, title: "zsh in tmux panes", detail: "A line for your .zshrc so zsh in tmux panes tells dino exit codes and notifications.",
-              synonyms: ["zshrc", "tmux", "passthrough"]),
 
         // AI in the shell
         .init(id: "ask-agent", pane: .ai, title: "⌘I asks", detail: "Which agent turns plain English into a command at a shell prompt.",
@@ -245,14 +241,6 @@ extension SettingsEntry {
               synonyms: ["hotkey", "global shortcut", "dropdown", "visor", "quake", "cmd `"], keys: ["terminal.quick_key"]),
         .init(id: "quick-autohide", pane: .quick, title: "Hide it when you click elsewhere", detail: "The quick terminal hides when it loses focus.",
               synonyms: ["autohide", "auto hide", "focus"], keys: ["terminal.quick_autohide"]),
-
-        // tmux
-        .init(id: "tmux-show", pane: .tmux, title: "Show agents in tmux", detail: "Each agent appears as a tmux window running dino attach.",
-              synonyms: ["tmux", "window", "attach", "terminal multiplexer"], keys: ["tmux.show_agents"]),
-        .init(id: "tmux-session", pane: .tmux, title: "tmux session for agents", detail: "Their own tmux session, or the one you're attached to.",
-              synonyms: ["tmux", "session name"], keys: ["tmux.session"]),
-        .init(id: "tmux-new-tabs", pane: .tmux, title: "New tabs open in tmux", detail: "New tabs attach to the tmux session you name.",
-              synonyms: ["tmux", "tabs", "attach"], keys: ["tmux.new_tabs"]),
 
         // Agents
         .init(id: "agents-installed", pane: .agents, title: "Agents on this Mac", detail: "Install and sign in to Claude Code, Codex and other agents.",

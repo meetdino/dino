@@ -93,7 +93,7 @@ read when asked or when a session ends. They are never synced.
 1. Built-in defaults.
 2. Account-wide, synced (`crates/dino-sync/src/settings.rs`): routing, policies, each agent's
    mode, model and effort, worktree options, fallback chains, SSH hosts, repo variables (by git
-   remote), `[terminal]` and `[tmux]`. API keys and tokens never sync.
+   remote), and `[terminal]`. API keys and tokens never sync.
 3. This machine only: paths, recent folders, onboarding, experiments.
 4. Managed by an organisation, over everything.
 

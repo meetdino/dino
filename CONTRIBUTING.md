@@ -45,7 +45,7 @@ Developer ID, `git config dino.signingIdentity "Developer ID Application: Name (
 | Path | What it is |
 | --- | --- |
 | `crates/dino` | The `dino` command line, and `dinod`'s entry point |
-| `crates/dino-daemon` | `dinod`: sessions and their PTYs, discovery, the tree, tmux, updates, sign-in and sync |
+| `crates/dino-daemon` | `dinod`: sessions and their PTYs, discovery, the tree, updates, sign-in and sync |
 | `crates/dino-core` | Settings, the agent adapters, discovery, worktrees, PRs, and the IPC types |
 | `crates/dino-term` | Terminal emulation behind each session |
 | `crates/dino-proxy`, `crates/dino-router` | The local proxy: per-session routes, usage, the free models pool |

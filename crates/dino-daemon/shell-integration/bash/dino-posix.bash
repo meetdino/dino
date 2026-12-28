@@ -2,7 +2,7 @@
 # startup files and attaches its hooks; then the AI line, and agents typed here reporting to dino.
 
 # What an agent typed here gets from dino (dino-agents.bash) is this shell's alone: nothing it
-# starts, a tmux server among them, has it in its environment.
+# starts has it in its environment.
 export -n DINO_CLAUDE_SETTINGS DINO_CLAUDE_BASE_URL DINO_CODEX_ARGS
 
 builtin source "${BASH_SOURCE[0]%/*}/ghostty.bash"

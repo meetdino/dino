@@ -6,27 +6,21 @@
 
 typeset -g _dino_zsh_dir=${${(%):-%x}:A:h}
 # What an agent typed here gets from dino (dino-agents.zsh) is this shell's alone: nothing it
-# starts, a tmux server among them, has it in its environment.
+# starts has it in its environment.
 (( ${+DINO_CLAUDE_SETTINGS} )) && typeset -g +x DINO_CLAUDE_SETTINGS
 (( ${+DINO_CLAUDE_BASE_URL} )) && typeset -g +x DINO_CLAUDE_BASE_URL
 (( ${+DINO_CODEX_ARGS} )) && typeset -g +x DINO_CODEX_ARGS
 builtin source -- "$_dino_zsh_dir/ghostty.zshenv"
 
-# The AI line loads at the first prompt, after the user's .zshrc, so its keys win. Nothing of
-# dino's in a pane of tmux: a server a dino shell started while dino still handed tmux this folder
-# as ZDOTDIR keeps it for its panes, and what runs in tmux is tmux's (a .zshrc can load
-# dino-tmux.zsh there).
-if [[ -z ${TMUX-} ]]; then
-    _dino_late_init() {
-        precmd_functions=(${precmd_functions:#_dino_late_init})
-        builtin unfunction _dino_late_init
-        builtin source -- "$_dino_zsh_dir/dino-ai.zsh"
-        builtin source -- "$_dino_zsh_dir/dino-tmux-start.zsh"
-        builtin source -- "$_dino_zsh_dir/dino-term.zsh"
-        builtin source -- "$_dino_zsh_dir/dino-agents.zsh"
-    }
-    [[ -o interactive ]] && precmd_functions+=(_dino_late_init)
-fi
+# The AI line loads at the first prompt, after the user's .zshrc, so its keys win.
+_dino_late_init() {
+    precmd_functions=(${precmd_functions:#_dino_late_init})
+    builtin unfunction _dino_late_init
+    builtin source -- "$_dino_zsh_dir/dino-ai.zsh"
+    builtin source -- "$_dino_zsh_dir/dino-term.zsh"
+    builtin source -- "$_dino_zsh_dir/dino-agents.zsh"
+}
+[[ -o interactive ]] && precmd_functions+=(_dino_late_init)
 
 if [[ -o interactive ]] && (( ! ${+functions[precmd]} )); then
     precmd() {

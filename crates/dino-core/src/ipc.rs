@@ -147,10 +147,6 @@ pub enum Request {
         /// Clients should show it now (`dino <folder>`): see `SessionInfo::revealed`.
         #[serde(default)]
         reveal: bool,
-        /// For a shell: attach to this tmux session at its prompt (`tmux new -A -s`, Settings →
-        /// tmux), in place of `prompt`; it stays a plain shell, saying so, when tmux doesn't answer.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tmux: Option<String>,
         /// Start this agent even while it's at its limit, rather than the agent its fallback
         /// names for new sessions (Settings → Agents).
         #[serde(default)]
@@ -235,17 +231,6 @@ pub enum Request {
     Version,
     /// Agent sessions outside dino that it can continue. `cloud` also asks providers (slower);
     /// `running_only` leaves out finished conversations on disk.
-    /// Bring an agent running in a tmux pane (a found session's `tmux`) to the front in the client
-    /// attached to its server. Nothing changes when no client is attached.
-    TmuxShow {
-        socket: String,
-        pane: String,
-    },
-    /// What that pane shows, for a look without taking it over.
-    TmuxScreen {
-        socket: String,
-        pane: String,
-    },
     Found {
         cloud: bool,
         #[serde(default)]
@@ -736,12 +721,6 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
         said: std::collections::HashMap<String, crate::said::Said>,
     },
-    /// Shown in the tmux client on `tty`; `session` is the dino tab that client runs in, if any.
-    /// Neither when no client is attached.
-    TmuxShown {
-        tty: Option<String>,
-        session: Option<String>,
-    },
     Conversation {
         page: crate::history::Page,
     },
@@ -1164,28 +1143,6 @@ pub struct ForegroundProcess {
     pub name: String,
 }
 
-/// The pane a tmux client in a dino shell shows.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TmuxPane {
-    /// `session:window.pane`.
-    pub target: String,
-    /// `session:window name`.
-    pub label: String,
-    /// Something other than a shell runs in it.
-    pub busy: bool,
-    /// Bells and notifications from the client's tmux, newest last, each with where it came from;
-    /// numbered so a client can tell which it has shown.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub alerts: Vec<TmuxAlert>,
-}
-
-/// One bell or notification from a tmux in a dino shell.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TmuxAlert {
-    pub seq: u64,
-    pub text: String,
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct SessionInfo {
     pub id: String,
@@ -1310,21 +1267,17 @@ pub struct SessionInfo {
     #[serde(default)]
     pub shell_cwd: Option<String>,
     /// A shell running a command (not at its prompt), as last looked at: closing it would stop it.
-    /// Never for a tmux client: closing that only detaches it.
+    /// Not a terminal multiplexer's client (tmux, screen…): closing that only detaches it.
     #[serde(default)]
     pub running: bool,
-    /// What a shell runs in the foreground in place of its prompt (`vim`, `cargo`, a tmux client),
-    /// as last looked at: the program closing it would stop. None at the prompt.
+    /// What a shell runs in the foreground in place of its prompt (`vim`, `cargo`), as last
+    /// looked at: the program closing it would stop. None where `running` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<ForegroundProcess>,
     /// Its terminal reads a password (echo off in canonical mode, as `sudo` and `ssh` ask for
     /// one): clients turn on secure keyboard entry. Local sessions only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub password: bool,
-    /// A shell whose foreground is a tmux client: what the client shows. Closing the tab detaches
-    /// it, and the tmux server keeps everything.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tmux: Option<TmuxPane>,
     #[serde(default)]
     pub last_exit: Option<i32>,
     /// Background commands its agent left running that listen on a port: a dev server, not work

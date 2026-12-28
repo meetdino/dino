@@ -11,7 +11,6 @@
 //! | `ssh`      | the host               | `ssh`                                 |
 //! | `repos`    | `<git remote> <VAR>`   | `repos.<path>.env`, by remote: paths differ between Macs |
 //! | `terminal` | `shell_integration`, and a field name | `machine.shell_integration`, `terminal` |
-//! | `tmux`     | a field name           | `tmux`                                |
 //! | `fallbacks`| the agent              | `fallbacks.<agent>`: its chain, by provider; never a key |
 //!
 //! Only values that differ from the defaults are records, so a missing record means "default".
@@ -25,12 +24,15 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 use dino_core::controls::Controls;
-use dino_core::settings::{Fallback, Machine, Policies, Routing, Settings, SshHost, Terminal, Tmux, Worktrees};
+use dino_core::settings::{Fallback, Machine, Policies, Routing, Settings, SshHost, Terminal, Worktrees};
 
 use crate::record::RecordId;
 
 /// The shape of setting values this dino writes and reads.
 pub const SCHEMA: u32 = 1;
+
+/// The collections this dino has settings for.
+const COLLECTIONS: &[&str] = &["agents", "terminal", "ssh", "repos", "policies", "worktrees", "routing", "fallbacks"];
 
 /// A setting's value by where it lives.
 pub type Entries = BTreeMap<RecordId, Value>;
@@ -61,17 +63,17 @@ pub fn flatten(settings: &Settings, remote_of: &dyn Fn(&str) -> Option<String>) 
         out.insert(RecordId::new("terminal", "shell_integration"), Value::Bool(settings.machine.shell_integration));
     }
     fields(&mut out, "terminal", &settings.terminal, &Terminal::default());
-    fields(&mut out, "tmux", &settings.tmux, &Tmux::default());
     for (agent, f) in settings.fallbacks.iter().filter(|(_, f)| **f != Fallback::default()) {
         out.insert(RecordId::new("fallbacks", agent.clone()), serde_json::to_value(f).expect("fallback"));
     }
     out
 }
 
-/// What changed from `old` to `new`: a value to write, or None to delete.
+/// What changed from `old` to `new`: a value to write, or None to delete. Settings of a kind this
+/// dino doesn't have (another version's) are never in `new`, and aren't deleted for that.
 pub fn diff(old: &Entries, new: &Entries) -> Vec<(RecordId, Option<Value>)> {
     let mut out: Vec<(RecordId, Option<Value>)> = new.iter().filter(|(id, v)| old.get(*id) != Some(*v)).map(|(id, v)| (id.clone(), Some(v.clone()))).collect();
-    out.extend(old.keys().filter(|id| !new.contains_key(*id)).map(|id| (id.clone(), None)));
+    out.extend(old.keys().filter(|id| !new.contains_key(*id) && COLLECTIONS.contains(&id.collection.as_str())).map(|id| (id.clone(), None)));
     out
 }
 
@@ -96,7 +98,6 @@ pub fn unflatten(local: &Settings, entries: &Entries, path_of: &dyn Fn(&str) -> 
         _ => Machine::default().shell_integration,
     };
     s.terminal = rebuild(entries, "terminal", Terminal::default());
-    s.tmux = rebuild(entries, "tmux", Tmux::default());
     s.fallbacks = in_collection(entries, "fallbacks").filter_map(|(id, v)| Some((id.key.clone(), serde_json::from_value::<Fallback>(v.clone()).ok()?))).collect();
 
     s.agents = BTreeMap::new();
@@ -153,7 +154,6 @@ pub fn describe(entries: &Entries) -> Vec<String> {
     }
     for (collection, one, many) in [
         ("terminal", "terminal setting", "terminal settings"),
-        ("tmux", "tmux setting", "tmux settings"),
         ("ssh", "SSH host", "SSH hosts"),
         ("repos", "repo variable", "repo variables"),
         ("policies", "policy", "policies"),
@@ -166,9 +166,8 @@ pub fn describe(entries: &Entries) -> Vec<String> {
             out.push(n(k, one, many));
         }
     }
-    // From a newer dino: still synced, even if this one has no name for them.
-    let known = ["agents", "terminal", "tmux", "ssh", "repos", "policies", "worktrees", "routing", "fallbacks"];
-    let other = entries.keys().filter(|id| !known.contains(&id.collection.as_str())).count();
+    // Another dino's: still synced, even if this one has no name for them.
+    let other = entries.keys().filter(|id| !COLLECTIONS.contains(&id.collection.as_str())).count();
     if other > 0 {
         out.push(n(other, "other setting", "other settings"));
     }

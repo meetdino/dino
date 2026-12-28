@@ -11,8 +11,6 @@
 //   FAKE_CHILD=path      start a child running `path`, with FAKE_CHILD_ARGV (argv, \x1f-separated)
 //                        and the CHILD_* variables as its FAKE_* ones (CHILD_CHILD_* for its child…)
 //   FAKE_EXEC=path       then become `path` with FAKE_EXEC_ARGV (a Node program, say)
-//
-// With none of these it exits at once: dinod runs a `tmux` it finds running to ask it things.
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -56,10 +54,6 @@ static char **env_for(int child) {
 
 int main(void) {
     const char *v;
-    // Run by anyone but a test (a dinod asking what it thinks is tmux): nothing to do here.
-    int told = 0;
-    for (char **e = environ; *e; e++) told |= strncmp(*e, "FAKE_", 5) == 0;
-    if (!told) return 1;
     if ((v = getenv("FAKE_DETACH")) && *v) {
         pid_t pid = fork();
         if (pid < 0) return 1;

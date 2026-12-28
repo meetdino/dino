@@ -653,8 +653,7 @@ enum CloseTarget {
         switch self {
         case .pane: "Close Pane"
         case .sidePane(let p): p == .preview ? "Close Preview" : p == .tasks ? "Close Tasks" : "Close File"
-        case .tab(let s): s.tmux != nil ? "Detach" : "Close Tab"
-        case .nothing: "Close Tab"
+        case .tab, .nothing: "Close Tab"
         case .window: "Close Window"
         }
     }
@@ -702,7 +701,6 @@ extension DinoModel {
     /// there as any agent's session is (see `display`).
     func tabName(_ s: SessionInfo) -> String {
         guard s.label == nil, s.agent_id == "shell", s.inside == nil else { return s.display }
-        if let t = s.tmux { return t.label }
         return s.here.map { URL(fileURLWithPath: $0).lastPathComponent } ?? s.display
     }
 }

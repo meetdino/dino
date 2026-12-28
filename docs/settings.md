@@ -23,7 +23,7 @@ The app's **Settings** window edits the same settings. Some values are recorded 
 ## Sync and local settings
 
 When you're signed in to a dino account, these settings sync to your other Macs: `routing`,
-`policies`, `worktrees`, `agents`, `ssh`, `terminal`, `tmux`, and `fallbacks`. Repository variables
+`policies`, `worktrees`, `agents`, `ssh`, `terminal`, and `fallbacks`. Repository variables
 sync by the repository's Git remote, so different checkout paths on two Macs still match; a
 repository with no remote doesn't sync its variables. Only
 well-formed variable names that are safe to sync travel; variables that can change which code runs
@@ -211,15 +211,6 @@ shell AI choices are in **Terminal**.
   configured, otherwise the agent's default model.
 - `handoff_agent` (string, default `""`): agent short name that receives a shell request as a new
   session on ⌘⏎. Empty uses the ⌘I agent.
-
-### `[tmux]`
-
-Synced. In the app: **tmux**.
-
-- `show_agents` (`boolean`, default `false`): show dino agents as tmux windows.
-- `session` (string, default `"dino"`): tmux session for those windows. Empty uses the session
-  currently attached to the shell.
-- `new_tabs` (string, default `""`): tmux session for new tabs; empty leaves new tabs outside tmux.
 
 ### `[experimental]`
 

@@ -8,8 +8,9 @@
 //! isn't running: a question would start it.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -103,8 +104,37 @@ fn ask(bin: &Path, agent: &str, conversation: &str) -> Option<Option<String>> {
     if let Some(home) = std::env::var_os("HOME") {
         cmd.env("HOME", home);
     }
-    let (ok, out) = crate::tmux::timed(&mut cmd, WAIT)?;
+    let (ok, out) = timed(&mut cmd, WAIT)?;
     ok.then(|| address(&out)).flatten()
+}
+
+/// Run `cmd` (stdin empty, stderr dropped) for at most `most`: whether it succeeded and its output,
+/// or `None` when it couldn't start or had to be stopped.
+fn timed(cmd: &mut Command, most: Duration) -> Option<(bool, String)> {
+    let deadline = Instant::now() + most;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read on the side, so a long answer can't fill the pipe while this waits.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut out = vec![];
+        let _ = stdout.read_to_end(&mut out);
+        let _ = tx.send(out);
+    });
+    let out = rx.recv_timeout(most).ok();
+    loop {
+        match child.try_wait() {
+            // Done, though something it started may still hold its output (none then).
+            Ok(Some(status)) => return Some((status.success(), out.map(|o| String::from_utf8_lossy(&o).into_owned()).unwrap_or_default())),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            // Still running (never reaped, so the pid is still its own): stop it.
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// The address in a `who --json` answer: the one session it marks as the asker's, as
@@ -289,5 +319,22 @@ echo " {{\"address\":\"ada/api-codex\",\"machine\":\"ada-mac\",\"agent\":\"codex
         assert_eq!(asked().len(), 1, "{:?}", asked());
         assert!(stopped.of("1", "conv-1").is_some() && stopped.of("2", "thread-2").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_stopped() {
+        let t = Instant::now();
+        assert_eq!(timed(Command::new("/bin/sleep").arg("10"), Duration::from_millis(200)), None);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(timed(Command::new("/bin/echo").arg("hi"), Duration::from_secs(5)), Some((true, "hi\n".into())));
+        assert_eq!(timed(&mut Command::new("/usr/bin/false"), Duration::from_secs(5)), Some((false, String::new())));
+        // More than a pipe holds: read while it runs, not after.
+        let big = timed(Command::new("/bin/sh").args(["-c", "yes | head -c 300000"]), Duration::from_secs(5)).unwrap();
+        assert_eq!(big.1.len(), 300000);
+        assert_eq!(timed(&mut Command::new("/nonexistent/reason"), Duration::from_secs(1)), None);
+        // Done, with something it left behind still holding its output: not a command that hangs.
+        let t = Instant::now();
+        assert_eq!(timed(Command::new("/bin/sh").args(["-c", "sleep 3 & echo started"]), Duration::from_millis(300)), Some((true, String::new())));
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 }

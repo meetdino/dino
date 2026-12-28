@@ -564,7 +564,6 @@ impl Agent for Claude {
                 terminal,
                 args,
                 url: None,
-                tmux: None,
                 unsure: None,
             });
         }
@@ -685,7 +684,6 @@ impl Agent for Claude {
             terminal: None,
             args: vec![],
             url: None,
-            tmux: None,
             unsure: None,
         }]
     }

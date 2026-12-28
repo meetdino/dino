@@ -97,8 +97,7 @@ extension DinoModel {
     }
 
     /// Before ending `shells` (closing their tab or pane): asks, as Ghostty would, when something
-    /// other than a shell's prompt runs in one. A tmux client only detaches, and tmux keeps
-    /// everything, so it doesn't count. True to go ahead.
+    /// other than a shell's prompt runs in one. True to go ahead.
     func confirmEnding(_ shells: [SessionInfo], in place: String) -> Bool {
         let live = shells.filter { $0.agent_id == "shell" && !$0.exited }
         let setting = confirmClose
@@ -122,11 +121,9 @@ extension DinoModel {
     }
 
     /// What runs in each of `shells` besides its prompt, asked of dinod now (the last poll may
-    /// predate the command just started). A tmux client only detaches, and tmux keeps everything,
-    /// so it doesn't count.
+    /// predate the command just started).
     private func running(in shells: [SessionInfo]) -> [(SessionInfo, String)] {
         shells.compactMap { s in
-            if s.tmux != nil { return nil }
             if let inside = s.inside { return (s, launcherLabel(inside.agent)) }
             guard s.host == nil else { return s.running == true ? (s, "A command") : nil }
             switch Self.foregroundNow(s.id) {

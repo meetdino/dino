@@ -36,7 +36,7 @@ sidebar and it's a plain terminal. Free and open source (MIT), no account.
 - **Agents outlive the window:** a background daemon, `dinod`, owns them. Quit dino and they keep
   working.
 - **Knows which one needs you:** Working, Needs you, Done or Idle, from each agent's own signals.
-- **A real terminal:** tabs, splits, your Ghostty config, your tmux.
+- **A real terminal:** tabs, splits, your Ghostty config.
 
 ## Install
 
@@ -105,9 +105,7 @@ starts when a dino command needs it.
 - **Agents outlive the window.** `dinod` owns every session. Quit the app and they keep running; if
   dinod itself restarts, each agent comes back on its conversation.
 - **Knows which one needs you.** A notification and a Dock badge when an agent is waiting on you.
-- **A real terminal.** Tabs, splits, your Ghostty config, themes and keybinds. Your own tmux runs
-  untouched, and *Show agents in tmux* (Settings → tmux) puts dino's agents in a tmux session as
-  windows.
+- **A real terminal.** Tabs, splits, your Ghostty config, themes and keybinds.
 - **An AI line in your shell.** <kbd>⌘I</kbd> turns plain English into a command you can check
   before it runs. <kbd>⌘⏎</kbd> hands a bigger request to an agent in a split.
 - **A browser for every session.** When an agent starts a dev server, dino offers its page in a
@@ -188,17 +186,6 @@ dino completions fish > ~/.config/fish/completions/dino.fish
 ```
 
 Completing never starts `dinod`: with it stopped, there are no session ids to offer.
-
-### Inside tmux
-
-A tmux you start in dino runs as in any terminal: its panes load only your own startup files, and
-dino still follows the active pane's folder, window name and bells. For zsh in tmux panes to also
-tell dino their exit codes and pass on notifications, add this line to your `.zshrc` (it also
-turns on tmux's `allow-passthrough` for those panes):
-
-```zsh
-[[ -n $TMUX ]] && source "${DINO_HOME:-$HOME/.config/dino}/shell-integration/zsh/dino-tmux.zsh" 2>/dev/null
-```
 
 ## How it works
 

@@ -68,8 +68,6 @@ mod shell;
 mod stats;
 mod subtoken;
 mod sync;
-mod tmux;
-mod tmux_mirror;
 mod triggers;
 mod typed;
 mod update;
@@ -231,32 +229,6 @@ struct Inside {
     since: Option<(Instant, u64)>,
     /// The shell's own title from before the command started, put back when an agent leaves.
     before: Option<Option<String>>,
-    /// The foreground is a tmux client: its tmux and server, and what it shows as last asked.
-    tmux: Option<((PathBuf, PathBuf), Option<tmux::View>)>,
-    /// Its bells and notifications, and the counts they were taken at.
-    alerts: TmuxAlerts,
-}
-
-/// Bells and notifications from a tmux in a dino shell, kept for clients to show together.
-#[derive(Default)]
-struct TmuxAlerts {
-    bells: u64,
-    notices: u64,
-    next: u64,
-    list: std::collections::VecDeque<ipc::TmuxAlert>,
-}
-
-impl TmuxAlerts {
-    /// The most kept: older ones drop off.
-    const KEEP: usize = 20;
-
-    fn push(&mut self, text: String) {
-        self.next += 1;
-        self.list.push_back(ipc::TmuxAlert { seq: self.next, text });
-        while self.list.len() > Self::KEEP {
-            self.list.pop_front();
-        }
-    }
 }
 
 /// How often to look again at a foreground command that hasn't changed: an agent's title and
@@ -515,7 +487,6 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
     claude_accounts::start(&daemon);
     codex_accounts::start(&daemon);
     update::start(daemon.clone());
-    tmux_mirror::start(daemon.clone());
     // Computer use as its switch says: added to agents installed since, or removed when it was
     // turned off (or by the organization) while dinod wasn't running.
     std::thread::spawn(computer_use::reconcile);
@@ -1242,65 +1213,6 @@ fn type_at_prompt(s: Arc<Session>, line: String) {
     });
 }
 
-/// Settings → tmux's "New tabs open in tmux": `tmux new -A -s <name>` typed at the new shell's
-/// prompt, as if by hand, so leaving tmux leaves the shell. Not when the shell's own startup
-/// already went into tmux. Then watched until the client is in: when its server doesn't answer
-/// (stopped, stuck in its config), the client is stopped and the tab says it's a plain shell.
-fn tmux_tab(s: Arc<Session>, name: String) {
-    std::thread::spawn(move || {
-        let shell = s.pane.pid();
-        let at_prompt = || s.pane.foreground().is_none_or(|fg| Some(fg) == shell);
-        let started = Instant::now();
-        while (s.pane.text(0).trim().is_empty() || !at_prompt()) && started.elapsed() < std::time::Duration::from_secs(5) {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        // Already a tmux client: started by the shell's startup, or the shell itself (`exec tmux`).
-        if s.pane.is_exited() || s.pane.foreground().is_some_and(tmux::is_tmux_process) {
-            return;
-        }
-        type_line(&s, &format!("tmux new -A -s {name}"));
-        // Until the client is attached, back at the prompt, or given up on.
-        let typed = Instant::now();
-        let mut client = None;
-        while typed.elapsed() < std::time::Duration::from_secs(10) && !s.pane.is_exited() {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            let Some(fg) = s.pane.foreground().filter(|fg| Some(*fg) != shell) else {
-                // Not started yet (the line still being typed), or tmux has exited, having said why.
-                if typed.elapsed() > std::time::Duration::from_secs(3) {
-                    return;
-                }
-                continue;
-            };
-            // Its server's socket shows up once the server is running.
-            if client.as_ref().is_none_or(|(pid, _)| *pid != fg) {
-                client = tmux::client(fg).map(|c| (fg, c));
-            }
-            let Some((_, (bin, socket))) = &client else { continue };
-            match tmux::ask(bin, socket, &["list-clients", "-F", "#{client_pid}"]) {
-                Some(out) if out.lines().any(|l| l.trim() == fg.to_string()) => return,
-                Some(_) => {}
-                None if tmux::stuck(socket) => {
-                    say_in(&s, "tmux isn't answering, so this is a plain shell (Settings → tmux)");
-                    let _ = stop(fg, 1);
-                    return;
-                }
-                None => {}
-            }
-        }
-    });
-}
-
-/// A line from dino in session `s`'s terminal, as its output: `▲▲ dino  text`.
-fn say_in(s: &Session, text: &str) {
-    use std::os::unix::fs::OpenOptionsExt;
-    let Some(tty) = s.pane.pid().and_then(tty_of) else { return };
-    let note = format!("\r\n\x1b[38;2;117;179;64m▲▲ dino\x1b[0m  {text}\r\n");
-    // Never as dinod's own controlling terminal.
-    let file = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOCTTY).open(&tty);
-    let _ = file.and_then(|mut t| io::Write::write_all(&mut t, note.as_bytes()));
-}
-
 fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
     let mut sent = None;
     loop {
@@ -1562,12 +1474,11 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             // A folder chosen that isn't one here (typed in a window on another Mac, say) is said as
             // such; any other starts in your home folder (a shell's folder since removed).
             Request::New { cwd: Some(cwd), host: None, chosen: true, .. } if !Path::new(&cwd).is_dir() => Response::Error { message: format!("There's no folder at {cwd}") },
-            Request::New { launcher, args, cwd, cols, rows, worktree, controls, host, prompt, by, run_in, route, reveal, tmux, stay, chosen: _ } => {
+            Request::New { launcher, args, cwd, cols, rows, worktree, controls, host, prompt, by, run_in, route, reveal, stay, chosen: _ } => {
                 // A shell's "prompt" is a line typed at its prompt (a script opened with dino, a
-                // man page), not an argument; a tmux session to attach to takes its place.
+                // man page), not an argument.
                 let shell = launcher == "shell";
-                let tmux = tmux.filter(|t| shell && host.is_none() && dino_core::settings::Tmux::valid_name(t));
-                let (prompt, line) = if shell { (None, prompt.filter(|_| tmux.is_none())) } else { (prompt, None) };
+                let (prompt, line) = if shell { (None, prompt) } else { (prompt, None) };
                 let launch =
                     Launch { cols, rows, controls, host, prompt, agents: by.iter().chain(&run_in).any(|id| peers::has_agent(d, id)), started_by: by, route, stay, ..Launch::new(&launcher, args, cwd) };
                 match if worktree { spawn_in_worktree(d, launch) } else { spawn_or_give(d, launch) } {
@@ -1580,8 +1491,6 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                             }
                             if let Some(line) = line {
                                 type_at_prompt(s, line);
-                            } else if let Some(name) = tmux {
-                                tmux_tab(s, name);
                             }
                         }
                         save(d);
@@ -1692,18 +1601,6 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
             Request::Hide { session, hidden } => match hidden::set(&d.home, &session, hidden) {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error { message: e.to_string() },
-            },
-            Request::TmuxShow { socket, pane } => {
-                let tty = tmux::show(&socket, &pane);
-                // The dino tab whose shell runs that client, to bring it forward too.
-                let session = tty
-                    .as_ref()
-                    .and_then(|tty| d.sessions.lock().unwrap().iter().find(|s| s.inside.lock().unwrap().tmux.as_ref().and_then(|t| t.1.as_ref()).is_some_and(|v| &v.tty == tty)).map(|s| s.id.clone()));
-                Response::TmuxShown { tty, session }
-            }
-            Request::TmuxScreen { socket, pane } => match tmux::screen(&socket, &pane) {
-                Some(text) => Response::Text { text },
-                None => Response::Error { message: "that tmux pane is gone".into() },
             },
             Request::Stats { range } => match stats::report(d, range) {
                 Ok(report) => Response::Stats { report: Box::new(report) },
@@ -1817,7 +1714,7 @@ fn serve(d: &Arc<Daemon>, mut stream: UnixStream) -> io::Result<()> {
                 Some(s) if s.pane.is_exited() => Response::Error { message: format!("{id} has exited") },
                 // In line mode its terminal prints them (`^[[105;9u`) for what runs to read as text:
                 // a command, or the shell itself before its next prompt (old bash asking for a #
-                // line). A line editor reads keys (a shell's, or one behind a tmux client or ssh).
+                // line). A line editor reads keys (a shell's, or one behind ssh).
                 Some(s) if !s.pane.reads_keys() => Response::Error { message: format!("{id} isn't at a prompt") },
                 Some(s) => {
                     peers::keys(d, &s, text.as_bytes());
@@ -2567,7 +2464,7 @@ fn local_spec(
     env.insert("DINO_SESSION".into(), id.to_string());
     // And for dinod: what it runs, wherever it goes, stops with the session (see `procs`).
     env.insert(procs::TAG.into(), procs::tag(&d.home, id));
-    // What draws it is Ghostty's engine: say so, so programs (tmux among them) use what it can do.
+    // What draws it is Ghostty's engine: say so, so programs use what it can do.
     // Over SSH, `ssh` falls back to xterm-256color (see the shell integration).
     if let Some(dir) = shell::terminfo() {
         env.insert("TERM".into(), "xterm-ghostty".into());
@@ -3346,16 +3243,11 @@ fn state(d: &Daemon) -> Response {
             let launched = s.launched_controls();
             let model = agent_model.clone().or_else(|| launched.model.clone());
             let tasks = session_tasks(&st, &s.agent_cwd(), s.pane.is_exited());
-            let (inside, running, tmux, foreground) = {
+            let (inside, running, foreground) = {
                 let i = s.inside.lock().unwrap();
-                let tmux = i.tmux.as_ref().and_then(|t| t.1.as_ref()).map(|v| ipc::TmuxPane {
-                    target: v.target.clone(),
-                    label: v.label.clone(),
-                    busy: v.busy,
-                    alerts: i.alerts.list.iter().cloned().collect(),
-                });
-                let foreground = i.fg.zip(i.fg_name.clone()).map(|(pid, name)| ipc::ForegroundProcess { pid, name });
-                (i.found.clone(), i.fg.is_some() && i.tmux.is_none(), tmux, foreground)
+                let fg = i.fg.filter(|_| !i.fg_name.as_deref().is_some_and(procs::is_multiplexer));
+                let foreground = fg.zip(i.fg_name.clone()).map(|(pid, name)| ipc::ForegroundProcess { pid, name });
+                (i.found.clone(), fg.is_some(), foreground)
             };
             let serving = s.servers.lock().unwrap().clone();
             let (fallback, usage_by_route) = (fallbacks::info(&st), fallbacks::usage(&st));
@@ -3432,7 +3324,6 @@ fn state(d: &Daemon) -> Response {
                 running,
                 foreground,
                 password: s.host.is_none() && !s.pane.is_exited() && *s.pane.shared.password.lock().unwrap(),
-                tmux,
                 shell_cwd,
                 last_exit,
                 servers: serving.into_iter().map(|x| ipc::ServerInfo { task: x.task, command: x.command, ports: x.ports }).collect(),
@@ -4047,8 +3938,6 @@ fn discover(d: &Daemon, cloud: bool, running_only: bool, limit: Option<usize>, q
     let mut roots: Vec<u32> = sessions.iter().filter_map(|s| s.pane.pid()).collect();
     roots.push(std::process::id());
     let mut running = found::scan(&roots, &|f| shown_here.contains(&f.session_id));
-    // Agents in tmux panes: which pane, and whether they're asking.
-    tmux::place(&mut running);
     let hid = hidden::load(&d.home);
     let shown = running.len();
     running.retain(|f| hid.has(f) == hidden);
@@ -4224,14 +4113,16 @@ fn bump(d: &Daemon) {
 }
 
 /// What has session `s`'s terminal right now, asked of its pty, when it isn't the session's own
-/// program: what closing it would stop. Nothing for a session on an SSH host, whose foreground is
-/// on the other side.
+/// program: what closing it would stop. Nothing for a terminal multiplexer's client (what it shows
+/// runs on, see `procs::is_multiplexer`), nor for a session on an SSH host, whose foreground is on
+/// the other side.
 fn foreground_now(s: &Session) -> Option<ipc::ForegroundProcess> {
     if s.host.is_some() || s.pane.is_exited() {
         return None;
     }
     let fg = s.pane.foreground().filter(|fg| Some(*fg) != s.pane.pid())?;
-    Some(ipc::ForegroundProcess { pid: fg, name: dino_core::procinfo::name(fg).unwrap_or_default() })
+    let name = dino_core::procinfo::name(fg).unwrap_or_default();
+    (!procs::is_multiplexer(&name)).then_some(ipc::ForegroundProcess { pid: fg, name })
 }
 
 /// Notice agents typed by hand in dino's shells (each then the shell session's agent, see `typed`),
@@ -4251,11 +4142,6 @@ fn watch_shells(d: &Daemon) {
         // named for the shell until it execs the command, which keeps its pid. Another name is
         // another program, looked at again then, not at the next recheck.
         let fg_name = fg.and_then(dino_core::procinfo::name);
-        if let Some(fg) = fg
-            && follow_tmux(&s, fg, &fg_name)
-        {
-            continue;
-        }
         // At its prompt in another folder: what an agent typed next gets is that folder's.
         if fg.is_none() && SHELL_FOLDERS.lock().unwrap().as_ref().and_then(|f| f.get(&s.id)) != Some(&shell_folder(&s)) {
             sync_shell_agents(d, &s, &settings);
@@ -4267,8 +4153,7 @@ fn watch_shells(d: &Daemon) {
             let mut left = None;
             if fg.is_none() {
                 // Agents set the title, and change it again on the way out: put the shell's back.
-                // So does a tmux client (its server's title, or the command line).
-                if i.found.is_some() || i.tmux.is_some() {
+                if i.found.is_some() {
                     *s.pane.shared.title.lock().unwrap() = i.before.clone().flatten();
                 }
                 // Back at the prompt: what an agent's hooks said of it went with it, and its own
@@ -4315,7 +4200,7 @@ fn watch_shells(d: &Daemon) {
         let same = i.found.as_ref().and_then(|f| f.pid) == found.as_ref().and_then(|f| f.pid);
         let left = i.found.clone().zip(i.since).filter(|_| gone);
         let since = i.since.filter(|_| same).or_else(|| back.then(|| (Instant::now(), s.pane.shared.prompts.load(Ordering::Relaxed))));
-        *i = Inside { fg: Some(fg), fg_name, checked: Some(Instant::now()), found: found.clone(), since, before, ..Inside::default() };
+        *i = Inside { fg: Some(fg), fg_name, checked: Some(Instant::now()), found: found.clone(), since, before };
         drop(i);
         if let Some((f, (since, prompts))) = left {
             killed::left_shell(d, &s, &f, since, prompts, killed::on_a_turn(d, &s));
@@ -4328,67 +4213,6 @@ fn watch_shells(d: &Daemon) {
             typed::seen(d, &s, f);
         }
     }
-}
-
-/// When shell `s`'s foreground `fg` is a tmux client: follow what it shows, asked of its own
-/// server each look (read-only). The tab takes the active pane's folder and the window's name;
-/// the shell's own come back at its next prompt. False when `fg` isn't a tmux client.
-fn follow_tmux(s: &Session, fg: u32, fg_name: &Option<String>) -> bool {
-    // The same foreground: the same process, still the same program (see `watch_shells`).
-    let same = |i: &Inside| i.fg == Some(fg) && i.fg_name == *fg_name;
-    let known = {
-        let i = s.inside.lock().unwrap();
-        same(&i).then(|| i.tmux.as_ref().map(|t| t.0.clone())).flatten()
-    };
-    // A new foreground is looked at once; one that isn't tmux is left to the agent check.
-    let client = match known {
-        Some(c) => c,
-        None if same(&s.inside.lock().unwrap()) => return false,
-        None => match tmux::client(fg) {
-            Some(c) => c,
-            None => return false,
-        },
-    };
-    let view = tmux::view(fg, &client.0, &client.1);
-    if let Some(v) = &view {
-        if let Some(path) = &v.path {
-            *s.pane.shared.cwd.lock().unwrap() = Some(path.clone());
-        }
-        *s.pane.shared.title.lock().unwrap() = Some(v.label.clone());
-    }
-    let bells = s.pane.shared.bells.load(Ordering::Relaxed);
-    let notices = s.pane.shared.notices.load(Ordering::Relaxed);
-    // Which windows rang, asked before the session's state is locked: tmux may be slow to answer.
-    let rang = {
-        let i = s.inside.lock().unwrap();
-        let counted = if same(&i) { i.alerts.bells } else { bells };
-        view.as_ref().filter(|_| bells > counted).map(tmux::rang)
-    };
-    let mut i = s.inside.lock().unwrap();
-    if !same(&i) {
-        let before = i.before.take().or_else(|| Some(s.pane.title()));
-        // From here on: what rang before the client started isn't tmux's.
-        let alerts = TmuxAlerts { bells, notices, ..TmuxAlerts::default() };
-        *i = Inside { fg: Some(fg), fg_name: fg_name.clone(), checked: Some(Instant::now()), found: None, since: None, before, tmux: None, alerts };
-    }
-    if let Some(v) = &view {
-        // A bell: tmux says which windows rang. A notification only comes through from the pane
-        // showing (passthrough is for visible panes), so it's that one's.
-        if bells > i.alerts.bells {
-            let rang = rang.unwrap_or_default();
-            // Only other windows keep the flag: none set means the one showing rang.
-            let text = format!("Bell in tmux {}", if rang.is_empty() { v.window() } else { rang.join(", ") });
-            i.alerts.push(text);
-        }
-        if notices > i.alerts.notices {
-            let text = s.pane.shared.notice.lock().unwrap().clone().unwrap_or_default();
-            i.alerts.push(format!("{} (tmux {})", text, v.window()));
-        }
-    }
-    i.alerts.bells = bells;
-    i.alerts.notices = notices;
-    i.tmux = Some((client, view));
-    true
 }
 
 /// Linux: the terminal its standard input is, from `/proc` (no `ps` needed).
@@ -4466,12 +4290,6 @@ fn end(d: &Daemon, s: &Arc<Session>) {
     // Gone for good: no session that takes its id later is WhatsApp's receiver.
     if peers::is_receiver(d, id) {
         peers::receiver_off(d);
-    }
-    // A tmux client in it: detach it first, so its server only sees a client leave. Asked
-    // with no lock held, and given up on if its server doesn't answer.
-    let view = s.inside.lock().unwrap().tmux.as_ref().and_then(|t| t.1.clone());
-    if let Some(v) = view {
-        tmux::detach(&v);
     }
     runner::leaving(d, s.pane.pid().filter(|_| !s.pane.is_exited()));
     s.pane.kill();
@@ -5789,7 +5607,6 @@ mod tests {
             run_in: None,
             route: None,
             reveal: false,
-            tmux: None,
             stay: false,
             chosen,
         };
@@ -6002,7 +5819,6 @@ mod tests {
             terminal: None,
             args: vec![],
             url: None,
-            tmux: None,
             unsure: None,
         };
         let id = adopt(&d, listed, None).unwrap();
@@ -8774,7 +8590,6 @@ while (1) {
             terminal: None,
             args: vec![],
             url: None,
-            tmux: None,
             unsure: None,
         };
         s.inside.lock().unwrap().found = Some(codex);

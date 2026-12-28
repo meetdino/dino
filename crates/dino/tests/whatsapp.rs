@@ -210,7 +210,6 @@ impl Dir {
             run_in: None,
             route: None,
             reveal: false,
-            tmux: None,
             stay: true,
             chosen: false,
         };

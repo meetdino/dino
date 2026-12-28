@@ -197,14 +197,6 @@ private struct TabItem: View {
                 SessionName(session: session, place: .tab, font: .subheadline, color: selected ? .primary : .secondary, tooltip: false)
                     .truncationMode(.middle)
             }
-            let unseen = model.tmuxUnseen(session)
-            if !unseen.isEmpty {
-                Text("\(unseen.count)")
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .padding(.horizontal, 4)
-                    .background(Capsule().fill(SessionStatus.needsYou.color.opacity(0.25)))
-                    .help(unseen.map(\.text).joined(separator: "\n"))
-            }
             Spacer(minLength: 0)
             Button { model.closeTab(session) } label: {
                 Image(systemName: "xmark").font(.system(size: 8, weight: .semibold))
@@ -212,8 +204,8 @@ private struct TabItem: View {
             }
             .buttonStyle(.plain)
             .opacity(hovering || selected ? 1 : 0)
-            .help(session.tmux != nil ? "Close this tab and detach from tmux (⌘W). The session keeps running in tmux." : "Close this tab (⌘W)")
-            .accessibilityLabel(session.tmux != nil ? "Detach" : "Close Tab")
+            .help("Close this tab (⌘W)")
+            .accessibilityLabel("Close Tab")
         }
         .font(.subheadline)
         .foregroundStyle(selected ? .primary : .secondary)
@@ -234,120 +226,5 @@ private struct TabItem: View {
     private func help(renames: Bool) -> String {
         let what = [tabAgent.map { model.launcherLabel($0) }, session.here.map(shortPath) ?? session.display].compactMap { $0 }.joined(separator: " · ")
         return renames ? what + "\nDouble-click to rename" : what
-    }
-}
-
-extension DinoModel {
-    /// Bells and notifications from the tmux in shell `s` not seen yet: seen once its tab is looked at.
-    func tmuxUnseen(_ s: SessionInfo) -> [TmuxAlert] {
-        let seen = tmuxSeen[s.id] ?? 0
-        return (s.tmux?.alerts ?? []).filter { $0.seq > seen }
-    }
-
-    /// New bells and notifications from a tmux: one notification for the tab, saying how many and
-    /// where each came from, replacing the last one instead of piling up. Called with the sessions
-    /// dinod reports, before they replace `sessions`. Returns the tabs that now need you.
-    func noteTmux(_ next: [SessionInfo], looking: (SessionInfo) -> Bool) -> [String] {
-        var needs: [String] = []
-        for s in next {
-            guard let t = s.tmux, let newest = t.alerts?.last?.seq else { continue }
-            if looking(s) {
-                if tmuxSeen[s.id] != newest { tmuxSeen[s.id] = newest }
-                continue
-            }
-            let before = sessions.first { $0.id == s.id }?.tmux?.alerts?.last?.seq ?? 0
-            guard newest > before else { continue }
-            let unseen = tmuxUnseen(s)
-            guard !unseen.isEmpty else { continue }
-            let tmuxSession = t.target.split(separator: ":").first.map(String.init) ?? t.label
-            let title = unseen.count == 1 ? "tmux \(tmuxSession)" : "\(unseen.count) notifications in tmux \(tmuxSession)"
-            needs.append(s.id)
-            Notifier.post(session: s, title: title, body: unseen.map(\.text).joined(separator: "\n"))
-        }
-        return needs
-    }
-}
-
-/// An agent in a tmux pane nobody is attached to: what the pane shows, read-only and kept current.
-/// tmux keeps the agent; "Continue in dino" moves it over.
-struct TmuxLook: View {
-    @EnvironmentObject var model: DinoModel
-    @Environment(\.dismiss) private var dismiss
-    let session: FoundSession
-    @State private var screen = ""
-    @State private var gone = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                AgentBadge(agent: session.agent)
-                Text(session.title).font(.headline).lineLimit(1)
-                Spacer()
-                Text(session.tmux.map { "tmux \($0.label) · no client attached" } ?? "").font(.caption).foregroundStyle(.secondary)
-            }
-            ScrollView([.vertical, .horizontal]) {
-                Text(gone ? "That tmux pane is gone." : screen)
-                    .font(.system(.callout, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-            }
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-            HStack {
-                Text("Attach to its tmux session to type in it.").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                if session.unsure == nil {
-                    Button("Continue in dino…") {
-                        dismiss()
-                        model.confirmMove = session
-                    }
-                }
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(16)
-        .frame(width: 760, height: 520)
-        .task {
-            guard let place = session.tmux else { return }
-            while !Task.isCancelled {
-                let text = try? await Task.detached { try DinoConnection(path: DinoEnvironment.socketPath).tmuxScreen(place) }.value
-                if let text { if text != screen { screen = text } } else if !gone { gone = true }
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
-    }
-}
-
-/// Once, for someone whose tabs are mostly tmux: dino can show their agents in it and open new
-/// tabs in it (Settings → tmux). Gone for good once answered either way.
-struct TmuxSuggestion: View {
-    @EnvironmentObject var model: DinoModel
-    @AppStorage("tmux.suggested") private var answered = false
-    @Environment(\.openWindow) private var openWindow
-
-    var body: some View {
-        let shells = model.sessions.filter { $0.agent_id == "shell" && !$0.exited }
-        let inTmux = shells.filter { $0.tmux != nil }.count
-        if !answered, !model.tmuxOptionsOn, inTmux >= 2, inTmux * 2 > shells.count {
-            HStack(spacing: 8) {
-                Image(systemName: "rectangle.split.3x1").foregroundStyle(.secondary)
-                Text("You use tmux. dino can show your agents as tmux windows and open new tabs in tmux.")
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 8)
-                Button("Set Up…") {
-                    answered = true
-                    SettingsPane.tmux.select()
-                    openWindow(id: SettingsView.windowID)
-                }
-                Button("Not Now") { answered = true }
-            }
-            .font(.callout)
-            .controlSize(.small)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(.bar, ignoresSafeAreaEdges: [])
-            .overlay(alignment: .bottom) { Divider() }
-        }
     }
 }

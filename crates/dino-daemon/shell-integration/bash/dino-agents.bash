@@ -4,7 +4,7 @@
 # (hooks to this session, that statusline) into $DINO_CLAUDE_SETTINGS; they're read at each run, so
 # "Keep as terminal" and Settings → Agents take effect without a new shell. No hooks for a run with its own
 # --settings, or a one-off (-p, --version, subcommands); left alone altogether: a claude function of
-# the user's own, and tmux panes (tmux owns what runs there).
+# the user's own.
 #
 # While it reports (the settings file is there), its model calls go through dino's proxy too, for
 # its usage and limits: $DINO_CLAUDE_BASE_URL becomes its ANTHROPIC_BASE_URL, for that agent alone.
@@ -13,7 +13,7 @@
 # ANTHROPIC_BASE_URL of the user's own wins.
 # Written for bash 3.2 (macOS's /bin/bash) too.
 
-if [[ -z ${TMUX-} ]] && ! declare -F claude >/dev/null; then
+if ! declare -F claude >/dev/null; then
     _dino_agent_run() {
         local a
         for a in "$@"; do
@@ -46,8 +46,8 @@ fi
 # command line, as for a Codex dino starts. No file: shell agents off, "Keep as terminal", routing
 # off, an API-key login, or a provider of the user's own in Codex's config. Left alone: a run that
 # isn't a conversation (login, mcp, app-server, --version…), one naming a provider or profile of
-# its own, an OPENAI_BASE_URL of the user's, a codex function of their own, and tmux panes.
-if [[ -z ${TMUX-} ]] && ! declare -F codex >/dev/null; then
+# its own, an OPENAI_BASE_URL of the user's, and a codex function of their own.
+if ! declare -F codex >/dev/null; then
     _dino_codex_run() {
         [[ -z ${OPENAI_BASE_URL-} ]] || return 1
         local a prev=

@@ -131,8 +131,6 @@ final class DinoModel: ObservableObject {
     @Published var confirmMove: FoundSession?
     /// One asked to move that dino can't tell the conversation of: why it can't.
     @Published var unsureMove: FoundSession?
-    /// An agent in a tmux pane nobody is attached to: its screen, read-only (TmuxLook).
-    @Published var tmuxLook: FoundSession?
 
     /// The New Session sheet: agent, place, mode, model and effort.
     @Published var showNewSession = false
@@ -538,10 +536,6 @@ final class DinoModel: ObservableObject {
             return s
         }
         let appActive = NSApp.isActive
-        // Only when there's something new: mutating a published set announces a change even when
-        // it adds nothing, and this runs on every state, which redrew the window four times a second.
-        let tmuxNeeds = noteTmux(next) { appActive && $0.id == self.selected }
-        if !Set(tmuxNeeds).isSubset(of: attention) { attention.formUnion(tmuxNeeds) }
         noteUsing(next)
         for s in next {
             // Started with another agent, its own at its limit: said once, as it appears (a
@@ -891,11 +885,7 @@ final class DinoModel: ObservableObject {
             Task.detached {
                 guard let conn = try? DinoConnection(path: DinoEnvironment.socketPath),
                       var settings = try? conn.settings() else { return }
-                let tmux = settings.tmux
-                let shell = await MainActor.run {
-                    self.noteTmuxSettings(tmux)
-                    return GhosttyConfig.shellSetup
-                }
+                let shell = await MainActor.run { GhosttyConfig.shellSetup }
                 // The user's Ghostty `shell-integration` and its features, for the shells dinod
                 // starts (a dinod that knows them).
                 if settings.machine.shell_features != nil,
@@ -962,17 +952,14 @@ final class DinoModel: ObservableObject {
     /// `dir`: where on this Mac, instead of the current folder.
     /// `line`: for a shell, a line typed at its prompt once it's up; `label`: its name in the sidebar.
     /// `route`: on a provider's model (Settings → Providers) instead of the agent's own account.
-    /// `tmux`: for a shell, the tmux session it attaches to at its prompt (dinod types it, and keeps
-    /// a plain shell when tmux doesn't answer); `line` is that for a dinod that doesn't know it.
     /// `stay`: start this agent even while it's at its limit, not the one Settings → Agents names.
-    func newSession(_ launcher: LauncherInfo, worktree: Bool = false, controls: Controls = Controls(), host: String? = nil, remoteFolder: String = "", in dir: String? = nil, chosen: Bool = false, line: String? = nil, tmux: String? = nil, label: String? = nil, route: ProviderRoute? = nil, stay: Bool = false) {
+    func newSession(_ launcher: LauncherInfo, worktree: Bool = false, controls: Controls = Controls(), host: String? = nil, remoteFolder: String = "", in dir: String? = nil, chosen: Bool = false, line: String? = nil, label: String? = nil, route: ProviderRoute? = nil, stay: Bool = false) {
         guard let conn = connection else { return }
         var body: [String: Any] = [
             "type": "new", "launcher": launcher.short, "args": [], "cwd": dir ?? folder.path, "cols": 120, "rows": 40,
             "worktree": worktree, "controls": controls.json,
         ]
         if let line { body["prompt"] = line }
-        if let tmux { body["tmux"] = tmux }
         if let route { body["route"] = ["provider": route.provider, "model": route.model] }
         if stay { body["stay"] = true }
         // Picked or typed: dinod says if it isn't a folder there, rather than starting in home.
@@ -1013,24 +1000,8 @@ final class DinoModel: ObservableObject {
     @discardableResult
     func newShell() -> Bool {
         guard connection != nil, let l = launchers.first(where: { $0.short == "shell" }) else { return false }
-        // Settings → tmux: a new tab goes straight into that tmux session (kept here
-        // too, so the first tab at launch does, before dinod has answered).
-        let tabs = UserDefaults.standard.string(forKey: Self.tmuxTabsKey) ?? ""
-        let tmux = DinoSettings.Tmux.valid(tabs) ? tabs : nil
-        newSession(l, in: selectedSession.flatMap { $0.host == nil ? $0.shell_cwd : nil }, line: tmux.map { "tmux new -A -s \($0)" }, tmux: tmux)
+        newSession(l, in: selectedSession.flatMap { $0.host == nil ? $0.shell_cwd : nil })
         return true
-    }
-
-    static let tmuxTabsKey = "tmux.newTabs"
-
-    /// What Settings → tmux says, as dinod last had it.
-    private func noteTmuxSettings(_ t: DinoSettings.Tmux?) {
-        let t = t ?? .defaults
-        if UserDefaults.standard.string(forKey: Self.tmuxTabsKey) != t.new_tabs {
-            UserDefaults.standard.set(t.new_tabs, forKey: Self.tmuxTabsKey)
-        }
-        let on = t.show_agents || !t.new_tabs.isEmpty
-        if on != tmuxOptionsOn { tmuxOptionsOn = on }
     }
 
     /// Folders sessions recently started in on `host`, newest first. Kept by the app, not in
@@ -1060,20 +1031,12 @@ final class DinoModel: ObservableObject {
                     let ended = await MainActor.run { () -> Bool in
                         let before = Set(self.elsewhere.map(\.session_id))
                         let now = Set(running.map(\.session_id))
-                        // An agent in a tmux pane that just started asking: tell, once.
-                        let asked = Set(self.elsewhere.filter(\.asking).map(\.id))
-                        for f in running where f.asking && f.tmux != nil && !asked.contains(f.id) {
-                            Notifier.needsYou(key: "tmux-\(f.id)", title: "\(f.agentName) needs you", body: "\(f.title) · in \(f.terminal ?? "tmux")")
-                        }
-                        let asking = Set(running.filter(\.asking).map(\.id))
-                        for id in asked.subtracting(asking) { Notifier.answered(key: "tmux-\(id)") }
                         let rest = self.found.filter { $0.source != "running" && !now.contains($0.session_id) }
                         if running + rest != self.found { self.found = running + rest }
                         // One that stopped is a finished conversation now.
                         return self.showContinue && !before.subtracting(now).isEmpty
                     }
                     if ended { await self.loadFound(cloud: false) }
-                    await MainActor.run { self.updateBadge(self.sessions) }
                 }
                 // Answered or not, the sidebar needn't wait for it again.
                 if first {
@@ -1085,28 +1048,11 @@ final class DinoModel: ObservableObject {
         }
     }
 
-    /// The Dock badge: sessions asking for something, and agents asking in tmux panes.
+    /// The Dock badge: sessions asking for something.
     private func updateBadge(_ sessions: [SessionInfo]) {
-        let waiting = sessions.filter { status(of: $0) == .needsYou }.count + elsewhere.filter { $0.asking && $0.tmux != nil }.count
+        let waiting = sessions.filter { status(of: $0) == .needsYou }.count
         let badge = waiting > 0 ? "\(waiting)" : nil
         if NSApp.dockTile.badgeLabel != badge { NSApp.dockTile.badgeLabel = badge }
-    }
-
-    /// An agent in a tmux pane: brought to the front in the tmux client attached to its server
-    /// (and that dino tab, when the client runs in one), else shown read-only. tmux keeps it.
-    func showInTmux(_ f: FoundSession) {
-        guard let place = f.tmux else { return }
-        Task.detached {
-            let shown = try? DinoConnection(path: DinoEnvironment.socketPath).tmuxShow(place)
-            await MainActor.run {
-                if let id = shown?.session {
-                    self.select(id)
-                    NSApp.activate(ignoringOtherApps: true)
-                } else if shown?.tty == nil {
-                    self.tmuxLook = f
-                }
-            }
-        }
     }
 
     /// What's running on this Mac and the newest conversations, then cloud sessions (slower); for
@@ -1225,10 +1171,6 @@ final class DinoModel: ObservableObject {
     }
 
     var pendingSelect: String?
-    /// One of Settings → tmux's options is on (then dino stops suggesting them).
-    @Published var tmuxOptionsOn = false
-    /// Per shell running tmux: the newest of its bells and notifications seen (Tabs.swift).
-    @Published var tmuxSeen: [String: UInt64] = [:]
     /// The tabs along the top, by session id, in order (see Tabs.swift).
     @Published var tabs: [String] = UserDefaults.standard.stringArray(forKey: "tabs") ?? [] {
         didSet { if tabs != oldValue { UserDefaults.standard.set(tabs, forKey: "tabs") } }

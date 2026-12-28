@@ -77,8 +77,6 @@ struct DinoSettings: Codable, Equatable {
     var ssh: [String: SshHost]?
     /// The terminal's own choices, kept by dinod so they sync; nil from an older dinod.
     var terminal: Terminal?
-    /// For people who live in tmux; nil from an older dinod.
-    var tmux: Tmux?
     /// Features being tried out, by name, each a switch; nil from an older dinod. A map, so one
     /// this app doesn't know yet goes back to dinod as it came.
     var experimental: [String: Bool]?
@@ -89,22 +87,6 @@ struct DinoSettings: Codable, Equatable {
     /// Where each agent goes when its route hits a limit, by agent id; nil from an older dinod.
     /// Kept as JSON, so what a newer dinod adds goes back as it came (see `FallbackSetting`).
     var fallbacks: [String: [String: JSONValue]]?
-
-    struct Tmux: Codable, Equatable {
-        /// dino's agents as windows in your tmux, each running `dino attach`.
-        var show_agents: Bool
-        /// The session they go in; empty: the one you're attached to.
-        var session: String
-        /// New tabs attach to this tmux session; empty: they don't.
-        var new_tabs: String
-
-        static let defaults = Tmux(show_agents: false, session: "dino", new_tabs: "")
-
-        /// A name dino hands tmux as is (as dinod checks it): letters, digits, `-`, `_` and `.`.
-        static func valid(_ name: String) -> Bool {
-            !name.isEmpty && name.count <= 64 && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
-        }
-    }
 
     struct Terminal: Codable, Equatable {
         var start_with: String
@@ -548,7 +530,6 @@ private struct SettingsPage: View {
         case .shell: ShellPane()
         case .ai: Form { ShellAISection() }.formStyle(.grouped)
         case .quick: QuickTerminalPane()
-        case .tmux: Form { TmuxSection() }.formStyle(.grouped)
         case .agents: AgentsPane()
         case .defaults: AgentDefaultsPane()
         case .limits: LimitsPane()
@@ -907,9 +888,6 @@ private struct NotificationsPane: View {
 private struct ShellPane: View {
     @EnvironmentObject var store: SettingsStore
 
-    /// What loads dino's marks in zsh in tmux panes, for the user's .zshrc; dino never writes it there.
-    static let tmuxLine = #"[[ -n $TMUX ]] && source "${DINO_HOME:-$HOME/.config/dino}/shell-integration/zsh/dino-tmux.zsh" 2>/dev/null"#
-
     var body: some View {
         Form {
             Section {
@@ -933,18 +911,6 @@ private struct ShellPane: View {
                 .disabled(store.settings?.machine.shell_integration == false)
                 .orgLocked("machine.shell_agents")
                 .settingAnchor("shell-agents")
-            }
-            Section {
-                Text(Self.tmuxLine)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .settingAnchor("tmux-zsh")
-            } header: {
-                Text("zsh in tmux")
-            } footer: {
-                Footnote("For zsh in tmux to pass on exit codes and notifications, add this line to your .zshrc.")
             }
         }
         .formStyle(.grouped)
@@ -1142,91 +1108,6 @@ private struct PowerPane: View {
             LidSection()
         }
         .formStyle(.grouped)
-    }
-}
-
-/// Settings → tmux. For people who live in tmux, and theirs stays theirs: dino never
-/// edits its config, takes none of its keys, and only touches windows it made.
-private struct TmuxSection: View {
-    @EnvironmentObject var store: SettingsStore
-    @State private var session = ""
-    @State private var tabs = ""
-    @FocusState private var editing: Field?
-
-    private enum Field { case session, tabs }
-
-    private var tmux: DinoSettings.Tmux { store.settings?.tmux ?? .defaults }
-
-    private func change(_ edit: (inout DinoSettings.Tmux) -> Void) {
-        var t = tmux
-        edit(&t)
-        if t != tmux { store.update { $0.tmux = t } }
-    }
-
-    var body: some View {
-        Section {
-            Toggle(isOn: Binding(get: { tmux.show_agents }, set: { on in change { $0.show_agents = on } })) {
-                Text("Show agents in tmux")
-                Text("Reach them from anywhere with `tmux attach`.")
-            }
-            .settingAnchor("tmux-show")
-            if tmux.show_agents {
-                Picker("Put agents in", selection: Binding(
-                    get: { tmux.session.isEmpty ? "attached" : "named" },
-                    set: { v in change { $0.session = v == "attached" ? "" : (DinoSettings.Tmux.valid(session) ? session : "dino") } }
-                )) {
-                    Text("Their own tmux session").tag("named")
-                    Text("The tmux session you're attached to").tag("attached")
-                }
-                .settingAnchor("tmux-session")
-                if !tmux.session.isEmpty {
-                    name("Session", text: $session, field: .session)
-                }
-            }
-            Toggle(isOn: Binding(
-                get: { !tmux.new_tabs.isEmpty },
-                set: { on in change { $0.new_tabs = on ? (DinoSettings.Tmux.valid(tabs) ? tabs : "main") : "" } }
-            )) {
-                Text("New tabs open in tmux")
-            }
-            .settingAnchor("tmux-new-tabs")
-            if !tmux.new_tabs.isEmpty {
-                name("Session", text: $tabs, field: .tabs)
-            }
-        } footer: {
-            Footnote("To show agents in the tmux status bar, add: set -g status-right '#(dino status --tmux)'")
-        }
-        .disabled(store.settings == nil)
-        .onAppear {
-            session = tmux.session.isEmpty ? "dino" : tmux.session
-            tabs = tmux.new_tabs.isEmpty ? "main" : tmux.new_tabs
-        }
-        // A name is taken when you're done typing it, not letter by letter.
-        .onChange(of: editing) { was, _ in
-            if was == .session { commit(.session) }
-            if was == .tabs { commit(.tabs) }
-        }
-    }
-
-    private func name(_ label: String, text: Binding<String>, field: Field) -> some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            TextField(label, text: text)
-                .focused($editing, equals: field)
-                .onSubmit { commit(field) }
-            if !DinoSettings.Tmux.valid(text.wrappedValue) {
-                Text("Use only letters, digits, -, _ and .").font(.caption).foregroundStyle(.orange)
-            }
-        }
-    }
-
-    /// A name typed into a field that's showing. Focus leaving a field also commits it, and a
-    /// field goes away when its switch is turned off: that must not turn the switch back on.
-    private func commit(_ field: Field) {
-        switch field {
-        case .session where tmux.show_agents && !tmux.session.isEmpty && DinoSettings.Tmux.valid(session): change { $0.session = session }
-        case .tabs where !tmux.new_tabs.isEmpty && DinoSettings.Tmux.valid(tabs): change { $0.new_tabs = tabs }
-        default: break
-        }
     }
 }
 
@@ -1580,7 +1461,6 @@ private struct ManagedPane: View {
         case ("fallbacks", let r):
             let agent = agentName(r.split(separator: ".").first.map(String.init) ?? r)
             return make("When \(agent) Hits a Limit", .limits)
-        case ("tmux", _): return make(rest, .tmux)
         default: return make(path, nil)
         }
     }

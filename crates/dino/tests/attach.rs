@@ -1,4 +1,4 @@
-//! `dino attach --fresh`, as the app's panes, the quick terminal and tmux windows run it.
+//! `dino attach --fresh`, as the app's panes and the quick terminal run it.
 
 include!("../../../scripts/test_home.rs");
 
