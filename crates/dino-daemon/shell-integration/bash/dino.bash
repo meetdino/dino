@@ -3,7 +3,7 @@
 # Read what a login shell reads, then attach the hooks.
 
 # What an agent typed here gets from dino (dino-agents.bash) is this shell's alone: nothing it
-# starts, a tmux server among them, has it in its environment.
+# starts has it in its environment.
 export -n DINO_CLAUDE_SETTINGS DINO_CLAUDE_BASE_URL DINO_CODEX_ARGS
 
 [[ -r /etc/profile ]] && builtin source /etc/profile

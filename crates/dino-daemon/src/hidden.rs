@@ -89,21 +89,7 @@ mod tests {
     use super::*;
 
     fn found(source: Source, id: &str, pid: Option<u32>) -> FoundSession {
-        FoundSession {
-            source,
-            agent: "claude".into(),
-            session_id: id.into(),
-            title: String::new(),
-            cwd: None,
-            updated_at: 0,
-            pid,
-            status: None,
-            terminal: None,
-            args: vec![],
-            url: None,
-            tmux: None,
-            unsure: None,
-        }
+        FoundSession { source, agent: "claude".into(), session_id: id.into(), title: String::new(), cwd: None, updated_at: 0, pid, status: None, terminal: None, args: vec![], url: None, unsure: None }
     }
 
     #[test]

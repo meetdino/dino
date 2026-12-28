@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-const FILES: [(&str, &str); 16] = [
+const FILES: [(&str, &str); 14] = [
     ("bash/ghostty.bash", include_str!("../shell-integration/bash/ghostty.bash")),
     ("bash/bash-preexec.sh", include_str!("../shell-integration/bash/bash-preexec.sh")),
     ("bash/dino.bash", include_str!("../shell-integration/bash/dino.bash")),
@@ -16,9 +16,6 @@ const FILES: [(&str, &str); 16] = [
     ("zsh/.zshenv", include_str!("../shell-integration/zsh/.zshenv")),
     ("zsh/ghostty.zshenv", include_str!("../shell-integration/zsh/ghostty.zshenv")),
     ("zsh/ghostty-integration", include_str!("../shell-integration/zsh/ghostty-integration")),
-    ("zsh/dino-tmux-start.zsh", include_str!("../shell-integration/zsh/dino-tmux-start.zsh")),
-    // Not loaded by dino: for a .zshrc to load in tmux panes (see the file).
-    ("zsh/dino-tmux.zsh", include_str!("../shell-integration/zsh/dino-tmux.zsh")),
     ("zsh/dino-term.zsh", include_str!("../shell-integration/zsh/dino-term.zsh")),
     ("bash/dino-term.bash", include_str!("../shell-integration/bash/dino-term.bash")),
     ("zsh/dino-agents.zsh", include_str!("../shell-integration/zsh/dino-agents.zsh")),
@@ -218,8 +215,8 @@ mod tests {
     /// A Codex typed into a dino shell (bash 3.2 and zsh) runs with the arguments dinod wrote for
     /// it, the proxy's key in its environment alone, never on its command line; `codex resume` too.
     /// Left as typed: what isn't a conversation (login, --version, app-server…), a provider of the
-    /// user's own (-c model_provider, --profile, OPENAI_BASE_URL), no file from dinod, a codex
-    /// function of the user's own, and (bash) a tmux pane.
+    /// user's own (-c model_provider, --profile, OPENAI_BASE_URL), no file from dinod, and a
+    /// codex function of the user's own.
     #[test]
     fn a_codex_typed_in_a_dino_shell_goes_through_dino() {
         use std::os::unix::fs::PermissionsExt;
@@ -251,7 +248,6 @@ mod tests {
                     .args(["-c", &line])
                     .env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()))
                     .env("CODEX_HOME", &home)
-                    .env_remove("TMUX")
                     .env_remove("OPENAI_BASE_URL")
                     .env_remove("DINO_PROXY_KEY")
                     .output()
@@ -263,7 +259,6 @@ mod tests {
                     .args(["-c", &line])
                     .env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()))
                     .env("CODEX_HOME", &home)
-                    .env_remove("TMUX")
                     .env_remove("OPENAI_BASE_URL")
                     .env_remove("DINO_PROXY_KEY")
                     .output()
@@ -317,9 +312,6 @@ mod tests {
             let none = format!("source '{script}'; codex");
             let out = std::process::Command::new(shell).args(["-c", &none]).env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display())).env_remove("DINO_CODEX_ARGS").output().unwrap();
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "key=", "{shell}: outside a dino shell, as typed");
-            if shell.ends_with("bash") {
-                assert_eq!(run("TMUX=/tmp/x;", "codex"), plain(""), "tmux owns what runs there");
-            }
         }
         let _ = std::fs::remove_dir_all(dir);
     }

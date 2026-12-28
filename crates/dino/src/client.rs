@@ -189,7 +189,7 @@ pub fn request(req: &Request) -> io::Result<Response> {
 }
 
 /// The dinod `dino attach` attaches to. In a surface dino made for the session (`--fresh`: an app
-/// pane, the quick terminal, a tmux window) only a running one, waited for as a reattach waits:
+/// pane, the quick terminal) only a running one, waited for as a reattach waits:
 /// what made the surface starts dinod, with its own environment (the app's `dino ping`, launchd).
 /// Ghostty runs a pane's command under login(1), which sets HOME to the user's own, so a dinod
 /// started from a pane for a second dino (a test's own HOME and DINO_HOME) would resume its

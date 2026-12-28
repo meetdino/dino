@@ -56,7 +56,7 @@ const USAGE: &str = "Sessions
   dino [<agent> [args...]]          open the app, or start an agent in this folder
   dino <folder> [<agent> [args...]] open a shell or an agent in that folder, in the app
   dino ls [--usage] [--json]        list sessions, the ones that need you first
-  dino status [--tmux]              sum up agents in a line; --tmux for tmux's status bar
+  dino status                       sum up agents in a line
   dino new [--worktree] [--stay] <agent> [--on <provider> <model>] [args...]
                                     start a session in the background and print its id; `claude -p
                                     --resume <id> \"…\"` on a conversation a session has open is given
@@ -124,7 +124,7 @@ fn linux_usage() -> String {
 }
 
 const COMMAND_USAGE: &[(&str, &str)] = &[
-    ("status", "dino status [--tmux]"),
+    ("status", "dino status"),
     ("new", "dino new [--worktree] [--stay] <agent> [--on <provider> <model>] [args...]"),
     ("attach", "dino attach <id>"),
     ("tui", "dino tui [args...]"),
@@ -250,7 +250,7 @@ fn dino() -> anyhow::Result<()> {
         }
         Some("ls") => return cmd_ls(&cli[1..]),
         Some("tui") => return tui::run(&cli[1..]),
-        Some("status") => return cmd_status(cli.iter().any(|a| a == "--tmux")),
+        Some("status") => return cmd_status(),
         Some("mcp") => return mcp::serve(cli.iter().any(|a| a == "--read-only")),
         Some("whatsapp") => return whatsapp::run(&cli[1..]),
         // Wired in by dinod around the user's own statusline (see `dino_core::statusline`).
@@ -318,7 +318,6 @@ fn dino() -> anyhow::Result<()> {
                 run_in: client::session(),
                 route,
                 reveal: false,
-                tmux: None,
                 stay,
                 chosen: false,
             };
@@ -522,7 +521,6 @@ fn cmd_open(folder: &str, rest: &[String]) -> anyhow::Result<()> {
         run_in: client::session(),
         route: None,
         reveal: true,
-        tmux: None,
         stay: false,
         chosen: false,
     };
@@ -610,26 +608,18 @@ fn unknown_agent(name: &str, command: bool) -> anyhow::Error {
     }
 }
 
-/// What the agents are up to, in a line: `dino status --tmux` is short, for tmux's status bar
-/// (`set -g status-right '#(dino status --tmux)'`), and prints nothing when nothing needs saying.
-/// Without it, the agents that need you, with what they ask, and those working, under the line.
-/// It never starts dinod: a status bar asks every few seconds.
-fn cmd_status(tmux: bool) -> anyhow::Result<()> {
+/// What the agents are up to, in a line, and under it those that need you, with what they ask, and
+/// those working. It never starts dinod.
+fn cmd_status() -> anyhow::Result<()> {
     if std::os::unix::net::UnixStream::connect(dino_core::ipc::socket_path()).is_err() {
-        if !tmux {
-            println!("No agents are running. Start one with `dino claude`.");
-        }
+        println!("No agents are running. Start one with `dino claude`.");
         return Ok(());
     }
     let Response::State { sessions, power, .. } = client::request(&Request::State)? else { return Err(unexpected()) };
     let mut agents: Vec<_> = sessions.iter().filter(|s| status::is_agent(s) && !s.exited).map(|s| (SessionStatus::of(s), s)).collect();
     agents.sort_by_key(|(st, s)| (*st, id_order(&s.id)));
     let count = |want: SessionStatus| agents.iter().filter(|(st, _)| *st == want).count();
-    let line = status_line(tmux, agents.len(), count(SessionStatus::NeedsYou), count(SessionStatus::Working));
-    if tmux {
-        println!("{line}");
-        return Ok(());
-    }
+    let line = status_line(agents.len(), count(SessionStatus::NeedsYou), count(SessionStatus::Working));
     let cols = [Column::keep("ID"), Column::keep("STATUS"), Column::end("NAME", 12), Column::end("ASKS", 12)];
     let rows: Vec<_> = agents
         .iter()
@@ -659,7 +649,7 @@ fn cmd_status(tmux: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn status_line(tmux: bool, agents: usize, needs: usize, working: usize) -> String {
+fn status_line(agents: usize, needs: usize, working: usize) -> String {
     let mut parts = vec![];
     if needs > 0 {
         parts.push(format!("{needs} {}", if needs == 1 { "needs you" } else { "need you" }));
@@ -667,12 +657,13 @@ fn status_line(tmux: bool, agents: usize, needs: usize, working: usize) -> Strin
     if working > 0 {
         parts.push(format!("{working} working"));
     }
-    match (tmux, parts.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => format!("dino: {}", parts.join(" · ")),
-        (false, true) if agents == 0 => "No agents running. Start one with `dino claude`.".into(),
-        (false, true) => format!("{agents} {}, none working", if agents == 1 { "agent" } else { "agents" }),
-        (false, false) => format!("{agents} {}: {}", if agents == 1 { "agent" } else { "agents" }, parts.join(", ")),
+    let of = format!("{agents} {}", if agents == 1 { "agent" } else { "agents" });
+    if !parts.is_empty() {
+        format!("{of}: {}", parts.join(", "))
+    } else if agents == 0 {
+        "No agents running. Start one with `dino claude`.".into()
+    } else {
+        format!("{of}, none working")
     }
 }
 
@@ -1589,7 +1580,7 @@ fn count(n: u32, thing: &str) -> String {
 
 const FOUND_HELP: &str = "usage: dino found [--all] [--json]
 
-List agent sessions dino didn't start: running in other terminals (tmux too), recent ones on this
+List agent sessions dino didn't start: running in other terminals, recent ones on this
 Mac, and Claude Code on the web. `dino continue <id>` continues one in dino.
 
   --all    list every recent session, not only the newest 25
@@ -1651,9 +1642,8 @@ fn cmd_found(args: &[String]) -> anyhow::Result<()> {
     let running: Vec<_> = sessions.iter().filter(|f| f.source == Source::Running).collect();
     if !running.is_empty() {
         section("Running in other terminals");
-        let place = |f: &dino_core::found::FoundSession| f.tmux.as_ref().map(|t| format!("tmux {}", t.label)).or_else(|| f.terminal.clone());
         // Which terminal, when dino can tell for any of them.
-        let any_place = running.iter().any(|f| place(f).is_some());
+        let any_place = running.iter().any(|f| f.terminal.is_some());
         let mut cols = vec![Column::keep("ID"), Column::keep("AGENT"), Column::end("TITLE", 16), Column::path("FOLDER", 12), Column::keep("STATUS")];
         if any_place {
             cols.push(Column::end("TERMINAL", 8));
@@ -1675,7 +1665,7 @@ fn cmd_found(args: &[String]) -> anyhow::Result<()> {
                     r.push(Cell::status(state));
                 }
                 if any_place {
-                    r.push(Cell::new(printable(&place(f).unwrap_or_default())).paint(Paint::Dim));
+                    r.push(Cell::new(printable(f.terminal.as_deref().unwrap_or_default())).paint(Paint::Dim));
                 }
                 r
             })
@@ -1813,9 +1803,7 @@ fn continue_target(sessions: &[dino_core::found::FoundSession], prefix: &str) ->
                 .iter()
                 .map(|(_, f)| {
                     let mut location = f.cwd.as_deref().map(out::short_path).unwrap_or_else(|| "unknown folder".into());
-                    if let Some(tmux) = &f.tmux {
-                        location.push_str(&format!(" (tmux {})", tmux.label));
-                    } else if let Some(terminal) = &f.terminal {
+                    if let Some(terminal) = &f.terminal {
                         location.push_str(&format!(" ({terminal})"));
                     }
                     format!("  {} | {} | {} | {}", printable(&f.session_id), printable(&f.agent), printable(&f.title), printable(&location))
@@ -1868,7 +1856,6 @@ mod tests {
             terminal: None,
             args: Vec::new(),
             url: None,
-            tmux: None,
             unsure: None,
         }
     }
@@ -1903,12 +1890,10 @@ mod tests {
 
     #[test]
     fn status_says_what_needs_saying() {
-        // tmux's status bar: nothing when nothing is going on.
-        assert_eq!(status_line(true, 3, 0, 0), "");
-        assert_eq!(status_line(true, 3, 1, 2), "dino: 1 needs you · 2 working");
-        assert_eq!(status_line(true, 3, 2, 0), "dino: 2 need you");
-        assert_eq!(status_line(false, 1, 0, 0), "1 agent, none working");
-        assert_eq!(status_line(false, 4, 0, 1), "4 agents: 1 working");
+        assert_eq!(status_line(1, 0, 0), "1 agent, none working");
+        assert_eq!(status_line(4, 0, 1), "4 agents: 1 working");
+        assert_eq!(status_line(4, 1, 2), "4 agents: 1 needs you, 2 working");
+        assert_eq!(status_line(3, 2, 0), "3 agents: 2 need you");
     }
 
     /// On Linux, plain `dino` opens dino-tui: the help says so, not that it opens an app.

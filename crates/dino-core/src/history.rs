@@ -518,7 +518,7 @@ pub(crate) fn modified(p: &Path) -> u64 {
 
 /// A conversation on disk that nothing is running.
 pub(crate) fn recent(agent: &str, session_id: String, title: String, cwd: Option<String>, updated_at: u64) -> FoundSession {
-    FoundSession { source: Source::Recent, agent: agent.into(), session_id, title, cwd, updated_at, pid: None, status: None, terminal: None, args: vec![], url: None, tmux: None, unsure: None }
+    FoundSession { source: Source::Recent, agent: agent.into(), session_id, title, cwd, updated_at, pid: None, status: None, terminal: None, args: vec![], url: None, unsure: None }
 }
 
 /// The conversations on disk that aren't running (those are in `running`), newest first: the

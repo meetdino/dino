@@ -67,8 +67,12 @@ pub(crate) fn is_build(name: &str) -> bool {
     BUILD_TOOLS.contains(&name)
 }
 
-/// Terminal multiplexers: their server outlives the terminal that started it, on purpose.
-const MULTIPLEXERS: &[&str] = &["tmux", "screen", "zellij", "tmate", "abduco", "dtach"];
+/// A terminal multiplexer: its server, with what runs in it, outlives the terminal that started it,
+/// on purpose, and closing a terminal with its client in only detaches that. On Linux tmux's own
+/// name for itself says which it is (`tmux: server`).
+pub(crate) fn is_multiplexer(name: &str) -> bool {
+    ["tmux", "screen", "zellij", "tmate", "abduco", "dtach"].contains(&name.split(':').next().unwrap_or_default())
+}
 
 /// What a process's environment says about it.
 #[derive(Clone, Debug, PartialEq)]
@@ -153,7 +157,7 @@ impl Look {
                 // Under this dinod: one of its sessions' own.
                 return depth == 0;
             }
-            if MULTIPLEXERS.contains(&p.name.as_str()) {
+            if is_multiplexer(&p.name) {
                 return true;
             }
             if procinfo::is_dinod(at, &p.name) && (depth > 0 || dinod_home(at).is_none_or(|h| h == self.home)) {

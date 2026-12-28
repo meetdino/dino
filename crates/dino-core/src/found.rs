@@ -40,9 +40,6 @@ pub struct FoundSession {
     pub terminal: Option<String>,
     pub args: Vec<String>,
     pub url: Option<String>,
-    /// Running in a tmux pane: where, so dino can show it there (tmux owns it; dino only watches).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tmux: Option<TmuxPlace>,
     /// Running, but dino can't tell which conversation it's on (Codex's shared server runs every
     /// terminal's Codex, and more than one fits): nothing to continue, `session_id` is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,21 +53,6 @@ pub struct Unsure {
     pub why: String,
     /// The conversations it may be on.
     pub maybe: Vec<String>,
-}
-
-/// The tmux pane an agent runs in.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct TmuxPlace {
-    /// The server's socket.
-    pub socket: String,
-    /// The pane's id (`%3`): stays the same as windows and panes move.
-    pub pane: String,
-    /// `session:window.pane`, as it is now.
-    pub target: String,
-    /// `session:window name`, for people.
-    pub label: String,
-    /// A client is attached to the pane's session, so showing it moves a real tmux on screen.
-    pub attached: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -198,7 +180,6 @@ pub(crate) fn by_hand(agent: &str, pid: u32) -> FoundSession {
         terminal: Some("dino".into()),
         args: vec![],
         url: None,
-        tmux: None,
         unsure: None,
     }
 }

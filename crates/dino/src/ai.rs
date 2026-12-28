@@ -571,7 +571,6 @@ fn agent(o: &Opts) -> anyhow::Result<()> {
         run_in: None,
         route: None,
         reveal: false,
-        tmux: None,
         stay: false,
         chosen: false,
     };

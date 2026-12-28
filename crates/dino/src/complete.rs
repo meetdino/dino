@@ -68,7 +68,7 @@ struct Command {
 
 const COMMANDS: &[Command] = &[
     Command { name: "ls", about: "list sessions, the ones that need you first", flags: &[("--usage", "add each session's tokens", None), ("--json", "print JSON", None), HELP], args: &[] },
-    Command { name: "status", about: "sum up agents in a line", flags: &[("--tmux", "short, for tmux's status bar", None), HELP], args: &[] },
+    Command { name: "status", about: "sum up agents in a line", flags: &[HELP], args: &[] },
     Command {
         name: "new",
         about: "start a session in the background and print its id",

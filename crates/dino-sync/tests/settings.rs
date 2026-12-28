@@ -136,6 +136,22 @@ fn diff_writes_and_deletes() {
     assert_eq!(changes.len(), 3);
 }
 
+/// A collection only another version of dino has (`tmux`, which older ones do) isn't this one's to
+/// delete: taken from the account and then compared with this Mac's settings, it stays.
+#[test]
+fn another_versions_settings_stay_in_the_account() {
+    let (r, p) = mac(&[]);
+    let mut old = Settings::default();
+    old.terminal.appearance = "dark".into();
+    let mut account = flatten(&old, &r);
+    account.insert(RecordId::new("tmux", "show_agents"), json!(true));
+    account.insert(RecordId::new("tmux", "session"), json!("work"));
+    let here = unflatten(&Settings::default(), &account, &p, &r).settings;
+    assert_eq!(here, old);
+    assert!(diff(&account, &flatten(&here, &r)).is_empty());
+    assert_eq!(describe(&account), ["1 terminal setting", "2 other settings"]);
+}
+
 #[test]
 fn values_a_newer_dino_shapes_differently_are_skipped() {
     let (r, p) = mac(&[]);

@@ -567,7 +567,6 @@ struct ContentView: View {
         } detail: {
             HSplitView {
                 VStack(spacing: 0) {
-                    TmuxSuggestion()
                     ComputerUseBanner()
                     UpdateBanner()
                     Terminals()
@@ -585,7 +584,6 @@ struct ContentView: View {
         .sheet(isPresented: $model.showContinue) { ContinueSheet() }
         .sheet(isPresented: $model.showNewSession) { NewSessionSheet() }
         .sheet(item: $model.startRequest) { StartSessionSheet(request: $0) }
-        .sheet(item: $model.tmuxLook) { TmuxLook(session: $0) }
         .sheet(isPresented: $model.showNewProject) { NewProjectSheet() }
         .sheet(isPresented: $model.showConnectToMac) { ConnectToMacSheet() }
         .sheet(isPresented: $model.showShortcuts) { ShortcutSheet() }
@@ -983,7 +981,7 @@ struct Sidebar: View {
                 return
             }
             highlighted = nil
-            if tag.hasPrefix("tmux:") || tag.hasPrefix("move:") {
+            if tag.hasPrefix("move:") {
                 // Another terminal's agent: a click acts on it; arrowing past it only highlights
                 // it (Return acts, see primaryAction below), so no question pops up on the way.
                 if !keys { actOnElsewhere(tag) }
@@ -1065,8 +1063,7 @@ struct Sidebar: View {
                     if open {
                         // The newest few (the list comes newest first), the rest on asking.
                         ForEach(allElsewhere ? elsewhere : Array(elsewhere.prefix(Self.elsewhereShown))) { f in
-                            // In a tmux pane: a click shows it there (tmux keeps it); elsewhere it moves to dino.
-                            ElsewhereRow(session: f).tag(f.tmux != nil ? "tmux:\(f.id)" : "move:\(f.id)")
+                            ElsewhereRow(session: f).tag("move:\(f.id)")
                         }
                         if elsewhere.count > Self.elsewhereShown {
                             Button { allElsewhere.toggle() } label: {
@@ -1115,7 +1112,7 @@ struct Sidebar: View {
         // keep their own menus; this adds none.
         .contextMenu(forSelectionType: String.self, menu: { _ in EmptyView() }, primaryAction: { tags in
             let returnKey = NSApp.currentEvent?.type == .keyDown
-            if tags.count == 1, let tag = tags.first, tag.hasPrefix("tmux:") || tag.hasPrefix("move:") {
+            if tags.count == 1, let tag = tags.first, tag.hasPrefix("move:") {
                 actOnElsewhere(tag)
             } else if tags.count == 1, let tag = tags.first, tag.hasPrefix("task:") {
                 // Return; a click already opened it (see the selection above).
@@ -1176,13 +1173,9 @@ struct Sidebar: View {
             .selectionDisabled()
     }
 
-    /// An agent running in another terminal: shown where tmux keeps it, or offered to move to dino.
+    /// An agent running in another terminal: offered to move to dino.
     private func actOnElsewhere(_ tag: String) {
-        if tag.hasPrefix("tmux:") {
-            if let f = model.elsewhere.first(where: { "tmux:\($0.id)" == tag }) { model.showInTmux(f) }
-        } else {
-            if let f = model.elsewhere.first(where: { "move:\($0.id)" == tag }) { model.askToMove(f) }
-        }
+        if let f = model.elsewhere.first(where: { "move:\($0.id)" == tag }) { model.askToMove(f) }
     }
 
     var body: some View {
@@ -1762,7 +1755,7 @@ struct AgentBadge: View {
 /// anywhere on it closes or opens the section.
 struct ElsewhereHeading: View {
     let count: Int
-    /// Of them, asking for something in their tmux pane: said on the heading while it's closed.
+    /// Of them, asking for something in their terminals: said on the heading while it's closed.
     var asking = 0
     @Binding var open: Bool
 
@@ -1811,10 +1804,7 @@ struct ElsewhereRow: View {
             Spacer()
             if session.asking {
                 Image(systemName: "exclamationmark.circle.fill").foregroundStyle(SessionStatus.needsYou.color)
-                    .help("Needs you in tmux. Click to go there.")
-            } else if session.tmux != nil {
-                Image(systemName: "rectangle.split.2x1").foregroundStyle(.secondary)
-                    .help("Running in tmux. Click to show it there.")
+                    .help("Needs you there. Click to continue this session in dino")
             } else if let unsure = session.unsure {
                 Image(systemName: "questionmark.circle").foregroundStyle(.secondary)
                     .help(unsure.why)
@@ -1829,9 +1819,6 @@ struct ElsewhereRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(title), \(session.agentName), \(whereText(session))")
         .contextMenu {
-            if session.tmux != nil {
-                Button("Show in tmux") { model.showInTmux(session) }
-            }
             Button(session.unsure == nil ? "Continue in dino…" : "Why dino Can't Continue It…") { model.askToMove(session) }
             Divider()
             // Until it ends; the session browser's Show Hidden brings it back sooner.

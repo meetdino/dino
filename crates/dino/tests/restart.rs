@@ -1,6 +1,6 @@
 //! `dino restart`, as an update runs it once the new dino is in place: dinod becomes that dino in
 //! place and its sessions go on in their terminals, the same programs; whenever that doesn't come
-//! through, dinod starts as after `dino stop` and they resume.
+//! through, dinod starts as after `dino stop` and they resume. And what outlives a session.
 
 include!("../../../scripts/test_home.rs");
 
@@ -219,6 +219,95 @@ fn a_turn_under_way_is_still_one_after_dinod_becomes_another_dino() {
         assert_eq!(activity().as_deref(), Some("working"));
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// A tmux server on a socket of the test's own, ended with what runs in it.
+struct Tmux<'a>(&'a Dir, PathBuf);
+
+impl Tmux<'_> {
+    /// Its folder for sockets is the test's too.
+    const NAME: &'static str = "outlives";
+
+    fn run(&self, args: &[&str]) -> String {
+        let mut cmd = self.0.command(self.1.to_str().unwrap(), &["-L", Self::NAME]);
+        let out = cmd.env("TMUX_TMPDIR", &self.0.0).args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+}
+
+impl Drop for Tmux<'_> {
+    fn drop(&mut self) {
+        self.run(&["kill-server"]);
+    }
+}
+
+/// A tmux server started in a session outlives it, as it does any terminal's: through a hand-over,
+/// the session's close and dinod's end. With its client in front, closing the tab would stop
+/// nothing, so nothing is said to run there (the app asks first when something is); a program in
+/// front is said, as ever.
+#[test]
+fn a_tmux_started_in_a_session_outlives_it() {
+    let Some(bin) = ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"].iter().map(PathBuf::from).find(|p| p.exists()) else {
+        eprintln!("skipped: needs tmux");
+        return;
+    };
+    let dir = Dir::new("tmux", None);
+    let tmux = Tmux(&dir, bin);
+    let wait = |what: &str, is: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !is() {
+            assert!(Instant::now() < until, "never: {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let said = |id: &str| {
+        let Response::Foreground { foreground } = dir.ask(&Request::Foreground { id: id.into() }) else { panic!("no foreground") };
+        let Response::State { sessions, .. } = dir.ask(&Request::State) else { panic!("no state") };
+        let s = sessions.into_iter().find(|s| s.id == id).unwrap();
+        (foreground.map(|f| f.name), s.running, s.foreground.map(|f| f.name))
+    };
+    let typed = format!("TMUX_TMPDIR={} {} -L {} -f /dev/null", dir.0.display(), tmux.1.display(), Tmux::NAME);
+
+    let (tab, other) = (dir.shell(), dir.shell());
+    dir.type_in(&other, "sleep 600\r");
+    wait("a program in front is said", &|| said(&other) == (Some("sleep".into()), true, Some("sleep".into())));
+    dir.type_in(&tab, &format!("{typed} new -s work 'exec sleep 601'\r"));
+    wait("its client is in front", &|| tmux.run(&["list-clients", "-F", "#{client_session}"]) == "work");
+    // And one nothing is attached to, as an agent starts them.
+    tmux.run(&["new-session", "-d", "-s", "job", "exec sleep 602"]);
+    let runs = || tmux.run(&["list-panes", "-a", "-F", "#{session_name} #{pane_pid}"]);
+    let before = runs();
+    assert_eq!(before.lines().count(), 2, "{before}");
+    let nothing_said = |when: &str| {
+        // Longer than dinod takes to look at its shells again.
+        for _ in 0..30 {
+            assert_eq!(said(&tab), (None, false, None), "{when}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    nothing_said("attached");
+
+    assert!(dir.restart().contains("kept running"));
+    nothing_said("after a hand-over");
+    assert_eq!(tmux.run(&["list-clients", "-F", "#{client_session}"]), "work", "its client goes on too");
+
+    // Longer than dinod waits before it kills what doesn't end.
+    let outlives = |what: &str| {
+        for _ in 0..80 {
+            assert_eq!(runs(), before, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    assert!(dir.dino(&["kill", &tab]).status.success());
+    wait("its client left", &|| tmux.run(&["list-clients"]).is_empty());
+    outlives("the session closed");
+    dir.type_in(&dir.shell(), &format!("{typed} attach -t job\r"));
+    wait("a client again", &|| tmux.run(&["list-clients", "-F", "#{client_session}"]) == "job");
+    assert!(dir.dino(&["stop"]).status.success());
+    wait("dinod stopped", &|| UnixStream::connect(dir.socket()).is_err());
+    // Starts it again, the sessions before with it.
+    dir.shell();
+    outlives("dinod stopped and started");
 }
 
 /// Text typed into a session and not sent is still known to be there to the dino that takes
