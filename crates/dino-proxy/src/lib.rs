@@ -325,11 +325,14 @@ pub struct Subagent {
 }
 
 /// One rolling subscription window, e.g. Claude's 5h or 7d.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Window {
     pub utilization: f32,
     pub resets_at: Option<u64>,
     pub status: Option<String>,
+    /// When the provider last said its use (unix seconds); `None` from an older dino.
+    #[serde(default)]
+    pub seen_at: Option<u64>,
 }
 
 impl Window {
@@ -442,7 +445,7 @@ pub struct Stats {
     calls: Mutex<Vec<Call>>,
     /// The organization Anthropic said answered a subscription's calls, by the same key as
     /// `quotas`: which Claude account a token is, without asking anything more of Anthropic.
-    orgs: Mutex<HashMap<String, String>>,
+    pub orgs: Mutex<HashMap<String, String>>,
     /// Output tokens per second across every session, live (see `rate`).
     pub rate: rate::Rate,
 }
@@ -665,6 +668,14 @@ impl Stats {
         self.quotas.lock().unwrap().get(provider).cloned()
     }
 
+    /// Claude Code's own sign-in is another account now: forget what's known of the one before,
+    /// its windows and its limit.
+    pub fn forget_own(&self) {
+        self.quotas.lock().unwrap().remove("anthropic");
+        self.orgs.lock().unwrap().remove("anthropic");
+        self.limited.lock().unwrap().retain(|k, l| !k.starts_with("anthropic#") || accounts::is_key(k) || l.name != fallback::CLAUDE);
+    }
+
     /// The organization that last answered a subscription's call kept under `key` (see `quotas`).
     pub fn org(&self, key: &str) -> Option<String> {
         self.orgs.lock().unwrap().get(key).cloned()
@@ -807,6 +818,10 @@ impl Proxy {
         stats.sessions.lock().unwrap().extend(sessions);
         *stats.limited.lock().unwrap() = serde_json::from_value(kept.limited).unwrap_or_default();
         *stats.quotas.lock().unwrap() = serde_json::from_value(kept.quotas).unwrap_or_default();
+        // An older dino's windows don't say when they were reported: not known, until a call says.
+        for q in stats.quotas.lock().unwrap().values_mut() {
+            q.windows.retain(|(_, w)| w.seen_at.is_some());
+        }
         let keys = Arc::new(RwLock::new(keys));
         let budget = Arc::new(AtomicU64::new(0));
         let state = AppState {
@@ -1632,12 +1647,13 @@ async fn forward(State(st): State<AppState>, Path((key, session, provider, rest)
                 if st.stats.limited_for(&key, scope.as_deref()).is_none() {
                     note(format_args!("{session} {name} refused {}: {}", model.as_deref().unwrap_or("a call"), refusal_headers(status.as_u16(), &headers)));
                 }
+                // First, as it may be the first call since Claude Code signed in as someone else.
+                record_quota(&st.stats, &quota_of(&account), &headers);
                 st.stats.mark_limited(&key, &name, &t, fallback::one_model(scope.as_deref(), &headers));
                 // Another account's sign-in refused is never passed on: the agent would take it for its own.
                 if t.kind != fallback::Kind::SignedOut {
                     st.stats.refusals.lock().unwrap().insert(key.clone(), Refusal { status, headers: headers.clone(), text: text.clone() });
                 }
-                record_quota(&st.stats, &quota_of(&account), &headers);
                 // Codex's conversation goes on with another account: its encrypted reasoning stays
                 // behind (as above).
                 let next_body = if codex { fallback::without_encrypted_reasoning(&body).unwrap_or_else(|| body.clone()) } else { body.clone() };
@@ -2526,6 +2542,9 @@ fn quota_key(provider: &str, account: Option<&str>) -> String {
     account.map_or_else(|| provider.to_string(), str::to_string)
 }
 
+/// Which account answered, as far as Anthropic says: its organization (a team's seats share one).
+const ORG: &str = "anthropic-organization-id";
+
 /// Subscription windows from response headers: Claude's `anthropic-ratelimit-unified-5h-utilization`
 /// and friends, or Codex's `x-codex-primary-used-percent` / `-window-minutes` / `-reset-at`.
 fn record_quota(stats: &Stats, provider: &str, headers: &HeaderMap) {
@@ -2537,22 +2556,42 @@ fn record_quota(stats: &Stats, provider: &str, headers: &HeaderMap) {
     if !headers.keys().any(|n| n.as_str().starts_with(PREFIX)) {
         return;
     }
-    if let Some(org) = headers.get("anthropic-organization-id").and_then(|v| v.to_str().ok()).filter(|o| !o.is_empty()) {
+    if let Some(org) = headers.get(ORG).and_then(|v| v.to_str().ok()).filter(|o| !o.is_empty()) {
+        // (Not known since dino started: what it took over may be another account's too.)
+        if provider == "anthropic" && stats.org(provider).as_deref() != Some(org) {
+            stats.forget_own();
+        }
         stats.orgs.lock().unwrap().insert(provider.to_string(), org.to_string());
     }
     // On top of what was known: a refusal may say only which window refused, not the others' use.
     let mut windows: HashMap<String, Window> = stats.quotas.lock().unwrap().get(provider).map(|q| q.windows.iter().cloned().collect()).unwrap_or_default();
+    let now = fallback::now();
+    let mut named: HashMap<&str, Window> = HashMap::new();
     for (name, value) in headers {
         let Some(rest) = name.as_str().strip_prefix(PREFIX) else { continue };
         let Some((window, field)) = rest.split_once('-') else { continue };
         let Ok(value) = value.to_str() else { continue };
-        let w = windows.entry(window.to_string()).or_insert(Window { utilization: 0.0, resets_at: None, status: None });
+        let w = named.entry(window).or_default();
         match field {
-            "utilization" => w.utilization = value.parse().unwrap_or(0.0),
+            "utilization" => {
+                if let Ok(used) = value.parse() {
+                    (w.utilization, w.seen_at) = (used, Some(now));
+                }
+            }
             "reset" => w.resets_at = value.parse().ok(),
             "status" => w.status = Some(value.to_string()),
             _ => {}
         }
+    }
+    for (name, mut w) in named {
+        let was = windows.remove(name);
+        w.resets_at = w.resets_at.or(was.as_ref().and_then(|was| was.resets_at));
+        // Its use not said: as last said, unless it began anew since, which leaves it unknown.
+        if w.seen_at.is_none() {
+            let Some(was) = was.filter(|was| w.resets_at == was.resets_at) else { continue };
+            (w.utilization, w.seen_at) = (was.utilization, was.seen_at);
+        }
+        windows.insert(name.to_string(), w);
     }
     // Only windows: `-overage-status`, `-representative-claim` and `-fallback-percentage` share the
     // prefix but have no reset to count down to.
@@ -2580,7 +2619,7 @@ fn codex_windows(headers: &HeaderMap) -> Option<Vec<(String, Window)>> {
             m => format!("{m}m"),
         };
         let resets_at = get(format!("x-codex-{which}-reset-at")).and_then(|t| t.parse().ok());
-        out.push((name, Window { utilization: used / 100.0, resets_at, status: None }));
+        out.push((name, Window { utilization: used / 100.0, resets_at, status: None, seen_at: Some(fallback::now()) }));
     }
     (!out.is_empty()).then_some(out)
 }
@@ -3071,8 +3110,9 @@ mod tests {
         let hook = before.remote_hook_url("8", "its-token", 4000);
         let spent = fallback::Limited { name: "Claude".into(), kind: fallback::Kind::Quota, said: "spent".into(), resets_at: Some(9), retry_at: 9, model: None };
         before.stats.limited.lock().unwrap().insert("anthropic".into(), spent.clone());
-        let window = Window { utilization: 0.5, resets_at: Some(9), status: None };
-        before.stats.quotas.lock().unwrap().insert("anthropic".into(), Quota { windows: vec![("5h".into(), window)] });
+        let window = |seen_at| Window { utilization: 0.5, resets_at: Some(9), status: None, seen_at };
+        // One from an older dino, which didn't say when it was reported, isn't known.
+        before.stats.quotas.lock().unwrap().insert("anthropic".into(), Quota { windows: vec![("5h".into(), window(Some(8))), ("7d".into(), window(None))] });
         let mut kept = serde_json::to_value(before.kept()).unwrap();
         kept["sessions"]["9"] = json!({"activity": 3});
         let (listener, remote) = before.listeners();
@@ -3088,7 +3128,8 @@ mod tests {
         assert_eq!((s.agent_mode.as_deref(), s.todos.len()), (Some("plan"), 1));
         assert!(after.stats.session("9").activity.is_none());
         assert_eq!(after.stats.limited.lock().unwrap().get("anthropic"), Some(&spent));
-        assert_eq!(after.stats.quotas.lock().unwrap()["anthropic"].windows[0].1.utilization, 0.5);
+        let windows = after.stats.quota("anthropic").unwrap().windows;
+        assert_eq!(windows.iter().map(|(n, w)| (n.as_str(), w.utilization)).collect::<Vec<_>>(), [("5h", 0.5)]);
     }
 
     /// A session that was on a fallback goes back to its own route at a turn's start. When that
@@ -3285,12 +3326,12 @@ mod tests {
         assert_eq!(others.iter().map(|l| l.as_ref().map(|l| l.resets_at)).collect::<Vec<_>>(), [None, Some(Some(spent_until))]);
 
         // Each account's windows are its own: account 3's use isn't Claude Code's own account's,
-        // which keeps its spent window; account 2 reported none.
+        // whose refusal said when it's back but not how much is used (never a made-up 0%); account 2
+        // reported none.
         let now = proxy.claude_accounts_now().expect("more than one account");
         let window = |n: u32| now.iter().find(|a| a.0 == n).and_then(|a| a.2.clone()).map(|q| q.windows.into_iter().map(|(name, w)| (name, w.utilization)).collect::<Vec<_>>());
         assert_eq!(window(3), Some(vec![("5h".to_string(), 0.07)]));
-        assert_eq!(window(1).map(|w| w.into_iter().map(|(n, _)| n).collect::<Vec<_>>()), Some(vec!["5h".to_string()]));
-        assert!(proxy.stats.quota("anthropic").unwrap().windows.iter().all(|(_, w)| w.utilization != 0.07));
+        assert!(window(1).is_none() && proxy.stats.quota("anthropic").is_none());
         assert_eq!(now.iter().map(|a| (a.0, a.1.is_some(), a.3.as_deref())).collect::<Vec<_>>(), [(1, true, None), (2, true, None), (3, false, Some("Work"))]);
 
         // The next call goes straight to account 3.
@@ -3394,6 +3435,41 @@ mod tests {
         assert_eq!(proxy.claude_account_seen(None).0.as_deref(), Some("org-own"), "Claude Code's own as it was");
         drop(check);
         assert!(proxy.state.checking.read().unwrap().is_empty());
+    }
+
+    /// Claude Code signed in as someone else has none of the windows, nor the limit, of the account
+    /// before it; an added account keeps its own, also one of the same organization.
+    #[test]
+    fn claude_code_signed_in_as_someone_else_starts_unknown() {
+        let now = fallback::now();
+        let headers = |org: &str, used: &str| {
+            let mut h = HeaderMap::new();
+            for (k, v) in [(ORG, org), ("anthropic-ratelimit-unified-7d-utilization", used), ("anthropic-ratelimit-unified-7d-reset", &(now + 900).to_string())] {
+                h.insert(HeaderName::from_static(k), v.parse().unwrap());
+            }
+            h
+        };
+        let stats = Stats::default();
+        let used = |key: &str| stats.quota(key).map(|q| q.windows[0].1.utilization);
+        let added = accounts::key("sk-ant-oat01-added");
+        record_quota(&stats, "anthropic", &headers("one", "1.0"));
+        record_quota(&stats, &added, &headers("one", "0.1"));
+        let spent = fallback::Trigger { kind: fallback::Kind::Quota, resets_at: Some(now + 900), said: "spent".into() };
+        stats.mark_limited("anthropic#own", fallback::CLAUDE, &spent, None);
+        stats.mark_limited(&added, "Work", &spent, None);
+        record_quota(&stats, "anthropic", &headers("one", "1.0"));
+        assert!(used("anthropic") == Some(1.0) && stats.limited("anthropic#own").is_some());
+
+        // The new account's first answer says only its 5h window.
+        let mut h = headers("two", "0.2");
+        for (k, v) in [("utilization", "0.3"), ("reset", &(now + 600).to_string())] {
+            h.remove(format!("anthropic-ratelimit-unified-7d-{k}"));
+            h.insert(HeaderName::from_bytes(format!("anthropic-ratelimit-unified-5h-{k}").as_bytes()).unwrap(), v.parse().unwrap());
+        }
+        record_quota(&stats, "anthropic", &h);
+        assert_eq!(stats.quota("anthropic").unwrap().windows.iter().map(|(n, w)| (n.as_str(), w.utilization)).collect::<Vec<_>>(), [("5h", 0.3)]);
+        assert!(stats.limited("anthropic#own").is_none());
+        assert!(used(&added) == Some(0.1) && stats.limited(&added).is_some());
     }
 
     /// A Claude account that refuses one model's calls (Anthropic's refusal names no window that

@@ -24,6 +24,32 @@ final class ClaudeAccountNamesTests: XCTestCase {
         XCTAssertNil(plain.email)
     }
 
+    /// What an account's line says: only what dino knows, never "ready". A reading from before its
+    /// week reset isn't one of now, whatever dinod still sends.
+    func testAnAccountSaysWhatIsKnownOfIt() {
+        let now = UInt64(Date().timeIntervalSince1970)
+        let (back, past, seen) = (now + 7200, now - 2 * 86_400, now - 7200)
+        let at = Clock.short
+        let windows = { (used: Double, resets: UInt64, asOf: String) in
+            #""windows":[{"name":"5h","utilization":0.9,"resets_at":\#(now - 60)},{"name":"7d","utilization":\#(used),"resets_at":\#(resets)\#(asOf)},{"name":"7d_oi","utilization":1,"resets_at":\#(resets)}]"#
+        }
+        let known = account(#"{"number":2,"answering":false,"spent":false,\#(windows(0.91, back, ""))}"#)
+        XCTAssertEqual(known.state, "91% of its week used, resets \(at(back))")
+        XCTAssertEqual(known.briefUse, "91% of week, resets \(at(back))")
+        let old = account(#"{"number":2,"answering":false,"spent":false,\#(windows(0.91, back, #","as_of":\#(seen)"#))}"#)
+        XCTAssertEqual(old.state, "91% of its week used as of 2h ago, resets \(at(back))")
+        XCTAssertEqual(old.briefUse, "91%+ of week, resets \(at(back))")
+        let over = account(#"{"number":2,"answering":false,"spent":false,\#(windows(1, past, ""))}"#)
+        XCTAssertEqual(over.state, "Use not known since its week reset 2d ago")
+        XCTAssertEqual(over.briefUse, "use not known")
+        let never = account(#"{"number":2,"answering":false,"spent":false}"#)
+        XCTAssertEqual(never.state, "Use not known yet")
+        XCTAssertEqual(never.briefUse, "use not known")
+        XCTAssertEqual(account(#"{"number":2,"answering":false,"spent":true,"resets_at":\#(back),\#(windows(1, back, ""))}"#).state, "At its limit until \(at(back))")
+        XCTAssertEqual(account(#"{"number":2,"answering":false,"spent":true,"turned_off":true,"retry_at":\#(back)}"#).state, "Turned off, trying again at \(at(back))")
+        XCTAssertEqual(account(#"{"number":1,"answering":true,"chosen":true,"spent":false,\#(windows(0.27, back, ""))}"#).state, "Answering now, 27% of its week used, resets \(at(back))")
+    }
+
     /// A session on another account says both by name: the one answering and Claude Code's own.
     func testASessionOnAnotherAccountSaysTheirNames() {
         let before = ClaudeAccountInfo.ownShort

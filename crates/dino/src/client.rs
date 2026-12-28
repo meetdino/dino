@@ -225,9 +225,10 @@ fn attach_retrying(connect: impl Fn() -> io::Result<UnixStream>, id: &str, cols:
     }
 }
 
-/// The connection went before dinod answered: not an answer of its own.
+/// The connection went before dinod answered: not an answer of its own. "Socket is not connected"
+/// by its number: `attach_connection` says "dinod isn't running" by the same kind.
 pub fn dropped(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionRefused)
+    matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionRefused) || e.raw_os_error() == Some(libc::ENOTCONN)
 }
 
 /// `wait`: if the session has ended, answer once it's resumed.
@@ -652,7 +653,13 @@ fn take_focus(input: &[u8]) -> (Vec<u8>, Option<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Response, UnixStream, attach_retrying, ipc, take_focus, visible};
+    use super::{Response, UnixStream, attach_retrying, dropped, io, ipc, take_focus, visible};
+
+    #[test]
+    fn a_socket_not_connected_was_dropped_but_no_dinod_running_wasnt() {
+        assert!(dropped(&io::Error::from_raw_os_error(libc::ENOTCONN)));
+        assert!(!dropped(&io::Error::new(io::ErrorKind::NotConnected, "dinod isn't running")));
+    }
 
     #[test]
     fn focus_reports_are_taken_out_of_the_keys() {

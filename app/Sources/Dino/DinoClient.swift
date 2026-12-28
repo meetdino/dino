@@ -401,7 +401,23 @@ struct WindowInfo: Codable, Equatable {
     var name: String
     var utilization: Float
     var resets_at: UInt64?
+    /// When its use was reported, once that's over an hour ago: it may be more by now. Nil also
+    /// from an older dinod.
+    var as_of: UInt64? = nil
 
+    /// How long it is ("5h", "7d"); nil for a window of some models alone ("7d_oi").
+    var hours: Int? {
+        guard let n = Int(name.dropLast()) else { return nil }
+        return name.hasSuffix("d") ? n * 24 : name.hasSuffix("h") ? n : nil
+    }
+    /// "week", "30 days", "5 hours".
+    var span: String {
+        let h = hours ?? 0
+        return h == 168 ? "week" : h % 24 == 0 ? "\(h / 24) days" : "\(h) hours"
+    }
+    var percent: String { "\(Int((Double(utilization) * 100).rounded()))%" }
+    /// How much of it is used, at least: "91%+" from a reading a while old, as it only grows until it resets.
+    var atLeast: String { percent + (as_of == nil ? "" : "+") }
     /// A plan's window ("5h", "7d"), not another figure of the provider's.
     var isWindow: Bool { name.hasSuffix("h") || name.hasSuffix("d") }
     /// Ended since it was reported: its use now isn't known until a call reports it again.

@@ -1601,7 +1601,8 @@ struct ClaudeAccountsUsage: View {
                     } else if a.spent {
                         Text(a.backAt.map { "back at \(Clock.short($0))" } ?? "at its limit").foregroundStyle(.secondary)
                     } else {
-                        Text("ready").foregroundStyle(.tertiary)
+                        Text(a.briefUse).foregroundStyle(a.week?.holds == true ? .secondary : .tertiary)
+                            .lineLimit(1).layoutPriority(1)
                     }
                 }
                 .font(.caption.monospacedDigit())
@@ -1622,15 +1623,14 @@ struct ClaudeAccountsUsage: View {
         if let m = a.modelLimit {
             return "\(a.short) is at its limit for \(m.model) alone: its other models still answer, and calls for \(m.model) go to the accounts after it" + (m.back.map { " until \(Clock.short($0))." } ?? ".")
         }
-        guard a.spent else { return "\(a.short) answers when the accounts tried before it are at their limit." }
+        guard a.spent else { return "\(a.short): \(a.use). It answers when the accounts tried before it are at their limit." }
         if a.turned_off == true {
             let again = a.retry_at.map { " dino tries it again \(Clock.short($0)), with the next call that would go to it." } ?? ""
             if kind == .codex { return "ChatGPT refused \(a.short) access, so the accounts after it answer instead.\(again)" }
             return "\(a.short)'s organization turned off Claude Code for subscription accounts, so Anthropic refuses its calls; the accounts after it answer instead.\(again)"
         }
-        let windows = (a.windows ?? []).filter(\.isWindow).map { "\($0.name) \(Int((Double($0.utilization) * 100).rounded()))%" }
         let back = a.resets_at.map { "Its limit resets \(Clock.short($0))." } ?? a.retry_at.map { "dino tries it again \(Clock.short($0))." } ?? ""
-        return (["\(a.short)\(a.isOwn ? ", the one \(kind.agent) signed in with," : "") is at its limit.", back] + (windows.isEmpty ? [] : ["Last reported: " + windows.joined(separator: ", ") + "."])).filter { !$0.isEmpty }.joined(separator: " ")
+        return (["\(a.short)\(a.isOwn ? ", the one \(kind.agent) signed in with," : "") is at its limit.", back] + (a.usage.map { ["Last reported: \($0)."] } ?? [])).filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     /// One line on when sessions move: back to the account that goes first (account 1, or the one
@@ -1668,7 +1668,7 @@ struct QuotaBar: View {
                     // Its window ended: what it used since isn't known until a call reports it.
                     Text("reset · not reported since").foregroundStyle(.tertiary)
                 } else {
-                    Text("\(Int((pct * 100).rounded()))%").foregroundStyle(color)
+                    Text(window.atLeast).foregroundStyle(color)
                     if let reset = window.resets_at {
                         Text("· \(resetText(reset))").foregroundStyle(.tertiary)
                     }
@@ -1680,6 +1680,7 @@ struct QuotaBar: View {
             }
         }
         .accessibilityElement(children: .combine)
+        .help(window.as_of.map { "Last reported \(ago($0))" } ?? "")
     }
 
     static func color(_ pct: Double) -> Color {

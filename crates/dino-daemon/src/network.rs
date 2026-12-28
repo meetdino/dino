@@ -202,14 +202,13 @@ mod tests {
         let daemon = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         assert!(running(&socket));
         // Stopped, its socket's file left behind. A process another test forks meanwhile has the
-        // listener too, until it runs its program: stopped a moment after, as here.
-        // SAFETY: a copy of a descriptor `daemon` owns, closed once, below.
-        let copy = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(&daemon)) };
+        // listener too, until it runs its program: stopped a moment after, as here. (`try_clone`'s
+        // copy closes there as well; `dup`'s went on into the program, for as long as that ran.)
+        let copy = daemon.try_clone().unwrap();
         drop(daemon);
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            // SAFETY: the copy above, closed only here.
-            unsafe { libc::close(copy) };
+            drop(copy);
         });
         let stopped = (0..200).any(|_| {
             !running(&socket) || {

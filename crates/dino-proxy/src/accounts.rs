@@ -106,13 +106,19 @@ pub struct Spent {
     pub resets_at: Option<u64>,
 }
 
+/// Window `name` is the whole account's ("7d"), not that of some of its models ("7d_oi", see
+/// `fallback::account_window_refused`): that one used up, its other models still answer.
+pub fn of_account(name: &str) -> bool {
+    !name.contains('_')
+}
+
 /// Whether an account is spent as calls last found it (`limited`, see `Stats::limited`: a limit's
 /// refusal not tried again yet; a route merely down isn't spent) or as its own windows last said
 /// (`quota`: one used up, until its reset). Back once all of those reset.
 pub fn spent(limited: Option<&Limited>, quota: Option<&Quota>, now: u64) -> Option<Spent> {
     // One model's calls refused isn't the account spent (see `Limited::model`).
     let refused = limited.filter(|l| l.kind != Kind::Outage && l.model.is_none()).map(|l| Some(l.resets_at.unwrap_or(l.retry_at)));
-    let windows = quota.into_iter().flat_map(|q| &q.windows).filter(|(_, w)| w.utilization >= 1.0 && w.resets_at.is_none_or(|r| r > now)).map(|(_, w)| w.resets_at);
+    let windows = quota.into_iter().flat_map(|q| &q.windows).filter(|(name, w)| of_account(name) && w.utilization >= 1.0 && w.resets_at.is_none_or(|r| r > now)).map(|(_, w)| w.resets_at);
     let resets: Vec<Option<u64>> = refused.into_iter().chain(windows).collect();
     if resets.is_empty() {
         return None;
@@ -161,12 +167,13 @@ mod tests {
         use crate::Window;
         let now = 1_000_000;
         let refused = |kind, resets_at| Limited { name: "Claude".into(), kind, said: "spent".into(), resets_at, retry_at: now + 60, model: None };
-        let window = |name: &str, utilization, resets_at| Quota { windows: vec![(name.into(), Window { utilization, resets_at, status: None })] };
+        let window = |name: &str, utilization, resets_at| Quota { windows: vec![(name.into(), Window { utilization, resets_at, status: None, seen_at: None })] };
         let full_7d = window("7d", 1.0, Some(now + 7200));
         let room = window("5h", 0.4, Some(now + 600));
 
         // No added account: its own, as before (its windows, or a refusal).
         assert_eq!(all_spent([(None, Some(&full_7d))], now), Some(Spent { resets_at: Some(now + 7200) }));
+        assert_eq!(all_spent([(None, Some(&window("7d_oi", 1.0, Some(now + 7200))))], now), None, "some of its models' window alone");
         assert_eq!(all_spent([(None, Some(&room))], now), None);
         assert_eq!(all_spent([(None, None)], now), None);
         let quota = refused(Kind::Quota, Some(now + 300));

@@ -1193,25 +1193,57 @@ fn account_row_name(a: &dino_core::ipc::AccountInfo, own: &str) -> String {
     }
 }
 
-/// What a Claude account is doing now: "answering now", "ready", "at its limit until today 14:00";
-/// "chosen, …" for the one the user chose to answer first. One at the limit of one model alone
-/// says which and until when, after what it does for the others.
+/// What an account is doing now, and what dino knows of its use: "answering now, 27% of its week
+/// used, resets Fri 14:00", "at its limit until today 14:00", "use not known yet"; "chosen, …" for
+/// the one the user chose to answer first. The app's `ClaudeAccountInfo.state` says the same.
 fn account_state(a: &dino_core::ipc::ClaudeAccountInfo) -> String {
-    let state = match (a.answering, a.spent, a.resets_at, a.retry_at) {
-        _ if a.signed_out => "signed out: sign in to it again (`dino codex-accounts add`)".into(),
-        _ if a.model_limit.is_some() => {
-            let model = printable(a.model_limit.as_deref().unwrap_or_default());
-            let until = a.retry_at.or(a.resets_at).map(|t| format!(" until {}", automations::when(t))).unwrap_or_default();
-            format!("{}, but at {model}'s limit{until}", if a.answering { "answering now" } else { "ready" })
+    let when = automations::when;
+    let again = a.retry_at.map(|t| format!(", tried again {}", when(t))).unwrap_or_default();
+    let mut said: Vec<String> = vec![];
+    if a.chosen && a.number != 1 {
+        said.push("chosen".into());
+    }
+    if a.answering {
+        said.push("answering now".into());
+    }
+    let limit = |of: &str, at: Option<u64>| format!("at {of} limit{}", at.map(|t| format!(" until {}", when(t))).unwrap_or_default());
+    // What it can't do now, which says it all; or else how much of it is used.
+    if a.signed_out {
+        said.push("signed out: sign in to it again (`dino codex-accounts add`)".into());
+    } else if let Some(t) = &a.trouble {
+        said.push(format!("didn't answer ({}){again}", printable(t)));
+    } else if a.turned_off {
+        said.push(format!("turned off{again}"));
+    } else if a.spent {
+        said.push(if a.resets_at.is_some() { limit("its", a.resets_at) } else { format!("at its limit{again}") });
+    } else {
+        // At the limit of one model alone, it still answers the others.
+        if let Some(m) = &a.model_limit {
+            said.push(limit(&format!("{}'s", printable(m)), a.retry_at.or(a.resets_at)));
         }
-        (_, _, _, Some(t)) if a.trouble.is_some() => format!("didn't answer ({}), tried again {}", printable(a.trouble.as_deref().unwrap_or_default()), automations::when(t)),
-        (true, ..) => "answering now".into(),
-        (_, true, Some(t), _) => format!("at its limit until {}", automations::when(t)),
-        (_, true, None, Some(t)) => format!("at its limit, tried again {}", automations::when(t)),
-        (_, true, None, None) => "at its limit".into(),
-        _ => "ready".to_string(),
+        said.push(account_use(a));
+    }
+    said.join(", ")
+}
+
+/// How much of its week an account has used and when that resets, as last reported, or that dino
+/// doesn't know: "91% of its week used as of 2d ago, resets Fri 14:00", "use not known since its
+/// week reset 3d ago", "use not known yet".
+fn account_use(a: &dino_core::ipc::ClaudeAccountInfo) -> String {
+    // Never a weekday, which could be last week's or the next.
+    let ago = |t: u64| format!(" {}", out::ago(out::now().saturating_sub(t)));
+    let Some((w, holds)) = a.week(out::now()) else { return "use not known yet".into() };
+    let span = match w.hours().unwrap_or_default() {
+        168 => "week".to_string(),
+        h if h % 24 == 0 => format!("{} days", h / 24),
+        h => format!("{h} hours"),
     };
-    if a.chosen && a.number != 1 { format!("chosen, {state}") } else { state }
+    if !holds {
+        return format!("use not known since its {span} reset{}", w.resets_at.map(ago).unwrap_or_default());
+    }
+    let as_of = w.as_of.map(|t| format!(" as of{}", ago(t))).unwrap_or_default();
+    let resets = w.resets_at.map(|t| format!(", resets {}", automations::when(t))).unwrap_or_default();
+    format!("{:.0}% of its {span} used{as_of}{resets}", w.utilization * 100.0)
 }
 
 /// `dino claude-token add-account` (token on stdin), `rename-account`, `use-account` and
@@ -1464,9 +1496,8 @@ fn add_claude_account_in_browser() -> anyhow::Result<()> {
                     println!("{}", printable(note));
                 }
                 let row = info.accounts.iter().find(|a| a.number == n);
-                let windows = row.map(|a| a.windows.iter().map(|w| format!("{} {:.0}% used", w.name, w.utilization * 100.0)).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-                let windows = if windows.is_empty() { String::new() } else { format!(" ({windows})") };
-                println!("{} added{windows}. When an account hits its limit, Claude Code switches to the next one until the limit resets.", added_name(&info, n));
+                let used = row.filter(|a| a.week(out::now()).is_some_and(|(_, holds)| holds)).map(|a| format!(" ({})", account_use(a))).unwrap_or_default();
+                println!("{} added{used}. When an account hits its limit, Claude Code switches to the next one until the limit resets.", added_name(&info, n));
                 println!("{}", name_hint(n));
                 return Ok(());
             }
@@ -1858,6 +1889,33 @@ mod tests {
             url: None,
             unsure: None,
         }
+    }
+
+    /// What an account's line says: only what dino knows. Never "ready".
+    #[test]
+    fn an_account_says_what_is_known_of_it() {
+        let now = out::now();
+        let when = automations::when;
+        let state = |json: serde_json::Value| {
+            let mut a = serde_json::json!({ "number": 2, "answering": false, "spent": false });
+            a.as_object_mut().unwrap().extend(json.as_object().unwrap().clone());
+            account_state(&serde_json::from_value(a).unwrap())
+        };
+        let week = |used: f32, resets: u64| serde_json::json!([{ "name": "5h", "utilization": 0.9, "resets_at": now - 60 }, { "name": "7d", "utilization": used, "resets_at": resets }]);
+        let (back, past, seen) = (now + 7200, now - 2 * 86400, now - 7200);
+        assert_eq!(state(serde_json::json!({ "windows": week(0.91, back) })), format!("91% of its week used, resets {}", when(back)));
+        let old = serde_json::json!({ "windows": [{ "name": "7d", "utilization": 0.91, "resets_at": back, "as_of": seen }] });
+        assert_eq!(state(old), format!("91% of its week used as of 2h ago, resets {}", when(back)));
+        assert_eq!(state(serde_json::json!({ "windows": week(1.0, past) })), "use not known since its week reset 2d ago");
+        assert_eq!(state(serde_json::json!({})), "use not known yet");
+        assert_eq!(state(serde_json::json!({ "spent": true, "resets_at": back, "windows": week(1.0, back) })), format!("at its limit until {}", when(back)));
+        let full = serde_json::json!({ "answering": true, "spent": true, "resets_at": back, "windows": week(0.4, back + 86400) });
+        assert_eq!(state(full), format!("answering now, at its limit until {}", when(back)), "its 5h window, not only 40% of its week");
+        assert_eq!(state(serde_json::json!({ "spent": true, "retry_at": back })), format!("at its limit, tried again {}", when(back)));
+        assert_eq!(state(serde_json::json!({ "spent": true, "turned_off": true, "retry_at": back })), format!("turned off, tried again {}", when(back)));
+        assert_eq!(state(serde_json::json!({ "answering": true, "chosen": true, "windows": week(0.27, back) })), format!("chosen, answering now, 27% of its week used, resets {}", when(back)));
+        assert_eq!(state(serde_json::json!({ "model_limit": "claude-fable-5-2", "retry_at": back })), format!("at claude-fable-5-2's limit until {}, use not known yet", when(back)));
+        assert_eq!(state(serde_json::json!({ "windows": [{ "name": "30d", "utilization": 0.5, "resets_at": null }] })), "50% of its 30 days used");
     }
 
     #[test]
