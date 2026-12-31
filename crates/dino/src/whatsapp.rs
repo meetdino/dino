@@ -26,7 +26,7 @@ use crate::client::Control;
 use crate::mcp;
 use dino_core::whatsapp as wa;
 
-pub const USAGE: &str = "Usage: dino whatsapp [status] | on | off | link | allow <number> | disallow <number> | allowed | unlink | run
+pub const USAGE: &str = "Usage: dino whatsapp [status] | on | off | link | allow <number> | disallow <number> | allowed | unlink | run | tell <text>
 
 Talk to your agents from WhatsApp, through a spare number linked to dino. While it's linked, dino
 keeps it running (`dino whatsapp run`) for as long as dino runs, until turned off. After the Mac
@@ -42,6 +42,9 @@ restarts, it's back once dino is opened or a dino command runs.
   run                pass the allowed numbers' messages to the receiver, a Claude session that
                      checks on and messages your other sessions, and tell them when one starts
                      waiting on them, until stopped (Ctrl-C); what dino runs while it's on
+  tell <text>        for an agent: send the allowed numbers a message, its session's name first.
+                     Exits 0 once WhatsApp has taken it, else 1 and says why. At most one a
+                     minute and 10 a day for a session, 40 a day in all, 1500 characters each
 
 On WhatsApp, send `/help` for what it answers. It needs whatspipe (`go install
 github.com/larstalian/whatspipe@latest`, or DINO_WHATSPIPE set to where it is). What to know before
@@ -68,6 +71,8 @@ const GIVE_UP: Duration = Duration::from_secs(30);
 /// Said to whoever wrote a message whose answer can't be found: its prompt never showed, or the
 /// receiver was stopped before it said anything to it.
 const LOST: &str = "dino couldn't find the answer to one of your messages, so it isn't here. Ask again, or see the whatsapp session in dino.";
+/// Said when the receiver has something on its screen only the Mac can answer.
+const STUCK_OUT: &str = "What you write waits until that's answered at the Mac. Or send /receiver new for a fresh one that forgets this conversation, then write again.";
 /// A question is the user's once it has stood this long: one a hook of theirs answers (a bypass
 /// session's permission prompts), or they do at the Mac, isn't.
 const STANDS: Duration = Duration::from_secs(10);
@@ -78,12 +83,23 @@ const REPLY_CHARS: usize = 1500;
 /// The receiver's answer goes in messages of up to this many characters, at most this many.
 const PART: usize = 1500;
 const PARTS: usize = 4;
+/// What agents may tell the user (`dino whatsapp tell`): one session at most this often, and this
+/// many a day; and all of them together this many a day.
+const TELL_GAP: Duration = Duration::from_secs(60);
+const TELLS: usize = 10;
+const ALL_TELLS: usize = 40;
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// One not given to whatspipe this long after it came (it was starting again) isn't sent any more:
+/// `tell` gives up after `TELL_WAITS`, whatspipe's own 30 s for a send within it.
+const TELL_LATE: Duration = Duration::from_secs(45);
+const TELL_WAITS: Duration = Duration::from_secs(90);
 /// Sessions `/status` lists.
 const LIST_MAX: usize = 40;
 
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("run") => serve(),
+        Some("tell") if args.len() > 1 => tell(&args[1..].join(" ")),
         None | Some("status") => keeping(None),
         Some("on") => keeping(Some(true)),
         Some("off") => keeping(Some(false)),
@@ -107,6 +123,28 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         }
         _ => anyhow::bail!("{USAGE}"),
     }
+}
+
+/// Where the bot takes what agents tell the user. Only out: nothing reaches a session by it.
+fn tell_sock(dir: &Path) -> PathBuf {
+    dir.join("tell.sock")
+}
+
+/// `dino whatsapp tell`: `text` given to the bot, and whether WhatsApp took it.
+fn tell(text: &str) -> anyhow::Result<()> {
+    use std::io::Read;
+    let mut bot = std::os::unix::net::UnixStream::connect(tell_sock(&dir())).map_err(|_| anyhow::anyhow!("not sent: dino's WhatsApp isn't running (`dino whatsapp` says how it is)"))?;
+    let by = std::env::var("DINO_SESSION").unwrap_or_default();
+    bot.set_read_timeout(Some(TELL_WAITS))?;
+    writeln!(bot, "{}", json!({ "by": by, "text": text }))?;
+    let mut said = String::new();
+    let _ = bot.read_to_string(&mut said);
+    match serde_json::from_str::<Value>(&said) {
+        Ok(v) if v["sent"] == true => println!("Sent: WhatsApp has taken it."),
+        Ok(v) => anyhow::bail!("not sent: {}", v["why"].as_str().unwrap_or("no reason given")),
+        Err(_) => anyhow::bail!("it may not have been sent: dino's WhatsApp ended before it said"),
+    }
+    Ok(())
 }
 
 /// whatspipe's folder for dino: the linked account's keys and the numbers allowed.
@@ -338,6 +376,8 @@ pub(crate) trait Dino {
     fn cancel(&mut self, id: &str) -> Result<(usize, u64), Error>;
     /// The receiver, started (again) if need be, or a new one: its id.
     fn receiver(&mut self, new: bool) -> Result<String, Error>;
+    /// When the first of the user's Claude accounts has room again, as it's said, if none has now.
+    fn room(&mut self) -> Option<String>;
 }
 
 #[derive(Default)]
@@ -386,6 +426,8 @@ pub(crate) struct Bot {
     /// The receiver's latest message, by its id, that whatspipe said a part of its answer went
     /// for: what of one before it is sent after that says what it answers.
     went: HashMap<String, u64>,
+    /// What agents told the user in the last day: which session, and when.
+    told: Vec<(String, Instant)>,
 }
 
 impl Bot {
@@ -400,6 +442,43 @@ impl Bot {
         let kept = if on { std::fs::write(&mark, "") } else { std::fs::remove_file(&mark).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) };
         if let Err(e) = kept {
             eprintln!("dino whatsapp: couldn't keep /mute or /unmute for after a restart: {e}");
+        }
+    }
+
+    /// What the session `by` tells the user, as it's sent; or why it isn't.
+    fn tell(&mut self, by: &str, text: &str, now: Instant) -> Result<String, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("there's nothing in it".into());
+        }
+        if text.chars().count() > PART {
+            return Err(format!("it's {} characters, and at most {PART} go", text.chars().count()));
+        }
+        if self.muted {
+            return Err("the user muted messages from WhatsApp (/mute)".into());
+        }
+        self.told.retain(|(_, t)| now.duration_since(*t) < DAY);
+        let own: Vec<Instant> = self.told.iter().filter(|(b, _)| b == by).map(|(_, t)| *t).collect();
+        if let Some(ago) = own.last().map(|t| now.duration_since(*t)).filter(|ago| *ago < TELL_GAP) {
+            return Err(format!("this session sent one {} s ago, and one a minute goes", ago.as_secs()));
+        }
+        if own.len() >= TELLS {
+            return Err(format!("this session has sent {TELLS} in the last day, the most it may"));
+        }
+        if self.told.len() >= ALL_TELLS {
+            return Err(format!("agents have sent {ALL_TELLS} in the last day, the most they may together"));
+        }
+        self.told.push((by.into(), now));
+        let s = self.sessions.iter().find(|s| s.id == by);
+        let named = |t: &Option<String>| t.clone().filter(|t| !t.trim().is_empty());
+        let name = s.map_or("An agent on the Mac".into(), |s| named(&s.label).or_else(|| named(&s.title)).unwrap_or_else(|| s.name.clone()));
+        Ok(format!("{}: {text}", cut(&name, 60)))
+    }
+
+    /// `by`'s last one didn't go: it may try again at once.
+    fn untell(&mut self, by: &str) {
+        if let Some(i) = self.told.iter().rposition(|(b, _)| b == by) {
+            self.told.remove(i);
         }
     }
 
@@ -470,7 +549,11 @@ impl Bot {
                 match dino.message(&id, text, &m.from) {
                     // Its answer is the reply.
                     Ok(None) => vec![],
-                    Ok(Some((_, why))) => reply(format!("Queued: {why}. The receiver gets it once it's ready.")),
+                    // (As it is now: what it asked a moment ago may be answered.)
+                    Ok(Some((_, why))) => match dino.sessions().ok().and_then(|all| all.iter().find(|s| s.id == id).and_then(stuck)) {
+                        Some(what) => reply(format!("The receiver can't answer: it's waiting on you at the Mac ({what}). {STUCK_OUT}")),
+                        None => reply(format!("Queued: {why}. The receiver gets it once it's ready.")),
+                    },
                     Err(Error::Down) => reply("dino isn't running.".into()),
                     Err(Error::Said(why)) if why.starts_with("it may not have arrived") => reply(format!("I{}", &why[1..])),
                     Err(Error::Said(why)) => reply(format!("Not sent: {why}")),
@@ -495,7 +578,9 @@ impl Bot {
             if self.receiver.as_deref() == Some(s.id.as_str()) {
                 self.answer(s, now, &mut out, dino);
             }
-            if now_is != Status::NeedsYou || !status::is_agent(s) {
+            // (The receiver's own limit is the answer to what it was asked, and a menu there closes for
+            // the next message.)
+            if now_is != Status::NeedsYou || !status::is_agent(s) || (s.receiver && (at_limit(s) || stuck(s).is_none())) {
                 self.held.remove(&s.id);
             } else if first {
                 continue;
@@ -579,7 +664,8 @@ impl Bot {
                 return;
             };
             let later = s.asked.iter().find(|b| b.n > a.n).map(|b| b.at);
-            if !over(s) && later.is_none() {
+            let limit = at_limit(s) && later.is_none();
+            if !over(s) && !limit && later.is_none() {
                 // Still on it: looked at again once dinod says it's over.
                 self.pending = None;
                 return;
@@ -605,7 +691,7 @@ impl Bot {
                 Ok(None) if !self.waited(a.n, now) => return self.wait(a.n, None, now, "its prompt isn't in its conversation yet"),
                 Ok(r) => r,
             };
-            let Some(r) = r else {
+            let Some(mut r) = r else {
                 log(&format!("the receiver's answer to message {} isn't sent: its prompt isn't in its conversation", a.n));
                 out.push(Out::To(a.from.clone(), LOST.into()));
                 self.finish(&s.id, a.n, dino);
@@ -614,7 +700,7 @@ impl Bot {
             if !r.next && later.is_none() {
                 let pending = self.pending.take().filter(|p| p.n == a.n);
                 let since = pending.as_ref().map_or(now, |p| p.since);
-                if r.text.is_empty() && now.duration_since(since) < GIVE_UP {
+                if r.text.is_empty() && now.duration_since(since) < if limit { SETTLE } else { GIVE_UP } {
                     return self.wait(a.n, Some((None, since)), now, "nothing said to its prompt yet");
                 }
                 if !r.text.is_empty() {
@@ -631,6 +717,14 @@ impl Bot {
                         }
                     }
                 }
+            }
+            if limit && !r.next {
+                let could = if r.text.is_empty() { "answer" } else { "finish" };
+                let said = match dino.room() {
+                    Some(at) => format!("The receiver couldn't {could} this: all your Claude accounts are at their limit. The first has room again {at}: send it again then. /status still works."),
+                    None => format!("The receiver couldn't {could} this: Claude's usage limit stopped it. Send it again. /status still works."),
+                };
+                r.text = if r.text.is_empty() { said } else { format!("{}\n\n{said}", r.text) };
             }
             if r.text.is_empty() {
                 log(&format!("the receiver said nothing to message {}: no answer sent", a.n));
@@ -800,7 +894,8 @@ impl Bot {
         for id in due {
             self.held.remove(&id);
             let Some(s) = self.sessions.iter().find(|s| s.id == id).cloned() else { continue };
-            out.push(Out::Ping(about(&s, dino)));
+            let stuck = if s.receiver { format!("\n\nIt can't answer you. {STUCK_OUT}") } else { String::new() };
+            out.push(Out::Ping(format!("{}{stuck}", about(&s, dino))));
             self.pinged.insert(id, now);
         }
         out
@@ -859,6 +954,19 @@ impl Bot {
 fn over(s: &SessionInfo) -> bool {
     let waits = s.activity.as_deref().is_some_and(|a| a.starts_with("waiting:"));
     (waits || matches!(Status::of(s), Status::Done | Status::Idle)) && s.in_flight == 0 && s.queued.first().is_none_or(|q| q.n > 0)
+}
+
+/// Whether a session's turn ended at the usage limit of every account there is for it: its last call
+/// was refused for it, and nothing's on its way (Claude may have opened its menu about that).
+fn at_limit(s: &SessionInfo) -> bool {
+    let ended = matches!(Status::of(s), Status::Done | Status::Idle) || status::needs(s).is_some();
+    ended && s.in_flight == 0 && s.error.as_deref().is_some_and(|e| e.starts_with("429"))
+}
+
+/// What the receiver waits on that only the Mac can answer: a question, not a menu, which dinod
+/// closes for the next message.
+fn stuck(s: &SessionInfo) -> Option<String> {
+    status::needs(s).filter(|what| *what != "A menu is open in Claude").map(String::from)
 }
 
 /// A part of the receiver's answer not sent is tried again after each of these, then given up on.
@@ -1183,6 +1291,17 @@ impl Dino for Dinod {
             _ => Err(unexpected()),
         }
     }
+
+    fn room(&mut self) -> Option<String> {
+        let status = Request::ClaudeAccounts { action: "status".into(), account: None, value: None, order: vec![] };
+        let Ok(Response::ClaudeAccounts { accounts }) = self.ask(&status) else { return None };
+        let able: Vec<_> = accounts.accounts.iter().filter(|a| !a.signed_out && !a.turned_off).collect();
+        // (Out of the receiver's one model is out for it: another with room would have answered.)
+        if able.iter().any(|a| !a.spent && a.model_limit.is_none()) {
+            return None;
+        }
+        able.iter().filter_map(|a| a.resets_at).min().map(crate::automations::when)
+    }
 }
 
 impl Dinod {
@@ -1232,6 +1351,53 @@ enum Event {
     Ended(u64),
     State(Vec<SessionInfo>),
     Down,
+    Tell(Tell),
+}
+
+/// What the session `by` tells the user, and its `dino whatsapp tell`, waiting to hear.
+struct Tell {
+    by: String,
+    text: String,
+    from: std::os::unix::net::UnixStream,
+    at: Instant,
+}
+
+impl Tell {
+    /// It's told whether it went, or why not.
+    fn hear(mut self, went: Result<(), &str>) {
+        if let Err(why) = went {
+            log(&format!("not told for session {:?}: {why}", self.by));
+        }
+        let _ = writeln!(self.from, "{}", went.map_or_else(|why| json!({ "sent": false, "why": why }), |()| json!({ "sent": true })));
+    }
+}
+
+/// What agents tell the user, from `tell_sock`. Only this bot is there to listen (`only_one`).
+fn listen(dir: &Path, tx: mpsc::Sender<Event>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = tell_sock(dir);
+    if let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    let sock = std::os::unix::net::UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    std::thread::spawn(move || {
+        for from in sock.incoming().flatten() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let _ = from.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut line = String::new();
+                let read = BufReader::new((&from).take(64 * 1024)).read_line(&mut line);
+                let Some(v) = read.ok().and_then(|_| serde_json::from_str::<Value>(&line).ok()) else { return };
+                let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+                let _ = tx.send(Event::Tell(Tell { by: s("by"), text: s("text"), from, at: Instant::now() }));
+            });
+        }
+    });
+    Ok(())
 }
 
 /// dinod's state each time it changes (`StateChange`, nothing asked over and over), or that it
@@ -1290,6 +1456,9 @@ fn serve() -> anyhow::Result<()> {
         let tx = tx.clone();
         std::thread::spawn(move || watch(tx));
     }
+    if let Err(e) = listen(&dir, tx.clone()) {
+        eprintln!("dino whatsapp: agents can't use `dino whatsapp tell`: {e}");
+    }
     let kept = if owner.is_some() {
         "dino keeps this running; `dino whatsapp off` on the Mac stops it."
     } else {
@@ -1331,6 +1500,9 @@ fn serve() -> anyhow::Result<()> {
         }
         let started = Instant::now();
         let mut unlinked = false;
+        // Given to whatspipe, by number, and not said to have gone or not: to how many numbers
+        // still, and whether it went to any.
+        let mut telling: HashMap<u64, (Tell, usize, bool)> = HashMap::new();
         loop {
             let event = match bot.next_due() {
                 Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
@@ -1351,6 +1523,30 @@ fn serve() -> anyhow::Result<()> {
                     bot.on_down();
                     vec![]
                 }
+                Some(Event::Tell(t)) if t.at.elapsed() > TELL_LATE => {
+                    t.hear(Err("WhatsApp wasn't connected"));
+                    vec![]
+                }
+                Some(Event::Tell(t)) => {
+                    match bot.tell(&t.by, &t.text, now) {
+                        Err(why) => t.hear(Err(&why)),
+                        Ok(text) => {
+                            let to = allowed(&whatspipe, &dir);
+                            sent += 1;
+                            for (i, to) in to.iter().enumerate() {
+                                log(&format!("told {} for session {:?}: {} characters", number_end(to), t.by, text.chars().count()));
+                                let _ = writeln!(stdin, "{}", json!({ "type": "send", "to": to, "text": text, "ref": format!("tell-{sent}-{i}") }));
+                            }
+                            if to.is_empty() {
+                                bot.untell(&t.by);
+                                t.hear(Err("no number is allowed"));
+                            } else {
+                                telling.insert(sent, (t, to.len(), false));
+                            }
+                        }
+                    }
+                    vec![]
+                }
                 Some(Event::Ended(n)) if n == run => {
                     // What it hadn't said went by then never will.
                     bot.on_failed_all("whatspipe stopped", now, &mut dino);
@@ -1359,6 +1555,21 @@ fn serve() -> anyhow::Result<()> {
                 Some(Event::Line(n, line)) if n == run => match serde_json::from_str::<Value>(&line) {
                     Err(_) => {
                         eprintln!("dino whatsapp: whatspipe said something that isn't JSON: {line}");
+                        vec![]
+                    }
+                    Ok(v) if matches!(v["type"].as_str(), Some("sent" | "error")) && tell_ref(&v).is_some() => {
+                        let n = tell_ref(&v).unwrap_or_default();
+                        if let Some((t, left, went)) = telling.remove(&n) {
+                            let (left, went) = (left - 1, went || v["type"] == "sent");
+                            if left > 0 {
+                                telling.insert(n, (t, left, went));
+                            } else if went {
+                                t.hear(Ok(()));
+                            } else {
+                                bot.untell(&t.by);
+                                t.hear(Err(v["message"].as_str().unwrap_or("WhatsApp didn't take it")));
+                            }
+                        }
                         vec![]
                     }
                     Ok(v) => match v["type"].as_str().unwrap_or_default() {
@@ -1446,6 +1657,10 @@ fn serve() -> anyhow::Result<()> {
                 break;
             }
         }
+        for (t, _, _) in telling.into_values() {
+            bot.untell(&t.by);
+            t.hear(Err("dino's connection to WhatsApp stopped before it said; it may have gone"));
+        }
         drop(stdin);
         let code = child.wait()?.code();
         if unlinked || code == Some(3) {
@@ -1464,6 +1679,11 @@ fn serve() -> anyhow::Result<()> {
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
     Ok(())
+}
+
+/// Which of what agents told the user whatspipe says this of (`tell-<number>-<which number to>`).
+fn tell_ref(v: &Value) -> Option<u64> {
+    v["ref"].as_str()?.strip_prefix("tell-")?.split_once('-')?.0.parse().ok()
 }
 
 /// How long whatspipe has to end once asked to (SIGTERM) before it's made to (SIGKILL).
@@ -1583,6 +1803,8 @@ mod tests {
         owed: u64,
         /// dinod can't read its conversation.
         unreadable: bool,
+        /// When the first account has room again, all being at their limit.
+        room: Option<String>,
     }
 
     impl Dino for Fake {
@@ -1651,6 +1873,9 @@ mod tests {
             let id = format!("r{}", self.started);
             self.sessions.push(SessionInfo { receiver: true, label: Some("whatsapp".into()), ..session(&id, "claude-9", "claude", Some("done")) });
             Ok(id)
+        }
+        fn room(&mut self) -> Option<String> {
+            self.room.clone()
         }
     }
 
@@ -1758,6 +1983,73 @@ mod tests {
                 o => o,
             })
             .collect()
+    }
+
+    /// Every account at its limit: whoever wrote is told so and until when, at once, whether Claude
+    /// opened its menu about it or not, and gets no ping about that menu; what it had said goes too.
+    #[test]
+    fn at_the_usage_limit_whoever_wrote_is_told() {
+        let mut fake = Fake { room: Some("tomorrow 06:00".into()), ..Default::default() };
+        let mut bot = Bot::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        state(&mut bot, &mut fake, t0);
+        for (n, (ends, said)) in [("needs:A menu is open in Claude", ""), ("done", ""), ("needs:A menu is open in Claude", "Looking.")].into_iter().enumerate() {
+            let from0 = n as u64 * 100;
+            assert!(from(&mut bot, &mut fake, ME, "all out?", NOW_MS).is_empty());
+            let r = fake.receiver_at();
+            fake.turn();
+            fake.sessions[r].activity = Some("working".into());
+            assert!(state(&mut bot, &mut fake, at(from0 + 1)).is_empty());
+            fake.sessions[r].activity = Some(ends.into());
+            fake.sessions[r].error = Some("429 This request would exceed your account's rate limit.".into());
+            fake.answer = said.into();
+            assert!(state(&mut bot, &mut fake, at(from0 + 2)).is_empty(), "its next call may be on its way");
+            let out = tick(&mut bot, &mut fake, at(from0 + 3));
+            let [Out::To(to, text)] = out.as_slice() else { panic!("{out:?}") };
+            assert!(to == ME && text.starts_with(said) && text.contains("at their limit") && text.contains("tomorrow 06:00"), "{text}");
+            assert!(tick(&mut bot, &mut fake, at(from0 + 60)).is_empty(), "no ping, and once");
+            (fake.sessions[r].activity, fake.sessions[r].error) = (Some("done".into()), None);
+            state(&mut bot, &mut fake, at(from0 + 61));
+        }
+        // A menu there is no ping, nor "can't answer": the next message closes it.
+        let r = fake.receiver_at();
+        fake.sessions[r].activity = Some("needs:A menu is open in Claude".into());
+        state(&mut bot, &mut fake, at(350));
+        assert!(tick(&mut bot, &mut fake, at(361)).is_empty());
+        fake.sessions[r].activity = Some("done".into());
+        state(&mut bot, &mut fake, at(362));
+        // Asking something only the Mac can answer, it says so, and the way out from the phone.
+        fake.sessions[r].activity = Some("needs:Bash".into());
+        state(&mut bot, &mut fake, at(400));
+        assert!(matches!(tick(&mut bot, &mut fake, at(411)).as_slice(), [Out::Ping(t)] if t.contains("/receiver new")));
+        let said = says(&mut bot, &mut fake, "hello?");
+        assert!(said.starts_with("The receiver can't answer: it's waiting on you at the Mac (Bash)") && said.contains("/receiver new"), "{said}");
+    }
+
+    /// What an agent tells the user says which session it is, and a flood of it doesn't go.
+    #[test]
+    fn an_agent_tells_the_user_by_its_sessions_name_and_not_too_often() {
+        let mut fake = Fake { sessions: vec![SessionInfo { label: Some("uptime".into()), ..session("9", "shell-6", "claude", Some("working")) }], ..Default::default() };
+        let mut bot = Bot::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        state(&mut bot, &mut fake, t0);
+        assert_eq!(bot.tell("9", " the release is held \n", t0), Ok("uptime: the release is held".into()));
+        assert_eq!(bot.tell("", "hi", t0), Ok("An agent on the Mac: hi".into()));
+        assert!(bot.tell("9", "again", at(30)).unwrap_err().contains("30 s ago"));
+        // One WhatsApp didn't take doesn't count.
+        bot.untell("9");
+        assert!(bot.tell("9", "again", at(31)).is_ok());
+        assert!(bot.tell("9", " ", at(200)).is_err() && bot.tell("9", &"é".repeat(PART + 1), at(200)).is_err());
+        assert!(bot.tell("9", &"é".repeat(PART), at(200)).is_ok());
+        let more = (4..40).filter(|n| bot.tell("9", "x", at(n * 100)).is_ok()).count();
+        assert_eq!(more + 2, TELLS);
+        let all = (0..60).filter(|n| bot.tell(&format!("s{n}"), "x", at(5000)).is_ok()).count();
+        assert_eq!(all + TELLS + 1, ALL_TELLS);
+        assert!(bot.tell("9", "a day on", at(5000) + DAY).is_ok());
+        assert!(says(&mut bot, &mut fake, "/mute").starts_with("Muted"));
+        assert!(bot.tell("9", "x", at(5100) + DAY).unwrap_err().contains("muted"));
     }
 
     /// Plain text goes to the receiver, started if there's none and started again if it ended;

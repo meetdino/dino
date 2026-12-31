@@ -131,6 +131,18 @@ a minute for each session. A prompt a hook of yours answers, or you do at the Ma
 nor is a turn ending: ask the receiver, or send `/status`. What's already waiting when
 `dino whatsapp run` starts isn't sent; `/status` shows it.
 
+An agent can tell you something itself: `dino whatsapp tell "the release is held"`, run in its
+session, sends each allowed number that, the session's name first. It exits 0 once WhatsApp has
+taken it, else 1 and says why. At most one a minute and 10 a day for each session, 40 a day for all
+of them together, of up to 1500 characters each; none while muted. It only sends: an agent can't
+message the receiver with it, and it works while the receiver can't answer.
+
+When every Claude account you have in dino is at its limit, the receiver can't answer: you're told,
+and when the first has room again. Claude Code opens a menu then, at the Mac; your next message
+closes it (as Esc does, choosing nothing), and any other menu open in the receiver. In another session
+such a menu stays, and what's queued for it waits. If it has a question open that only you can answer
+at the Mac, you're told so, and that `/receiver new` starts one that can answer.
+
 A message that reaches the Mac more than 10 minutes after you sent it (your phone was offline, the
 Mac was asleep) isn't passed to the receiver or carried out: you're told, and can send it again.
 `/status` is still answered.

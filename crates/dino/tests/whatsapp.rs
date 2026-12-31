@@ -80,6 +80,20 @@ while (sysread(STDIN, my $c, 1)) {
     print "\r\n";
     hook("UserPromptSubmit");
     entry("user", $prompt);
+    # A menu, its usage limit's or another, or a question, up until Esc, its session file saying so.
+    if ($prompt =~ /^(LIMIT|MENU|ASK)$/) {
+        my $for = $prompt eq "ASK" ? "permission prompt" : "dialog open";
+        my $about = $prompt eq "LIMIT" ? "What do you want to do?\r\n\r\n  1. Stop and wait for limit to reset" : "Select model\r\n\r\n  1. Opus";
+        system("mkdir", "-p", "$ENV{HOME}/.claude/sessions");
+        my $file = "$ENV{HOME}/.claude/sessions/$$.json";
+        open(my $f, ">", $file); print $f "{\"pid\":$$,\"sessionId\":\"$sid\",\"status\":\"waiting\",\"waitingFor\":\"$for\"}"; close $f;
+        print "\xe2\x96\x94" x 20, "\r\n  $about\r\n\r\n  enter to confirm \xc2\xb7 esc to cancel\r\n";
+        hook("Stop");
+        while (sysread(STDIN, my $k, 1)) { last if $k eq "\e"; open(my $f, ">>", "$ENV{HOME}/menu-keys.log"); print $f $k; close $f; }
+        print "\e[2J\e[H> ";
+        unlink $file;
+        next;
+    }
     # Its spinner, as Claude's redraws while it works.
     for (1 .. 20) { print "\rthinking $_"; select(undef, undef, undef, 0.2); }
     print "\r\n";
@@ -417,6 +431,8 @@ fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
     assert_eq!(dir.session(&quick).controls.mode.as_deref(), Some("bypass"));
 
     let listener = UnixListener::bind(dir.root.join("wa.sock")).unwrap();
+    let nobody = dir.dino(&["whatsapp", "tell", "hi"]);
+    assert!(nobody.status.code() == Some(1) && String::from_utf8_lossy(&nobody.stderr).contains("isn't running"), "{nobody:?}");
     dir.start_bot();
     let mut phone = Phone::accept(&listener);
 
@@ -447,6 +463,54 @@ fn whatsapp_talks_to_the_receiver_which_talks_to_the_rest() {
     let mine = args.lines().find(|l| l.contains(&format!("\"DINO_SESSION\":\"{r}\""))).expect("the receiver's arguments");
     assert!(mine.contains(" --strict-mcp-config --tools '' --no-chrome ") && mine.contains("\"mcp__dino\""), "{mine}");
     dir.wait_idle(&r);
+
+    // An agent tells the user something: to every number, its session's name first, and it hears
+    // once WhatsApp has taken it; not again within a minute.
+    phone.hold();
+    let tell = dir.command(&["whatsapp", "tell", "the release", "is held"]).env("DINO_SESSION", &other).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    assert_eq!(phone.next_to(OTHER, Duration::from_secs(10), |_| true), "other: the release is held");
+    std::thread::sleep(Duration::from_millis(300));
+    let mut tell = tell;
+    assert!(tell.try_wait().unwrap().is_none(), "it waits until WhatsApp has taken it");
+    phone.let_go();
+    let tell = tell.wait_with_output().unwrap();
+    assert!(tell.status.success(), "{}", String::from_utf8_lossy(&tell.stderr));
+    let again = dir.command(&["whatsapp", "tell", "and more"]).env("DINO_SESSION", &other).output().unwrap();
+    assert!(again.status.code() == Some(1) && String::from_utf8_lossy(&again.stderr).contains("one a minute"), "{again:?}");
+
+    // At its usage limit the receiver's Claude opens a menu by itself: the next message closes it
+    // (Esc, and no other key) rather than wait behind it for someone at the Mac. So with any other
+    // menu there. Another session's stays, the message kept behind it: at the limit it'd be refused.
+    for menu in ["LIMIT", "MENU"] {
+        phone.send_at(menu, Duration::ZERO);
+        self::until("its menu", 20, || dir.session(&r).activity.as_deref() == Some("needs:A menu is open in Claude"));
+        phone.send_at(&format!("after {menu}"), Duration::ZERO);
+        assert_eq!(phone.next(Duration::from_secs(30), |t| t.starts_with("You said")), format!("You said: after {menu}"));
+        assert!(!dir.root.join("home/menu-keys.log").exists(), "only Esc");
+        dir.wait_idle(&r);
+    }
+    // A question it asks isn't answered so: whoever writes is told, and it waits for the Mac.
+    let asks = || dir.session(&r).activity.as_deref() == Some("needs:Claude asks");
+    phone.send_at("ASK", Duration::ZERO);
+    self::until("its question", 20, asks);
+    let said = phone.say("still there?");
+    assert!(said.starts_with("The receiver can't answer: it's waiting on you at the Mac (Claude asks)"), "{said}");
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(asks(), "the user's to answer");
+    dir.ask(&Request::SendKeys { id: r.clone(), text: "\u{1b}".into() });
+    assert_eq!(phone.next(Duration::from_secs(30), |t| t.starts_with("You said")), "You said: still there?");
+    dir.wait_idle(&r);
+    let message = |text: &str| dir.ask(&Request::UserMessage { id: other.clone(), text: text.into(), from: None });
+    let written = || std::fs::read_to_string(dir.root.join(format!("home/.claude/projects/-fake/{}.jsonl", dir.session(&other).conversation.unwrap()))).unwrap_or_default();
+    let menu_up = || dir.session(&other).activity.as_deref() == Some("needs:A menu is open in Claude");
+    message("LIMIT");
+    self::until("its menu", 20, menu_up);
+    assert!(matches!(message("and on"), Response::Queued { .. }));
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(menu_up(), "the user's to close");
+    dir.ask(&Request::SendKeys { id: other.clone(), text: "\u{1b}".into() });
+    self::until("its answer, now", 20, || written().contains("You said: and on"));
+    dir.wait_idle(&other);
 
     // Another session's agent can't message the one in bypass mode.
     let Response::Error { message } = dir.ask(&Request::Message { id: quick.clone(), text: "hi".into(), by: Some(other.clone()) }) else { panic!("an agent messaged one in bypass mode") };
