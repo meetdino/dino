@@ -4,8 +4,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -217,6 +217,32 @@ pub(crate) enum NotReady {
     /// Something typed into it may be in its input, unsent.
     Draft,
 }
+
+/// A menu open in WhatsApp's receiver closed (Esc, choosing nothing), a message being there for it:
+/// Claude opens one by itself at its usage limit, and nobody's at the Mac to close it. Not a
+/// question it asks (Esc would answer that), nor under the hands of someone typing there. Another
+/// session's menu stays, and what's queued behind it: at the limit it would be refused, and gone.
+fn past_menu(d: &Daemon, s: &Session) {
+    if !is_receiver(d, &s.id) {
+        return;
+    }
+    // One at a time: a second Esc, the menu just closed by the first, would be Claude's own.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let up = || super::asking(d, s).is_some_and(|what| what == MENU);
+    let typing = s.attached.load(Ordering::Relaxed) > 0 && s.poked.lock().unwrap().is_some_and(|t| t.elapsed() < USER_TYPING);
+    if s.pane.is_exited() || typing || s.pane.unread() > 0 || !up() {
+        return;
+    }
+    s.pane.write(b"\x1b".to_vec());
+    let since = Instant::now();
+    while up() && since.elapsed().as_secs() < 2 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// What Claude's record says of a menu (`Agent::says`): not a question it asks.
+const MENU: &str = "A menu is open in Claude";
 
 /// Only an agent can be messaged, not a shell, which would run the message as a command. Another
 /// session's agent may only message one that still asks the user before acting, not one in bypass
@@ -495,6 +521,7 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
     let s = find(d, id)?;
     check(d, &s, text, true)?;
     let text = text.trim();
+    past_menu(d, &s);
     let mut queues = d.queues.lock().unwrap();
     let q = queues.entry(s.id.clone()).or_default();
     let mut why = match q.items.len() {
@@ -531,7 +558,13 @@ pub(crate) fn user_message(d: &Daemon, id: &str, text: &str, from: Option<String
 pub(crate) fn deliver(d: &Daemon) {
     let _giving = super::handover::GIVING.read().unwrap();
     let waiting: Vec<String> = d.queues.lock().unwrap().iter().filter(|(_, q)| !q.items.is_empty() || q.handed.is_some() || q.untold().next().is_some()).map(|(id, _)| id.clone()).collect();
-    waiting.iter().for_each(|id| next(d, id));
+    for id in &waiting {
+        let s = d.sessions.lock().unwrap().iter().find(|s| &s.id == id).cloned();
+        if let Some(s) = s.filter(|_| d.queues.lock().unwrap().get(id).is_some_and(|q| !q.typing && !q.items.is_empty())) {
+            past_menu(d, &s);
+        }
+        next(d, id);
+    }
 }
 
 /// Session `id`'s next one. The queues are held to look, not while it's typed (see `hand`).
