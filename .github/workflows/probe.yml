@@ -1,0 +1,37 @@
+name: probe
+on:
+  push:
+    branches: [probe-timing]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [0, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          prefix-key: v0-rust
+          shared-key: lab
+          save-if: false
+      - run: |
+          npm install --prefix "$RUNNER_TEMP/claude" @anthropic-ai/claude-code@2.1.358
+          command -v tmux || brew install tmux
+          cargo test -p dino --test lifecycle_lab --locked --no-run
+      - env:
+          LOAD: ${{ matrix.load }}
+        run: |
+          export LAB_CLAUDE="$RUNNER_TEMP/claude/node_modules/.bin/claude"
+          for i in $(seq 1 "$LOAD"); do (while :; do :; done) & done
+          for i in 1 2 3 4; do
+            cargo test -p dino --test lifecycle_lab --locked -- --test-threads 4 a_message_whose_agent_dies_before a_claude_killed_while_its_model what_claude_suggests 2>&1 | grep -aE "^test |its Return|never a|neither|timed out|panicked|resumed" || true
+          done
+          kill $(jobs -p)
