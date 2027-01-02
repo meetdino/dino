@@ -94,9 +94,11 @@ struct ClaudeAccountInfo: Codable, Equatable, Identifiable {
         return "\(w.percent) of its \(w.span) used" + (w.as_of.map { " as of \(ago($0))" } ?? "") + (w.resets_at.map { ", resets \(Clock.short($0))" } ?? "")
     }
 
-    /// The same for the sidebar's list, short: "91% of week, resets Fri 14:00", "use not known".
+    /// The same for the sidebar's list, short: "91% of week, resets Fri 14:00", "week reset 2d
+    /// ago", "use not known".
     var briefUse: String {
-        guard let (w, holds) = week, holds else { return "use not known" }
+        guard let (w, holds) = week else { return "use not known" }
+        if !holds { return w.resets_at.map { "\(w.span) reset \(ago($0))" } ?? "use not known" }
         return "\(w.atLeast) of \(w.span)" + (w.resets_at.map { ", resets \(Clock.short($0))" } ?? "")
     }
 
@@ -123,6 +125,47 @@ struct ClaudeAccountInfo: Codable, Equatable, Identifiable {
         }
         let line = said.joined(separator: ", ")
         return line.prefix(1).uppercased() + line.dropFirst()
+    }
+}
+
+/// How fast a provider's accounts are being used up, in accounts' weeks (see crates/dino-core/src/ipc.rs).
+struct PaceInfo: Codable, Equatable {
+    var provider: String
+    var per_day: Float
+    var left: Float
+    var known: Int
+    var unknown: Int
+    /// When they're all used up at this pace, resets counted in; nil: not within a week.
+    var out_at: UInt64?
+
+    /// The one to say: what runs out first, else what's used fastest.
+    static func first(of paces: [PaceInfo]) -> PaceInfo? {
+        paces.min { ($0.out_at ?? .max, -$0.per_day) < ($1.out_at ?? .max, -$1.per_day) }
+    }
+
+    private static func number(_ x: Float) -> String { String(format: "%.1f", x) }
+    private var isCodex: Bool { provider == "chatgpt" }
+    private var usedUp: Bool { out_at.map { Double($0) <= Date().timeIntervalSince1970 } ?? false }
+
+    /// "14:00" within a day, then "Tue", then "8 Jan": a pace says no more of a time further off.
+    private static func roughly(_ unix: UInt64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(unix))
+        guard date.timeIntervalSinceNow > 86_400 else { return Clock.short(unix) }
+        return date.timeIntervalSinceNow < 6 * 86_400 ? date.formatted(.dateTime.weekday(.abbreviated)) : date.formatted(.dateTime.day().month(.abbreviated))
+    }
+
+    /// "1.2 accounts/day · out Tue", "0.3 accounts/day · lasts".
+    var text: String {
+        "\(isCodex ? "Codex " : "")\(Self.number(per_day)) accounts/day · " + (usedUp ? "used up" : out_at.map { "out \(Self.roughly($0))" } ?? "lasts")
+    }
+
+    var explained: String {
+        let who = isCodex ? "Codex" : "Claude Code"
+        let all = known == 1 ? "your account" : "your \(known) accounts"
+        return "\(who) used accounts at \(Self.number(per_day)) a day over the last 3 hours (1 is one account's whole week). "
+            + "\(Self.number(left)) \(known == 1 ? "is" : "are") left of \(all). "
+            + (usedUp ? "They're used up now." : out_at.map { "At this pace they run out about \(Clock.short($0)), with each account's reset counted in." } ?? "At this pace they last the week, with each account's reset counted in.")
+            + (unknown > 0 ? " \(unknown) more \(unknown == 1 ? "isn't" : "aren't") counted: dino doesn't know their use yet." : "")
     }
 }
 

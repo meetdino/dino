@@ -71,6 +71,7 @@ final class DinoModel: ObservableObject {
     @Published var claudeAccounts: [ClaudeAccountInfo] = []
     /// Codex's ChatGPT accounts the same way, once it has more than one.
     @Published var codexAccounts: [ClaudeAccountInfo] = []
+    @Published var paces: [PaceInfo] = []
 
     /// A session on another account that the sidebar's footer names already: the one in use now.
     /// Only a session on a different one says so in its row.
@@ -418,6 +419,8 @@ final class DinoModel: ObservableObject {
                         self.codexAccounts = codex
                         ClaudeAccountInfo.codexOwnShort = codex.first(where: \.isOwn)?.short ?? "ChatGPT account 1"
                     }
+                    let paces = resp.paces ?? []
+                    if paces != self.paces { self.paces = paces }
                     self.stateSeen = resp.version
                     Updates.shared.sessionsArrived()
                     self.poll()

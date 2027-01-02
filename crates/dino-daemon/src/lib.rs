@@ -441,7 +441,9 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
     let keys = load_keys();
     let free_tier = free_tier(&keys);
     let plans = providers::plan_routes(&keys);
-    let proxy = start_proxy(keys, carried.as_mut().and_then(|c| c.proxy.take()))?;
+    let before = carried.as_mut().and_then(|c| c.proxy.take());
+    let proxy = start_proxy(keys, before)?;
+    let mut readings = accounts::restore_readings(&home, &proxy, codex_accounts::own_id);
     drop(carried);
     proxy.set_plans(plans);
     proxy.set_budget(Settings::load().policies.session_token_budget);
@@ -499,6 +501,7 @@ pub fn run(build: Option<&'static str>) -> anyhow::Result<()> {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 save(&d);
                 save_live_screens(&d, false);
+                accounts::save_readings(&d.home, &d.proxy, &mut readings, codex_accounts::own_id);
                 stats::tick(&d);
                 drop_unused(&d, false);
                 {
@@ -3352,7 +3355,8 @@ fn state(d: &Daemon) -> Response {
     let leftovers = d.leftovers.lock().unwrap().iter().map(|(l, _)| l.clone()).collect();
     let claude_accounts = claude_accounts::now(d);
     let codex_accounts = codex_accounts::now(d);
-    Response::State { sessions, quotas, power: Some(d.power_info()), limits, leftovers, claude_accounts, codex_accounts, version: None }
+    let paces = [("anthropic", &claude_accounts), ("chatgpt", &codex_accounts)].into_iter().filter_map(|(p, a)| accounts::pace(d, p, a.as_deref())).collect();
+    Response::State { sessions, quotas, power: Some(d.power_info()), limits, leftovers, claude_accounts, codex_accounts, paces, version: None }
 }
 
 /// Save and stop every session, ready to exit: the next dinod resumes them (`dino stop`).
@@ -5395,6 +5399,7 @@ mod tests {
             leftovers: vec![],
             claude_accounts: None,
             codex_accounts: None,
+            paces: vec![],
             version: None,
         };
         let tag = |fg, ms| shown(&mut state(fg, ms));
@@ -6146,7 +6151,9 @@ while (sysread(STDIN, my $c, 1)) {
         let Response::Queued { queued, why } = send(&d, &r, "second") else { panic!("not queued") };
         assert_eq!((queued.text.as_str(), queued.from.as_deref()), ("second", Some(r.as_str())));
         assert!(why.contains("hasn't started on the last"), "{why}");
-        // On something, so dinod doesn't start its bot again on another build meanwhile.
+        // On something, so dinod doesn't start its bot again on another build meanwhile. (Once it
+        // draws: on a busy Mac it hasn't yet.)
+        wait("it draws", &|| rs.last_output.lock().unwrap().is_some());
         assert!(peers::receiver_working(&d));
         assert!(matches!(peers::message_request(&d, &r, "me", Some(r.clone())), Response::Error { message } if message.contains("that's this session")));
         assert!(matches!(peers::message_request(&d, &id, "hi", None), Response::Error { .. }), "nobody's");
