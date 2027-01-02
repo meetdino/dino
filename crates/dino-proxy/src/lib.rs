@@ -687,8 +687,8 @@ impl Stats {
         let before: HashMap<String, Quota> = serde_json::from_value(readings["quotas"].take()).unwrap_or_default();
         let mut quotas = self.quotas.lock().unwrap();
         for (key, mut quota) in before {
-            // One that doesn't say when it ends would never end.
-            quota.windows.retain(|(_, w)| w.resets_at.is_some());
+            // One that doesn't say when it ends would never end; the rest no dinod writes.
+            quota.windows.retain(|(name, w)| w.resets_at.is_some() && name.is_ascii() && w.utilization.is_finite());
             quotas.entry(key).or_insert(quota);
         }
         drop(quotas);

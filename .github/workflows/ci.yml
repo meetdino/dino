@@ -30,6 +30,7 @@ jobs:
       contents: read
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
+      agents: ${{ steps.paths.outputs.agents }}
       app: ${{ steps.paths.outputs.app }}
       cloud: ${{ steps.paths.outputs.cloud }}
     steps:
@@ -57,8 +58,12 @@ jobs:
             fi
           }
           ci='|^\.github/workflows/ci\.yml$'
-          changed "^crates/|^Cargo\.(toml|lock)\$|^rust-toolchain(\.toml)?\$$ci" rust
-          changed "^app/$ci" app
+          cargo='^crates/|^Cargo\.(toml|lock)$|^rust-toolchain(\.toml)?$|^\.cargo/|^scripts/'
+          # Its tests read the app's sources and the settings page too.
+          changed "$cargo|^app/Sources/|^docs/settings\.md\$$ci" rust
+          changed "$cargo$ci" agents
+          # And the app's read the list of settings.
+          changed "^app/|^scripts/|^crates/dino-core/settings-keys\.txt\$$ci" app
           # cloud/ builds crates/dino-sync, which takes its version from the root Cargo.toml.
           changed "^cloud/|^crates/dino-sync/|^Cargo\.toml\$$ci" cloud
       # lint.sh checks the Rust formatting too, cloud/'s included, with rust-toolchain.toml's
@@ -87,6 +92,59 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+
+  # Agents started, killed and resumed by a dinod of their own: the real Claude Code, on a stand-in
+  # for Anthropic's API (crates/dino/tests/lifecycle_lab.rs), so no account and no secret. They wait
+  # more than they work, so they run beside each other, here rather than on your Mac. `rust` above
+  # has no Claude Code and skips them.
+  agents:
+    needs: changes
+    if: needs.changes.outputs.agents == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 0 }}
+      - name: Claude Code and tmux
+        run: |
+          npm install --prefix "$RUNNER_TEMP/claude" @anthropic-ai/claude-code@2.1.358
+          "$RUNNER_TEMP/claude/node_modules/.bin/claude" --version
+          command -v tmux || brew install tmux
+      - run: cargo test -p dino --test lifecycle_lab --locked --no-run
+      - name: Part ${{ matrix.part }} of 4
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          export LAB_CLAUDE="$RUNNER_TEMP/claude/node_modules/.bin/claude"
+          cargo test -p dino --test lifecycle_lab --locked -- --list | sed -n 's/: test$//p' | awk -v p="$PART" 'NR % 4 == p' >part.txt
+          test -s part.txt
+          xargs cargo test -p dino --test lifecycle_lab --locked -- --test-threads 6 --exact <part.txt
+
+  # The required check for all of them: one name, whatever the number of parts.
+  lab:
+    needs: [changes, agents]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          AGENTS: ${{ needs.agents.result }}
+        run: |
+          echo "changes: $CHANGES, agents: $AGENTS"
+          [ "$CHANGES" = success ] && { [ "$AGENTS" = success ] || [ "$AGENTS" = skipped ]; }
 
   # The headless dinod and CLI on Linux (crates/ only; the app is macOS's). x86_64 and arm64.
   linux:

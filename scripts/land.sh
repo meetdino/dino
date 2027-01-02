@@ -1,6 +1,6 @@
 #!/bin/bash
-# Land the current branch on main, the one way every change lands: rebased on origin/main, checked
-# with scripts/check.sh, pushed, and squash-merged through a pull request as one commit.
+# Land the current branch on main, the one way every change lands: rebased on origin/main, pushed,
+# checked by CI, and squash-merged through a pull request as one commit.
 #
 #   scripts/land.sh ["Title"]           wait for the pull request's required checks, then merge
 #   scripts/land.sh --admin ["Title"]   merge once scripts/check.sh passes, without waiting for CI
@@ -80,14 +80,15 @@ for _ in 1 2 3; do
         exit 1
     fi
 
-    scripts/check.sh
+    # GitHub runs the rest, the slow tests with agents among them, on its own machines.
+    if [ -n "$admin" ]; then scripts/check.sh; else scripts/lint.sh; fi
     head=$(git rev-parse HEAD)
     git push -q --force-with-lease origin "HEAD:refs/heads/$branch"
 
     pr=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
     description="$(git log --reverse --format='- %s' origin/main..HEAD)
 
-\`scripts/check.sh\` passed on this branch rebased on $(git rev-parse --short "$base")."
+Checked on this branch rebased on $(git rev-parse --short "$base")."
     if [ -z "$pr" ]; then
         gh pr create --base main --head "$branch" --title "$title" --body "$description" >/dev/null
         pr=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number')

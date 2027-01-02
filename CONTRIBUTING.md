@@ -191,8 +191,9 @@ With push access, land a branch with:
 scripts/land.sh "What changes, in one line"   # the title can be left out for a one-commit branch
 ```
 
-It rebases the branch on `origin/main`, runs `scripts/check.sh`, pushes the branch, opens (or
-updates) its pull request, waits for the required checks, and squash-merges it with that title and
+It rebases the branch on `origin/main`, runs `scripts/lint.sh`, pushes the branch, opens (or
+updates) its pull request, waits for the required checks (every test, those that start and kill
+agents among them, runs on GitHub), and squash-merges it with that title and
 the branch's `Co-Authored-By` and `Signed-off-by` lines. If main moved meanwhile, it rebases and
 checks again, so what lands is what was checked. Then, where `scripts/install-hooks.sh` ran, the
 dino you use rebuilds. Nothing pushes to main directly. `scripts/land.sh --admin` merges once

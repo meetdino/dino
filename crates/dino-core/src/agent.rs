@@ -273,6 +273,11 @@ pub trait Agent: Sync {
     fn resume_args(&self, session: &str) -> (Vec<String>, Vec<String>) {
         self.session_args(&mut Some(session.to_string()), true)
     }
+    /// The flags it was started with, `args`, as it takes them resuming that conversation, or
+    /// starting a copy of it.
+    fn flags_on_resume(&self, args: &[String]) -> Vec<String> {
+        args.to_vec()
+    }
     /// What its environment says for a conversation it resumes to come back in full, with no question.
     fn in_full(&self) -> Option<(&'static str, &'static str)> {
         None
