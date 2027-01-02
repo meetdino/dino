@@ -786,6 +786,8 @@ struct Response: Decodable {
     var claude_accounts: [ClaudeAccountInfo]?
     /// Codex's ChatGPT accounts the same way.
     var codex_accounts: [ClaudeAccountInfo]?
+    /// How fast Claude's and Codex's accounts are being used up; nil when none is (and from an older dinod).
+    var paces: [PaceInfo]?
     var launchers: [LauncherInfo]?
     var id: String?
     var message: String?

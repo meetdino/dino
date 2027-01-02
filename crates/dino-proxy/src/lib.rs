@@ -16,6 +16,7 @@ pub mod fallback;
 mod free;
 pub mod local;
 mod openrouter;
+pub mod pace;
 pub mod plan;
 pub mod rate;
 mod siwc;
@@ -432,6 +433,8 @@ fn ms(d: std::time::Duration) -> u32 {
 pub struct Stats {
     pub sessions: Mutex<HashMap<String, SessionStats>>,
     pub quotas: Mutex<HashMap<String, Quota>>,
+    /// How much of every account's week was used lately.
+    pub used: Mutex<pace::Used>,
     /// A coding plan's last refusal (its key, its balance, its limit), by plan id, until a call
     /// to it goes through again: shown with the plan in Settings → Models & Providers.
     pub plan_errors: Mutex<HashMap<String, String>>,
@@ -668,11 +671,39 @@ impl Stats {
         self.quotas.lock().unwrap().get(provider).cloned()
     }
 
+    /// Every account's windows as last reported, for the next dinod to start with (`restore`): a
+    /// provider says them only on a call, so one not used since would read as not known. And whose
+    /// Claude Code's own are, as it may be signed in as someone else by then.
+    pub fn readings(&self) -> Value {
+        serde_json::json!({ "quotas": &*self.quotas.lock().unwrap(), "own_org": self.org("anthropic"), "used": &*self.used.lock().unwrap() })
+    }
+
+    /// Start with the `readings` of a dinod before, each as old as it says it is. What one handed
+    /// over as it ended is newer, and stays.
+    pub fn restore(&self, mut readings: Value) {
+        if !readings.is_object() {
+            return;
+        }
+        let before: HashMap<String, Quota> = serde_json::from_value(readings["quotas"].take()).unwrap_or_default();
+        let mut quotas = self.quotas.lock().unwrap();
+        for (key, mut quota) in before {
+            // One that doesn't say when it ends would never end.
+            quota.windows.retain(|(_, w)| w.resets_at.is_some());
+            quotas.entry(key).or_insert(quota);
+        }
+        drop(quotas);
+        *self.used.lock().unwrap() = serde_json::from_value(readings["used"].take()).unwrap_or_default();
+        if let Some(org) = readings["own_org"].as_str() {
+            self.orgs.lock().unwrap().insert("anthropic".into(), org.into());
+        }
+    }
+
     /// Claude Code's own sign-in is another account now: forget what's known of the one before,
     /// its windows and its limit.
     pub fn forget_own(&self) {
         self.quotas.lock().unwrap().remove("anthropic");
         self.orgs.lock().unwrap().remove("anthropic");
+        self.used.lock().unwrap().forget("anthropic");
         self.limited.lock().unwrap().retain(|k, l| !k.starts_with("anthropic#") || accounts::is_key(k) || l.name != fallback::CLAUDE);
     }
 
@@ -2549,6 +2580,7 @@ const ORG: &str = "anthropic-organization-id";
 /// and friends, or Codex's `x-codex-primary-used-percent` / `-window-minutes` / `-reset-at`.
 fn record_quota(stats: &Stats, provider: &str, headers: &HeaderMap) {
     if let Some(windows) = codex_windows(headers) {
+        stats.used.lock().unwrap().add(provider, &windows, fallback::now());
         stats.quotas.lock().unwrap().insert(provider.to_string(), Quota { windows });
         return;
     }
@@ -2601,6 +2633,7 @@ fn record_quota(stats: &Stats, provider: &str, headers: &HeaderMap) {
     }
     let mut windows: Vec<_> = windows.into_iter().collect();
     windows.sort_by_key(|(name, _)| window_hours(name));
+    stats.used.lock().unwrap().add(provider, &windows, now);
     stats.quotas.lock().unwrap().insert(provider.to_string(), Quota { windows });
 }
 

@@ -670,6 +670,9 @@ pub enum Response {
         /// Codex's ChatGPT accounts the same way, once it has more than one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codex_accounts: Option<Vec<AccountInfo>>,
+        /// How fast Claude's and Codex's accounts are being used up, for those in use lately.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paces: Vec<PaceInfo>,
         /// Tags this state for `StateChange`; only in a reply to one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<u64>,
@@ -1923,6 +1926,25 @@ impl AccountInfo {
 /// A Claude account as dino says it: `name`, or "Account <n>" without one.
 pub fn account_label(n: u32, name: Option<&str>) -> String {
     name.map(str::to_string).unwrap_or_else(|| format!("Account {n}"))
+}
+
+/// How fast a provider's accounts are being used up, in accounts' weeks (1: one account's whole
+/// week), and how long they last at that.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PaceInfo {
+    /// "anthropic" or "chatgpt".
+    pub provider: String,
+    /// Used a day, as of the last three hours.
+    pub per_day: f32,
+    /// What's left over the accounts whose use is known, and how many those are.
+    pub left: f32,
+    pub known: u32,
+    /// Accounts whose use isn't known: not in `left`, nor in `out_at`.
+    pub unknown: u32,
+    /// When they're all used up at this pace, each account's reset counted in (unix seconds);
+    /// `None`: not within a week.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

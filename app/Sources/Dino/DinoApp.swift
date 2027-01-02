@@ -1493,7 +1493,7 @@ struct UsagePanel: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
                     .help("Tokens, models, agents, projects, routes and speed over time (⇧⌘U)")
-                    OutputRateText()
+                    PaceText(paces: model.paces)
                 }
                 .onAppear { OutputRate.shared.watch() }
                 .onDisappear { OutputRate.shared.unwatch() }
@@ -1517,6 +1517,25 @@ struct UsagePanel: View {
         if accounts != nil, answering == nil { parts.append("Every Claude account is at its limit") }
         if let codex = codexAccounts, !codex.contains(where: \.answering) { parts.append("Every ChatGPT account is at its limit") }
         return parts.isEmpty ? "No data yet." : parts.joined(separator: ", ") + "."
+    }
+}
+
+/// How fast the accounts are being used up and whether they last, beside Usage Stats: of the
+/// provider that runs out first. While that isn't known, the tokens per second.
+struct PaceText: View {
+    let paces: [PaceInfo]
+
+    var body: some View {
+        if let p = PaceInfo.first(of: paces) {
+            Text(p.text)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(p.out_at == nil ? .secondary : .primary)
+                .lineLimit(1)
+                .layoutPriority(1)
+                .help(paces.map(\.explained).joined(separator: "\n\n"))
+        } else {
+            OutputRateText()
+        }
     }
 }
 

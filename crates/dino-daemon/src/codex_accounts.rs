@@ -258,6 +258,14 @@ fn own() -> Option<Login> {
     read_login(&dino_core::models::codex_home())
 }
 
+/// Tells Codex's own login from another, without saying whose it is.
+pub(crate) fn own_id() -> Option<String> {
+    let login = own()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&(login.account_id, login.email), &mut h);
+    Some(format!("{:016x}", std::hash::Hasher::finish(&h)))
+}
+
 /// What account `n` is called: the name given, else its email; `None` for "Account <n>".
 fn name(n: u32, id: Option<&str>, login: Option<&Login>) -> Option<String> {
     name_in(&kept(), n, id, login)

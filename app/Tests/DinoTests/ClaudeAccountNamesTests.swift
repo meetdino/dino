@@ -41,13 +41,33 @@ final class ClaudeAccountNamesTests: XCTestCase {
         XCTAssertEqual(old.briefUse, "91%+ of week, resets \(at(back))")
         let over = account(#"{"number":2,"answering":false,"spent":false,\#(windows(1, past, ""))}"#)
         XCTAssertEqual(over.state, "Use not known since its week reset 2d ago")
-        XCTAssertEqual(over.briefUse, "use not known")
+        XCTAssertEqual(over.briefUse, "week reset 2d ago")
         let never = account(#"{"number":2,"answering":false,"spent":false}"#)
         XCTAssertEqual(never.state, "Use not known yet")
         XCTAssertEqual(never.briefUse, "use not known")
         XCTAssertEqual(account(#"{"number":2,"answering":false,"spent":true,"resets_at":\#(back),\#(windows(1, back, ""))}"#).state, "At its limit until \(at(back))")
         XCTAssertEqual(account(#"{"number":2,"answering":false,"spent":true,"turned_off":true,"retry_at":\#(back)}"#).state, "Turned off, trying again at \(at(back))")
         XCTAssertEqual(account(#"{"number":1,"answering":true,"chosen":true,"spent":false,\#(windows(0.27, back, ""))}"#).state, "Answering now, 27% of its week used, resets \(at(back))")
+    }
+
+    /// How long the accounts last is said of the provider that runs out first.
+    func testThePaceSaysWhatRunsOutFirst() {
+        let pace = { (provider: String, perDay: Float, out: UInt64?) in PaceInfo(provider: provider, per_day: perDay, left: 1.5, known: 2, unknown: 1, out_at: out) }
+        let at = UInt64(Date().timeIntervalSince1970) + 7200
+        let (claude, codex) = (pace("anthropic", 1.23, nil), pace("chatgpt", 0.5, at))
+        XCTAssertEqual(PaceInfo.first(of: [claude, codex]), codex)
+        XCTAssertEqual(codex.text, "Codex 0.5 accounts/day · out \(Clock.short(at))")
+        XCTAssertEqual(claude.text, "1.2 accounts/day · lasts")
+        let day = Date(timeIntervalSinceNow: 3 * 86_400)
+        XCTAssertEqual(pace("anthropic", 1.23, UInt64(day.timeIntervalSince1970)).text, "1.2 accounts/day · out \(day.formatted(.dateTime.weekday(.abbreviated)))")
+        // Never today's weekday for a week from now.
+        let week = Date(timeIntervalSinceNow: 6.5 * 86_400)
+        XCTAssertEqual(pace("anthropic", 1, UInt64(week.timeIntervalSince1970)).text, "1.0 accounts/day · out \(week.formatted(.dateTime.day().month(.abbreviated)))")
+        XCTAssertEqual(pace("anthropic", 1, at - 7800).text, "1.0 accounts/day · used up")
+        XCTAssertEqual(PaceInfo.first(of: [pace("chatgpt", 0.5, nil), claude]), claude)
+        XCTAssertNil(PaceInfo.first(of: []))
+        XCTAssertTrue(claude.explained.contains("1.5 are left of your 2 accounts"), claude.explained)
+        XCTAssertTrue(claude.explained.hasSuffix("1 more isn't counted: dino doesn't know their use yet."), claude.explained)
     }
 
     /// A session on another account says both by name: the one answering and Claude Code's own.

@@ -140,7 +140,14 @@ fn answer(conn: TcpStream) -> std::io::Result<()> {
         let b = json!({"id": uid("msg"), "type": "message", "role": "assistant", "model": model, "content": [block], "stop_reason": stop, "stop_sequence": null, "usage": usage}).to_string();
         return write!(w, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
     }
-    write!(w, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n")?;
+    // Asked to, it says how much of the account's week is used: 42%, for another day.
+    let week = if words.ends_with("SAY USE") {
+        let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
+        format!("anthropic-ratelimit-unified-7d-utilization: 0.42\r\nanthropic-ratelimit-unified-7d-reset: {day}\r\n")
+    } else {
+        String::new()
+    };
+    write!(w, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n{week}cache-control: no-cache\r\nconnection: close\r\n\r\n")?;
     let mut ev = |name: &str, data: Value| write!(w, "event: {name}\ndata: {data}\n\n").and_then(|_| w.flush());
     ev(
         "message_start",
@@ -903,6 +910,21 @@ fn a_typed_claude_that_exits_can_be_resumed() {
     lab.send(&sh, "jobs | grep -c sleep; kill %1");
     wait(20, "the job there still", || lab.screen(&sh).lines().any(|l| l.trim() == "1").then_some(()));
     assert!(!ran.exists());
+}
+
+/// How much of its week an account has used is still known after a reboot, with no call made since.
+#[test]
+fn an_accounts_use_is_still_known_after_a_reboot() {
+    let Some(mut lab) = Lab::if_installed("use-known") else { return };
+    let used = |lab: &Lab| lab.ask(json!({"type": "state"}))["quotas"][0]["windows"][0]["utilization"].as_f64().map(|u| (u * 100.0).round());
+    let id = lab.new_session("claude", &[]);
+    lab.turn(&id, "SAY USE");
+    assert_eq!(used(&lab), Some(42.0));
+    // Kept within seconds of being said.
+    std::thread::sleep(Duration::from_secs(7));
+    lab.crash(true);
+    lab.start();
+    assert_eq!(used(&lab), Some(42.0));
 }
 
 /// dinod crashing (and launchd starting it again) doesn't end a turn under way: the agent goes
