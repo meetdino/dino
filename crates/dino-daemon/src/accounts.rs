@@ -172,7 +172,7 @@ mod tests {
         let before = Proxy::start(Default::default()).unwrap();
         before.stats.quotas.lock().unwrap().extend([("anthropic".to_string(), week(0.5, Some(now))), ("anthropic#account-1".to_string(), week(0.25, Some(now - 7200)))]);
         before.stats.orgs.lock().unwrap().insert("anthropic".into(), "org-1".into());
-        before.stats.quotas.lock().unwrap().insert("chatgpt".into(), week(1.0, Some(now)));
+        before.stats.quotas.lock().unwrap().insert("chatgpt".into(), week(0.46, Some(now)));
         let me = || Some("me".to_string());
         let mut saved = Saved::default();
         let written = || std::fs::read_to_string(readings_file(&home)).unwrap();
@@ -194,12 +194,12 @@ mod tests {
         assert_eq!(seen("anthropic"), Some(vec![(0.5, None)]));
         assert_eq!(seen("anthropic#account-1"), Some(vec![(0.25, Some(now - 7200))]));
         assert_eq!(seen("anthropic#account-2"), Some(vec![(0.8, None)]));
-        assert_eq!(seen("chatgpt"), Some(vec![(1.0, None)]));
+        assert_eq!(seen("chatgpt"), Some(vec![(0.46, None)]));
         assert_eq!(after.stats.org("anthropic").as_deref(), Some("org-1"));
 
         let other = Proxy::start(Default::default()).unwrap();
         restore_readings(&home, &other, || Some("another".into()));
-        assert!(other.stats.quota("chatgpt").is_none(), "used up by someone else");
+        assert!(other.stats.quota("chatgpt").is_none(), "used by someone else");
         assert!(other.stats.quota("anthropic").is_some());
 
         // Its used-up windows handed over with the login changed meanwhile: still said as its own.
@@ -217,6 +217,13 @@ mod tests {
             restore_readings(&home, &other, me);
             assert!(other.stats.quotas.lock().unwrap().is_empty());
         }
+        // No dinod writes such names, which would end this one at the next answer, or uses.
+        let window = |used: &str, resets: &str| format!(r#"{{"utilization": {used}, "resets_at": {resets}, "status": null, "seen_at": null}}"#);
+        let file = format!(r#"{{"quotas": {{"anthropic": {{"windows": [["7d", {}], ["7é", {}], ["5h", {}]]}}}}}}"#, window("0.5", "99999999999"), window("0.5", "99999999999"), window("1.0", "null"));
+        std::fs::write(readings_file(&home), file).unwrap();
+        let other = Proxy::start(Default::default()).unwrap();
+        restore_readings(&home, &other, me);
+        assert_eq!(other.stats.quota("anthropic").unwrap().windows.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["7d"]);
         let _ = std::fs::remove_dir_all(&home);
     }
 

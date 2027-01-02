@@ -530,6 +530,26 @@ impl Agent for Codex {
         (vec!["resume".into()], vec![session.into()])
     }
 
+    // Codex 0.180 refuses to resume with `--add-dir` beside `-s` ("Cannot confirm --add-dir in the
+    // current workspace before resuming"), and to fork with it, and keeps the folders it was given with the conversation.
+    fn flags_on_resume(&self, args: &[String]) -> Vec<String> {
+        let mut out = vec![];
+        let mut args = args.iter();
+        while let Some(a) = args.next() {
+            if a == "--" {
+                out.push(a.clone());
+                out.extend(args.cloned());
+                break;
+            }
+            if a == "--add-dir" {
+                args.next();
+            } else if !a.starts_with("--add-dir=") {
+                out.push(a.clone());
+            }
+        }
+        out
+    }
+
     // ⌃C twice at its prompt: the first says how to quit, the second quits, saying how to come
     // back. A signal leaves its screen behind (Codex 0.160.1 draws in the terminal's own screen).
     // `codex fork <id> [prompt]` (Codex 0.160): a new conversation, its rollout naming the original
@@ -809,6 +829,16 @@ impl Agent for Codex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex refuses `--add-dir` resuming a conversation: its other flags stay, and a prompt is none.
+    #[test]
+    fn folders_it_was_given_arent_given_again_on_resume() {
+        let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let on_resume = |s: &str| Codex.flags_on_resume(&words(s)).join(" ");
+        assert_eq!(on_resume("-s workspace-write --add-dir /a -a never --add-dir=/b"), "-s workspace-write -a never");
+        assert_eq!(on_resume("--add-dir /a -- --add-dir /b"), "-- --add-dir /b");
+        assert_eq!(on_resume("--add-dir"), "");
+    }
 
     /// This test program as the shared server of Codex home `home`: its record names it.
     fn serve(home: &Path) {

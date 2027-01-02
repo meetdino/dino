@@ -249,6 +249,7 @@ pub(crate) fn command_line(d: &Daemon, shell: &str, t: &Typed) -> Option<String>
     }
     let args = a.launch_prompt(&t.args).map_or_else(|| t.args.clone(), |(rest, _)| rest);
     let args = controls::without(&t.agent, &args, &t.controls);
+    let args = if t.conversation.is_some() { a.flags_on_resume(&args) } else { args };
     let (before, after) = t.conversation.as_deref().map(|c| a.resume_args(c)).unwrap_or_default();
     let set = controls::args(&t.agent, &t.controls, &d.knobs(&t.agent, true));
     Some(line(before.into_iter().chain(args).chain(set).chain(after).collect()))

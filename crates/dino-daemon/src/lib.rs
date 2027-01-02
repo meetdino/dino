@@ -2524,13 +2524,20 @@ fn local_spec(
         .zip(adapter)
         .filter(|(_, a)| agent_session.as_deref().is_none_or(|c| a.transcript(c).is_none()))
         .and_then(|(f, a)| a.fork_args(&f.conversation, &cwd, agent_session));
+    let mut args = args.to_vec();
     if let Some((before, after)) = forking {
         wired_args.splice(0..0, before);
         wired_args.extend(after);
+        if let Some(a) = adapter {
+            args = a.flags_on_resume(&args);
+        }
     } else if let Some(a) = adapter {
         let (before, after) = a.session_args(agent_session, restoring);
         if let Some(c) = agent_session.as_deref() {
             a.prepare_session(c, &cwd);
+            if restoring {
+                args = a.flags_on_resume(&args);
+            }
         }
         wired_args.splice(0..0, before);
         wired_args.extend(after);
@@ -2545,7 +2552,7 @@ fn local_spec(
         _ => vec![],
     };
     wired_args.extend(reach.iter().cloned());
-    wired_args.extend(args.iter().cloned());
+    wired_args.extend(args);
     wired_args.extend(prompt.map(|p| prompt_args(&l.agent_id, p)).unwrap_or_default());
     private_settings(id, &mut wired_args);
     // Its program's own folder on its PATH, last: a Node CLI's `#!/usr/bin/env node` finds the
@@ -6781,6 +6788,45 @@ while (1) {
         });
         assert_eq!(said(&d, &id).as_deref(), Some("gpt-5.6-luna"));
         s.pane.kill();
+    }
+
+    /// A Codex started with `--add-dir` is given it starting, not resuming or forking (it refuses to).
+    #[test]
+    fn a_codex_given_a_folder_resumes_without_it() {
+        let dir = test_home().join("codex-add-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let codex = LauncherInfo {
+            short: "codex".into(),
+            agent_id: "codex".into(),
+            label: "Codex".into(),
+            program: "/usr/bin/true".into(),
+            knobs: Default::default(),
+            answers_once: false,
+            formats: vec![],
+            forks: false,
+        };
+        let d = test_daemon(vec![codex.clone()]);
+        let given: Vec<String> = ["-s", "workspace-write", "--add-dir", "/a"].map(String::from).into();
+        let start = |conversation: Option<String>, of: Option<ipc::ForkedFrom>| {
+            let saved = SavedSession {
+                id: "9402".into(),
+                launcher: "codex".into(),
+                cwd: dir.display().to_string(),
+                agent_session: conversation.clone(),
+                fork_pending: of.is_some(),
+                forked_from: of,
+                ..SavedSession::default()
+            };
+            let restore = (conversation.is_some() || saved.fork_pending).then_some(&saved);
+            local_spec(&d, &Settings::default(), &codex, Some(saved.cwd.clone()), &saved.id, &mut conversation.clone(), restore, &Controls::default(), &given, None, None).0.args
+        };
+        let has = |args: &[String], a: &str| args.iter().any(|x| x == a);
+        let new = start(None, None);
+        assert!(has(&new, "--add-dir") && !has(&new, "resume"), "{new:?}");
+        let fork = start(None, Some(ipc::ForkedFrom { session: "1".into(), name: "codex".into(), conversation: new_uuid() }));
+        assert!(has(&fork, "fork") && has(&fork, "workspace-write") && !has(&fork, "--add-dir"), "{fork:?}");
+        let back = start(Some(new_uuid()), None);
+        assert!(has(&back, "resume") && has(&back, "workspace-write") && !has(&back, "--add-dir") && !has(&back, "/a"), "{back:?}");
     }
 
     /// A Claude whose session has a config folder of its own (`CLAUDE_CONFIG_DIR` in the account

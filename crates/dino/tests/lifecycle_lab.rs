@@ -2,8 +2,9 @@
 //! Claude Code, and a stand-in for Anthropic's API that answers each turn the same way, for free.
 //!
 //! Each test says what the user should get. The ones dino gets wrong today are ignored with
-//! `lifecycle-lab: <what goes wrong>` (`-- --ignored` runs them). They need Claude Code (`claude`
-//! on the PATH, or `LAB_CLAUDE`) and tmux, and say so and pass where those aren't installed.
+//! `lifecycle-lab: <what goes wrong>` (`-- --ignored` runs them). They need tmux and Claude Code at
+//! `LAB_CLAUDE`, and say so and pass without it: CI runs them, in parts. One, on your Mac:
+//! `LAB_CLAUDE=$(command -v claude) cargo test -p dino --test lifecycle_lab -- <its name>`.
 //!
 //! The stand-in answers "pong <n>: <what was said>", n counting the user's turns in the
 //! conversation it was sent: a turn that comes back as pong 3 went on from the two before it, on
@@ -173,13 +174,9 @@ fn answer(conn: TcpStream) -> std::io::Result<()> {
 
 // ---- the lab ----
 
-/// Claude Code to run: `LAB_CLAUDE`, else `claude` on the PATH, else `~/.local/bin/claude`.
+/// Claude Code to run: `LAB_CLAUDE`.
 fn claude_bin() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("LAB_CLAUDE") {
-        return Some(p.into());
-    }
-    let on_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).map(|d| d.join("claude")).find(|p| p.is_file());
-    on_path.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/claude")).filter(|p| p.exists()))
+    std::env::var_os("LAB_CLAUDE").map(PathBuf::from)
 }
 
 fn tmux_bin() -> Option<PathBuf> {
@@ -189,7 +186,6 @@ fn tmux_bin() -> Option<PathBuf> {
 struct Lab {
     /// The user's shell.
     shell: &'static str,
-    _alone: std::sync::MutexGuard<'static, ()>,
     dir: PathBuf,
     port: u16,
     dinod: Option<Child>,
@@ -263,23 +259,23 @@ in_both_shells! {
     a_slow_claude_is_given_a_message_once
 }
 
-/// One at a time: each runs several Claudes, and measures what they do in seconds.
-static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 impl Lab {
-    /// A lab, or none (said) where Claude Code or tmux isn't installed: CI's machines.
+    /// A lab, or none (said) without `LAB_CLAUDE`: they're many Claudes at once, more than a Mac
+    /// someone works on should run unasked. CI runs them (the `agents` job).
     fn if_installed(name: &str) -> Option<Self> {
-        let found = claude_bin().is_some() && tmux_bin().is_some();
-        if !found {
-            eprintln!("skipped: needs Claude Code (LAB_CLAUDE, or claude on the PATH) and tmux");
-        }
-        found.then(|| Self::new(name))
+        let Some(claude) = claude_bin() else {
+            eprintln!("skipped: runs with LAB_CLAUDE=<path to claude>, as CI does");
+            return None;
+        };
+        assert!(claude.exists() && tmux_bin().is_some(), "needs Claude Code at {} and tmux", claude.display());
+        Some(Self::new(name))
     }
 
     fn new(name: &str) -> Self {
-        let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        // They run beside each other, mostly waiting: each in a folder no other has.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let shell = SHELL.get();
-        let dir = PathBuf::from("/tmp").join(format!("dino-lifecycle-{name}-{}-{}", shell.rsplit('/').next().unwrap(), std::process::id()));
+        let dir = PathBuf::from("/tmp").join(format!("dino-lifecycle-{name}-{}-{}-{}", shell.rsplit('/').next().unwrap(), std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         for d in ["home/Library", "home/.claude", "dino", "bin", "work/proj", "work/other", "tmux"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
@@ -304,7 +300,7 @@ impl Lab {
         let config = json!({"hasCompletedOnboarding": true, "theme": "dark", "numStartups": 5, "autoUpdates": false, "bypassPermissionsModeAccepted": true, "lastOnboardingVersion": "2.1.357", "projects": projects});
         std::fs::write(dir.join("home/.claude/.claude.json"), config.to_string()).unwrap();
         std::fs::write(dir.join("home/.claude/settings.json"), r#"{"permissions": {"allow": ["Bash"]}, "skipDangerousModePermissionPrompt": true, "autoUpdates": false}"#).unwrap();
-        let mut lab = Lab { shell, _alone: alone, dir, port: fake_api(), dinod: None };
+        let mut lab = Lab { shell, dir, port: fake_api(), dinod: None };
         lab.start();
         lab
     }
@@ -457,7 +453,7 @@ impl Lab {
         for e in std::fs::read_dir(self.dir.join("home/.claude/sessions")).into_iter().flatten().flatten() {
             let Some(v) = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
             let pid = v["pid"].as_u64().unwrap_or(0) as u32;
-            if ours(pid) {
+            if self.ours(pid) {
                 out.push((pid, v["sessionId"].as_str().unwrap_or_default().to_string(), v["status"].as_str().unwrap_or_default().to_string()));
             }
         }
@@ -654,6 +650,28 @@ impl Lab {
     }
 }
 
+impl Lab {
+    /// Process `pid` is one of this lab's, as it is now: its program is in the lab's folder, or that
+    /// is its home. A number read a moment ago, or from a file of Claude's, may be any other process's
+    /// by now, the user's own or another lab's among them; and one that only names the folder (a
+    /// `tail` of its log) isn't.
+    fn ours(&self, pid: u32) -> bool {
+        in_lab(&self.dir, pid)
+    }
+
+    /// Signal `pid`, one of this lab's own: nothing, and a failure, when it isn't.
+    fn signal(&self, pid: u32, sig: i32) {
+        assert!(self.ours(pid), "{pid} isn't this lab's any more");
+        // SAFETY: a process of this lab's, just seen to be.
+        assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0, "{pid}");
+    }
+}
+
+fn in_lab(dir: &std::path::Path, pid: u32) -> bool {
+    let here = |path: &str| path.split('/').any(|w| dir.file_name().is_some_and(|d| d == w));
+    procinfo::args_and_env(pid).is_some_and(|(args, env)| args.first().is_some_and(|a| here(a)) || env.iter().any(|e| e.strip_prefix("HOME=").is_some_and(here)))
+}
+
 impl Drop for Lab {
     fn drop(&mut self) {
         if UnixStream::connect(self.socket()).is_ok() {
@@ -665,20 +683,12 @@ impl Drop for Lab {
         }
         self.tmux(&["kill-server"]);
         // Whatever runs from this lab's folder still: a Claude, a helper Codex leaves to itself.
-        for pid in procinfo::processes().into_keys().filter(|p| ours(*p)) {
+        for pid in procinfo::processes().into_keys().filter(|p| self.ours(*p)) {
             // SAFETY: a process of this lab's, just seen to be.
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
-}
-
-/// Process `pid` is one of this test's labs', as it is now: its program is in a lab's folder, or that
-/// is its home. A number read a moment ago, or from a file of Claude's, may be any other process's by
-/// now, the user's own among them; and one that only names the folder (a `tail` of its log) isn't.
-fn ours(pid: u32) -> bool {
-    let labs = |path: &str| path.split('/').any(|w| w.starts_with("dino-lifecycle-") && w.ends_with(&format!("-{}", std::process::id())));
-    procinfo::args_and_env(pid).is_some_and(|(args, env)| args.first().is_some_and(|a| labs(a)) || env.iter().any(|e| e.strip_prefix("HOME=").is_some_and(labs)))
 }
 
 fn descendants(pid: u32) -> Vec<u32> {
@@ -1242,13 +1252,6 @@ fn a_prompt_for_a_waiting_session_is_kept_for_it() {
 
 // ---- agents that die with nobody asking them to ----
 
-/// Signal `pid`, one of this lab's own: nothing, and a failure, when it isn't.
-fn signal(pid: u32, sig: i32) {
-    assert!(ours(pid), "{pid} isn't this lab's any more");
-    // SAFETY: a process of this lab's, just seen to be.
-    assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0, "{pid}");
-}
-
 /// 2026-12-23, 16:34: a stray pkill sent SIGTERM to nearly every agent on the Mac at once. Each
 /// comes back by itself, once, on its own conversation, saying what happened: those dino started
 /// and those typed in its shells.
@@ -1261,7 +1264,7 @@ fn agents_killed_all_at_once_come_back_each_on_its_conversation() {
     }
     let before: Vec<(String, u32)> = ids.iter().map(|id| lab.idle_on(id)).collect();
     for (_, pid) in &before {
-        signal(*pid, libc::SIGTERM);
+        lab.signal(*pid, libc::SIGTERM);
     }
     // Never two on one conversation while they come back.
     let until = Instant::now() + Duration::from_secs(20);
@@ -1289,7 +1292,7 @@ fn an_agent_ended_on_purpose_stays_ended() {
     let sh = lab.shell_with("claude");
     // Killed, a run that answers one prompt has none to go on with: it stays, as failed.
     let run = lab.new_session("claude", &["-p", "SLEEP 60"]);
-    signal(wait(20, "the run", || lab.claudes().iter().find(|c| c.2 == "busy").map(|c| c.0)), libc::SIGTERM);
+    lab.signal(wait(20, "the run", || lab.claudes().iter().find(|c| c.2 == "busy").map(|c| c.0)), libc::SIGTERM);
     for id in ids.iter().chain([&sh]) {
         lab.turn(id, "one");
     }
@@ -1317,7 +1320,7 @@ fn an_agent_that_keeps_dying_is_left_ended() {
     for n in 1..=4 {
         let (_, pid) = wait(40, "it back", || Some(lab.idle_on(&id)).filter(|(_, pid)| *pid != last));
         last = pid;
-        signal(pid, libc::SIGKILL);
+        lab.signal(pid, libc::SIGKILL);
         wait(10, &format!("its end, time {n}"), || lab.claudes().iter().all(|c| c.0 != pid).then_some(()));
     }
     std::thread::sleep(Duration::from_secs(8));
@@ -1338,7 +1341,7 @@ fn an_attached_terminal_carries_on_with_an_agent_that_was_killed() {
     lab.tmux(&["new-session", "-d", "-s", "lab", "-x", "120", "-y", "40", "-n", "at", &format!("env DINO_HOME={} {dino} attach {id}; echo LEFT; sleep 60", home.display())]);
     wait(20, "it attached", || lab.outside_screen("at").contains("pong 1: one").then_some(()));
     let (_, pid) = lab.idle_on(&id);
-    signal(pid, libc::SIGTERM);
+    lab.signal(pid, libc::SIGTERM);
     wait(40, "it back", || Some(lab.idle_on(&id)).filter(|(_, new)| *new != pid));
     assert!(lab.session(&id)["came_back"].is_string());
     std::thread::sleep(Duration::from_secs(2));
@@ -1360,12 +1363,12 @@ fn agents_ended_by_a_shutdown_wait_for_the_next_dinod() {
     // Saved as they are.
     std::thread::sleep(Duration::from_secs(6));
     for (_, pid) in &before {
-        signal(*pid, libc::SIGTERM);
+        lab.signal(*pid, libc::SIGTERM);
     }
     std::thread::sleep(Duration::from_millis(1500));
     assert!(lab.claudes().is_empty(), "none started again yet: {:?}", lab.claudes());
     let mut dinod = lab.dinod.take().unwrap();
-    signal(dinod.id(), libc::SIGTERM);
+    lab.signal(dinod.id(), libc::SIGTERM);
     let _ = dinod.wait();
     assert!(lab.claudes().is_empty(), "{:?}", lab.claudes());
     lab.start();
@@ -1384,7 +1387,7 @@ fn a_killed_agent_whose_conversation_a_tool_reopened_comes_back_after_it() {
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
     let (conversation, pid) = lab.idle_on(&id);
-    signal(pid, libc::SIGTERM);
+    lab.signal(pid, libc::SIGTERM);
     wait(10, "its end", || lab.on(&conversation).is_empty().then_some(()));
     let mut c = Command::new(lab.dir.join("bin/claude"));
     lab.env(&mut c);
@@ -1410,7 +1413,7 @@ fn resuming_a_killed_agent_as_it_comes_back_starts_one() {
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
     let (conversation, pid) = lab.idle_on(&id);
-    signal(pid, libc::SIGKILL);
+    lab.signal(pid, libc::SIGKILL);
     wait(10, "its end", || lab.on(&conversation).is_empty().then_some(()));
     let socket = lab.socket();
     // Asked throughout the wait and past it, from two clients.
@@ -1449,7 +1452,7 @@ fn messages_for_a_killed_agent_wait_for_it() {
         assert_eq!(r["type"], "queued", "{r}");
     };
     say("first");
-    signal(pid, libc::SIGKILL);
+    lab.signal(pid, libc::SIGKILL);
     wait(10, "it gone", || (!lab.claudes().iter().any(|c| c.0 == pid)).then_some(()));
     say("second");
     wait(60, "both given to it", || lab.pong(&id).filter(|(_, w)| w.starts_with("second")));
@@ -1516,7 +1519,7 @@ fn text_for_an_agent_never_runs_in_its_shell() {
         lab.turn(&b, "one");
         let (_, pid) = lab.idle_on(&b);
         std::thread::sleep(Duration::from_secs(5));
-        signal(pid, libc::SIGKILL);
+        lab.signal(pid, libc::SIGKILL);
         std::thread::sleep(Duration::from_millis(ms));
         let r = lab.ask(json!({"type": "message", "id": b, "text": touch("killed"), "by": null}));
         std::thread::sleep(Duration::from_secs(2));
@@ -1624,7 +1627,7 @@ fn a_shell_is_kept_when_its_agent_starts_again() {
         pid = new;
         new
     };
-    signal(lab.idle_on(&sh).1, libc::SIGKILL);
+    lab.signal(lab.idle_on(&sh).1, libc::SIGKILL);
     again("back after it was killed");
     lab.send(&sh, "/exit");
     wait(30, "it quit", || lab.claudes().is_empty().then_some(()));
@@ -1731,7 +1734,7 @@ fn a_killed_agent_comes_back_in_a_shell_slow_to_its_prompt() {
     lab.turn(&id, "one");
     let (conversation, pid) = lab.idle_on(&id);
     std::fs::write(lab.dir.join("home/slow"), "").unwrap();
-    signal(pid, libc::SIGKILL);
+    lab.signal(pid, libc::SIGKILL);
     wait(60, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
     wait(5, "its row to say so", || lab.came_back(&id).ends_with("; resumed").then_some(()));
 }
@@ -1744,7 +1747,7 @@ fn an_agent_on_its_way_back_comes_back_under_the_next_dinod() {
         let id = lab.shell_with("claude");
         lab.turn(&id, "one");
         let (conversation, pid) = lab.idle_on(&id);
-        signal(pid, libc::SIGKILL);
+        lab.signal(pid, libc::SIGKILL);
         let words = format!("after {after}");
         lab.ask(json!({"type": "user_message", "id": id, "text": words, "from": "lab"}));
         std::thread::sleep(Duration::from_millis(after));
@@ -1769,7 +1772,7 @@ fn killed_agents_that_were_at_work_go_on_with_it() {
     busy.iter().for_each(|&i| lab.send(&ids[i], "SLEEP 90"));
     wait(30, "they work", || (lab.claudes().iter().filter(|c| c.2 == "busy").count() == busy.len()).then_some(()));
     std::thread::sleep(Duration::from_secs(4));
-    before.iter().for_each(|(_, pid)| signal(*pid, libc::SIGKILL));
+    before.iter().for_each(|(_, pid)| lab.signal(*pid, libc::SIGKILL));
     for &i in &busy {
         wait(90, "it going on", || lab.pong(&ids[i]).filter(|(_, w)| w.starts_with("From dino: this agent was killed")));
     }
@@ -1796,18 +1799,18 @@ fn a_turn_cut_off_twice_is_gone_on_with_once() {
     for id in [lab.new_session("claude", &[]), lab.shell_with("claude")] {
         lab.turn(&id, "one");
         let (conversation, pid) = lab.long_turn(&id, "LONG SLEEP 90");
-        signal(pid, libc::SIGKILL);
+        lab.signal(pid, libc::SIGKILL);
         let again = wait(60, "it going on", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "busy"));
         std::thread::sleep(Duration::from_secs(4));
         assert_eq!(lab.told(&conversation), 1);
-        signal(again.0, libc::SIGTERM);
+        lab.signal(again.0, libc::SIGTERM);
         wait(60, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != again.0 && c.2 == "idle"));
         std::thread::sleep(Duration::from_secs(8));
         assert_eq!(lab.told(&conversation), 1, "{}", lab.screen(&id));
         assert!(lab.came_back(&id).ends_with("; resumed, cut off again in the same turn"), "{}", lab.came_back(&id));
         lab.turn(&id, "another");
         let (_, pid) = lab.long_turn(&id, "SLEEP 90");
-        signal(pid, libc::SIGTERM);
+        lab.signal(pid, libc::SIGTERM);
         let told = within(60, || (lab.told(&conversation) == 2).then_some(()));
         let log = || std::fs::read_to_string(lab.dir.join("dinod.log")).unwrap_or_default();
         assert!(told.is_some(), "told of that one: {}\n{}\n{}", lab.session(&id), lab.screen(&id), log());
@@ -1823,7 +1826,7 @@ fn only_a_turn_that_was_cut_off_is_gone_on_with() {
     lab.send(&asked, "ASK");
     wait(20, "it asking", || lab.claudes().iter().any(|c| c.0 == pid && c.2 == "waiting").then_some(()));
     std::thread::sleep(Duration::from_secs(4));
-    signal(pid, libc::SIGTERM);
+    lab.signal(pid, libc::SIGTERM);
     wait(60, "it back", || lab.claudes().into_iter().find(|c| c.1 == asking && c.0 != pid && c.2 == "idle"));
     // Quit in the middle of a turn, one of dino's and one in a shell, then resumed.
     let quit = [lab.new_session("claude", &[]), lab.shell_with("claude")];
@@ -1862,7 +1865,7 @@ fn an_agent_is_told_to_go_on_once_whatever_dinod_does_meanwhile() {
         let id = lab.new_session("claude", &[]);
         lab.turn(&id, "one");
         let (conversation, pid) = lab.long_turn(&id, "SLEEP 90");
-        signal(pid, libc::SIGKILL);
+        lab.signal(pid, libc::SIGKILL);
         let noted = || std::fs::read_to_string(lab.dir.join("dino/queued.json")).is_ok_and(|q| q.contains("From dino: this agent was killed"));
         let until = Instant::now() + Duration::from_secs(20);
         while !at_once && !noted() {
@@ -1890,7 +1893,7 @@ fn a_claude_killed_while_its_model_answers_goes_on() {
     for (id, sig) in [(lab.new_session("claude", &[]), libc::SIGTERM), (lab.new_session("claude", &[]), libc::SIGKILL), (lab.shell_with("claude"), libc::SIGTERM)] {
         lab.turn(&id, "one");
         let (conversation, pid) = lab.long_turn(&id, "THINK 60");
-        signal(pid, sig);
+        lab.signal(pid, sig);
         wait(60, "it told", || (lab.told(&conversation) == 1).then_some(()));
         wait(60, "it going on", || lab.pong(&id).filter(|(_, w)| w.starts_with("From dino: this agent was killed")));
         assert!(lab.came_back(&id).ends_with("; resumed and told to go on"), "{}", lab.came_back(&id));
@@ -1900,7 +1903,7 @@ fn a_claude_killed_while_its_model_answers_goes_on() {
     let (conversation, pid) = lab.long_turn(&id, "THINK 60");
     lab.keys(&id, &["\u{1b}"]);
     wait(20, "it stopped", || lab.claudes().iter().any(|c| c.0 == pid && c.2 == "idle").then_some(()));
-    signal(pid, libc::SIGTERM);
+    lab.signal(pid, libc::SIGTERM);
     wait(60, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
     std::thread::sleep(Duration::from_secs(8));
     assert_eq!(lab.told(&conversation), 0);
@@ -1916,7 +1919,7 @@ fn a_typed_agent_killed_outright_comes_back_like_any_other() {
         lab.turn(&id, "one");
         let (conversation, pid) = lab.idle_on(&id);
         std::thread::sleep(Duration::from_secs(3));
-        signal(pid, sig);
+        lab.signal(pid, sig);
         std::thread::sleep(Duration::from_millis(300));
         lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"}));
         lab.dino(&["restart"]);
@@ -1924,7 +1927,7 @@ fn a_typed_agent_killed_outright_comes_back_like_any_other() {
         assert!(answered.is_some(), "signal {sig}, under the next dinod: {}\n{}", lab.session(&id), lab.screen(&id));
         let (_, pid) = lab.idle_on(&id);
         std::thread::sleep(Duration::from_secs(3));
-        signal(pid, sig);
+        lab.signal(pid, sig);
         let back = wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle")).0;
         lab.send(&id, "/exit");
         wait(20, "a plain shell", || (!lab.claudes().iter().any(|c| c.0 == back) && lab.session(&id)["inside"].is_null()).then_some(()));
@@ -1949,7 +1952,7 @@ fn a_suspended_agent_isnt_started_a_second_time() {
         let (conversation, pid) = lab.idle_on(&id);
         std::thread::sleep(Duration::from_secs(3));
         match how {
-            Some(sig) => signal(pid, sig),
+            Some(sig) => lab.signal(pid, sig),
             None => lab.keys(&id, &["\u{1a}"]),
         }
         wait(20, "a plain shell", || lab.session(&id)["inside"].is_null().then_some(()));
@@ -1978,9 +1981,9 @@ fn text_an_agent_didnt_read_is_no_draft() {
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
     let (_, pid) = lab.idle_on(&id);
-    signal(pid, libc::SIGSTOP);
+    lab.signal(pid, libc::SIGSTOP);
     let r = lab.ask(json!({"type": "send_input", "id": id, "text": "from the app", "submit": true}));
-    signal(pid, libc::SIGCONT);
+    lab.signal(pid, libc::SIGCONT);
     assert!(r["message"].as_str().unwrap_or_default().contains("nothing was sent"), "{r}");
     assert_ne!(lab.session(&id)["unsent"], true, "{}", lab.screen(&id));
     lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"}));
@@ -2025,7 +2028,7 @@ fn a_message_to_an_agent_that_doesnt_come_back_is_dropped_and_said() {
     std::thread::sleep(Duration::from_secs(3));
     let claude = lab.dir.join("bin/claude");
     std::fs::rename(&claude, lab.dir.join("bin/away")).unwrap();
-    signal(pid, libc::SIGKILL);
+    lab.signal(pid, libc::SIGKILL);
     std::thread::sleep(Duration::from_millis(300));
     lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"}));
     assert_eq!(lab.queued(&id), 1, "it waits for one on its way back");
@@ -2074,7 +2077,7 @@ fn a_message_is_given_once_and_told_of_if_it_may_not_have_arrived() {
                     std::thread::scope(|s| {
                         s.spawn(|| lab.ask(json!({"type": "user_message", "id": id, "text": text, "from": "lab"})));
                         std::thread::sleep(Duration::from_millis(ms));
-                        signal(pid, libc::SIGKILL);
+                        lab.signal(pid, libc::SIGKILL);
                     });
                     wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
                     std::thread::sleep(Duration::from_secs(12));
@@ -2150,7 +2153,7 @@ fn an_agent_that_keeps_dying_is_left_and_its_row_says_so() {
         for n in 1..=4 {
             let (conversation, pid) = lab.idle_on(&id);
             std::thread::sleep(Duration::from_secs(4));
-            signal(pid, libc::SIGKILL);
+            lab.signal(pid, libc::SIGKILL);
             if n < 4 {
                 wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
                 continue;
@@ -2195,7 +2198,7 @@ fn a_run_on_a_conversation_dino_has_open_goes_to_its_session() {
         said(&c, "mid-turn", "mid-turn");
         // On its way back, as soon as it's killed and a little later.
         std::thread::sleep(Duration::from_secs(4));
-        signal(pid, libc::SIGKILL);
+        lab.signal(pid, libc::SIGKILL);
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(run(&c, "coming back")["id"], id);
         said(&c, "coming back", "coming back");
@@ -2242,11 +2245,11 @@ fn an_agent_at_rest_isnt_told_to_go_on_for_an_earlier_cut() {
     for id in [lab.shell_with("claude"), lab.new_session("claude", &[])] {
         lab.turn(&id, "one");
         let (conversation, pid) = lab.long_turn(&id, "THINK 60");
-        signal(pid, libc::SIGKILL);
+        lab.signal(pid, libc::SIGKILL);
         wait(40, "it told", || (lab.told(&conversation) == 1).then_some(()));
         let again = wait(20, "it at rest", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
         std::thread::sleep(Duration::from_millis(1500));
-        signal(again.0, libc::SIGKILL);
+        lab.signal(again.0, libc::SIGKILL);
         wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && ![pid, again.0].contains(&c.0) && c.2 == "idle"));
         std::thread::sleep(Duration::from_secs(6));
         assert_eq!(lab.told(&conversation), 1, "{}", lab.screen(&id));
@@ -2264,7 +2267,7 @@ fn an_agent_never_comes_back_without_the_users_own_settings() {
     lab.turn(&id, "one");
     let (conversation, pid) = lab.idle_on(&id);
     std::thread::sleep(Duration::from_secs(6));
-    signal(pid, libc::SIGKILL);
+    lab.signal(pid, libc::SIGKILL);
     let back = wait(40, "it back", || lab.claudes().into_iter().find(|c| c.1 == conversation && c.0 != pid && c.2 == "idle"));
     let out = Command::new("/bin/ps").args(["-ww", "-o", "command=", "-p", &back.0.to_string()]).output().unwrap();
     let line = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -2273,7 +2276,7 @@ fn an_agent_never_comes_back_without_the_users_own_settings() {
     lab.turn(&id, "one");
     let (conversation, pid) = lab.idle_on(&id);
     std::thread::sleep(Duration::from_secs(6));
-    signal(pid, libc::SIGKILL);
+    lab.signal(pid, libc::SIGKILL);
     wait(20, "why it isn't back", || lab.came_back(&id).contains("its settings were on its command line").then_some(()));
     std::thread::sleep(Duration::from_secs(5));
     assert!(lab.on(&conversation).is_empty(), "{}", lab.screen(&id));
@@ -2287,20 +2290,30 @@ fn a_message_whose_agent_dies_before_its_return_isnt_lost() {
     let Some(lab) = Lab::if_installed("before-return") else { return };
     let id = lab.shell_with("claude");
     lab.turn(&id, "one");
-    let (conversation, pid) = lab.idle_on(&id);
-    std::thread::sleep(Duration::from_secs(4));
     let dinod = lab.dinod.as_ref().unwrap().id();
-    std::thread::scope(|s| {
-        s.spawn(|| lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"})));
-        std::thread::sleep(Duration::from_millis(60));
-        signal(dinod, libc::SIGSTOP);
-        signal(pid, libc::SIGKILL);
-        std::thread::sleep(Duration::from_millis(1500));
-        signal(dinod, libc::SIGCONT);
-    });
-    let answered = within(40, || lab.pong(&id).filter(|(_, w)| w.starts_with("from the phone")));
-    assert!(answered.is_some(), "{}\n{}", lab.session(&id), lab.screen(&id));
-    assert_eq!(lab.on(&conversation).len(), 1);
+    // Its Return follows 150 ms after its text: on a busy machine it may have gone in before the kill,
+    // and the message is said to have maybe not arrived. Then again.
+    for n in 0..3 {
+        let (conversation, pid) = lab.idle_on(&id);
+        std::thread::sleep(Duration::from_secs(4));
+        let text = format!("from the phone {n}");
+        std::thread::scope(|s| {
+            s.spawn(|| lab.ask(json!({"type": "user_message", "id": id, "text": text, "from": "lab"})));
+            std::thread::sleep(Duration::from_millis(60));
+            lab.signal(dinod, libc::SIGSTOP);
+            lab.signal(pid, libc::SIGKILL);
+            std::thread::sleep(Duration::from_millis(1500));
+            lab.signal(dinod, libc::SIGCONT);
+        });
+        let told = || lab.mcp("", &[("read_session", json!({"session": id}))]).remove(0).split("This may not have").skip(1).any(|t| t.contains(&text));
+        let answered = within(40, || if lab.pong(&id).is_some_and(|(_, w)| w.starts_with(&text)) { Some(true) } else { told().then_some(false) });
+        match answered {
+            Some(true) => return assert_eq!(lab.on(&conversation).len(), 1),
+            Some(false) => continue,
+            None => panic!("neither given nor told of: {}\n{}", lab.session(&id), lab.screen(&id)),
+        }
+    }
+    panic!("its Return had gone in each time: nothing was seen of an agent killed before it");
 }
 
 /// A message an agent that hangs didn't read is given once it reads again, whatever dinod did
@@ -2312,7 +2325,7 @@ fn a_message_a_hung_agent_didnt_read_outlives_a_hand_over() {
     lab.turn(&id, "one");
     let (conversation, pid) = lab.idle_on(&id);
     std::thread::sleep(Duration::from_secs(4));
-    signal(pid, libc::SIGSTOP);
+    lab.signal(pid, libc::SIGSTOP);
     let r = lab.ask(json!({"type": "user_message", "id": id, "text": "from the phone", "from": "lab"}));
     assert!(r["type"] == "queued" && r["why"].as_str().unwrap_or_default().contains("isn't reading"), "{r}");
     // Tried again from the queue 30 s later, which takes 5 s to fail.
@@ -2320,7 +2333,7 @@ fn a_message_a_hung_agent_didnt_read_outlives_a_hand_over() {
     lab.dino(&["restart"]);
     std::thread::sleep(Duration::from_secs(2));
     let waits = lab.queued(&id);
-    signal(pid, libc::SIGCONT);
+    lab.signal(pid, libc::SIGCONT);
     let given = || lab.prompts(&conversation).iter().filter(|p| *p == "from the phone").count();
     assert!(within(60, || (given() > 0).then_some(())).is_some(), "not given ({waits} waited): {}\n{}", lab.session(&id), lab.screen(&id));
     std::thread::sleep(Duration::from_secs(3));
@@ -2447,7 +2460,7 @@ fn an_old_long_conversation_comes_back_in_full() {
                 "restarted" => lab.start(),
                 "resumed" => assert_eq!(lab.ask(json!({"type": "resume", "id": id}))["type"], "ok"),
                 _ => {
-                    signal(pid, libc::SIGKILL);
+                    lab.signal(pid, libc::SIGKILL);
                     wait(10, "it gone", || (!lab.claudes().iter().any(|c| c.0 == pid)).then_some(()));
                 }
             }
@@ -2553,10 +2566,11 @@ fn the_lab_stops_nothing_that_isnt_its_own() {
         let file = json!({"pid": o.id(), "sessionId": "gone", "status": "idle", "kind": "interactive"});
         std::fs::write(lab.dir.join(format!("home/.claude/sessions/{}.json", o.id())), file.to_string()).unwrap();
     }
-    assert!(ours(own) && lab.claudes().iter().all(|c| c.0 == own), "{:?}", lab.claudes());
+    assert!(lab.ours(own) && lab.claudes().iter().all(|c| c.0 == own), "{:?}", lab.claudes());
+    let dir = lab.dir.clone();
     drop(lab);
     assert!(others.iter_mut().all(|o| o.try_wait().unwrap().is_none()), "they run on");
-    wait(10, "its own stopped", || (!ours(own)).then_some(()));
+    wait(10, "its own stopped", || (!in_lab(&dir, own)).then_some(()));
     for o in &mut others {
         o.kill().unwrap();
         o.wait().unwrap();
@@ -2574,7 +2588,17 @@ fn what_claude_suggests_in_its_input_is_no_draft() {
             lab.turn(&id, text);
         }
         let (c, _) = lab.idle_on(&id);
-        let grey = || wait(30, "its suggestion", || lab.screen(&id).lines().any(|l| l.starts_with('❯') && l.contains("run the tests again")).then_some(()));
+        // Claude doesn't suggest something after every turn: then another is asked for.
+        let suggested = || within(20, || lab.screen(&id).lines().any(|l| l.starts_with('❯') && l.contains("run the tests again")).then_some(())).is_some();
+        let grey = || {
+            for _ in 0..3 {
+                if suggested() {
+                    return;
+                }
+                lab.turn(&id, "more");
+            }
+            panic!("never a suggestion:\n{}", lab.screen(&id));
+        };
         for (n, keys) in [&["no", "\u{7f}", "\u{7f}"][..], &["word", "\u{15}"], &["\u{1b}[A", "\u{1b}[B"]].iter().enumerate() {
             grey();
             lab.keys(&id, keys);
@@ -2755,9 +2779,9 @@ fn a_slow_claude_is_given_a_message_once() {
                 assert!(since.elapsed().as_secs() < 10, "the words");
                 std::thread::sleep(Duration::from_millis(2));
             }
-            signal(pid, libc::SIGSTOP);
+            lab.signal(pid, libc::SIGSTOP);
             std::thread::sleep(Duration::from_secs(stopped));
-            signal(pid, libc::SIGCONT);
+            lab.signal(pid, libc::SIGCONT);
             r.join().unwrap()
         });
         let told = r["message"].as_str().unwrap_or_default().to_string();
