@@ -1896,7 +1896,9 @@ fn a_claude_killed_while_its_model_answers_goes_on() {
         lab.signal(pid, sig);
         wait(60, "it told", || (lab.told(&conversation) == 1).then_some(()));
         wait(60, "it going on", || lab.pong(&id).filter(|(_, w)| w.starts_with("From dino: this agent was killed")));
-        assert!(lab.came_back(&id).ends_with("; resumed and told to go on"), "{}", lab.came_back(&id));
+        // (Its row says so once dinod has seen the turn begin.)
+        let said = within(20, || lab.came_back(&id).ends_with("; resumed and told to go on").then_some(()));
+        assert!(said.is_some(), "{}", lab.came_back(&id));
     }
     let id = lab.new_session("claude", &[]);
     lab.turn(&id, "one");
@@ -2293,14 +2295,17 @@ fn a_message_whose_agent_dies_before_its_return_isnt_lost() {
     let dinod = lab.dinod.as_ref().unwrap().id();
     // Its Return follows 150 ms after its text: on a busy machine it may have gone in before the kill,
     // and the message is said to have maybe not arrived. Then again.
+    let mut after = vec![];
     for n in 0..3 {
         let (conversation, pid) = lab.idle_on(&id);
         std::thread::sleep(Duration::from_secs(4));
         let text = format!("from the phone {n}");
         std::thread::scope(|s| {
+            let sent = Instant::now();
             s.spawn(|| lab.ask(json!({"type": "user_message", "id": id, "text": text, "from": "lab"})));
             std::thread::sleep(Duration::from_millis(60));
             lab.signal(dinod, libc::SIGSTOP);
+            after.push(sent.elapsed());
             lab.signal(pid, libc::SIGKILL);
             std::thread::sleep(Duration::from_millis(1500));
             lab.signal(dinod, libc::SIGCONT);
@@ -2313,7 +2318,7 @@ fn a_message_whose_agent_dies_before_its_return_isnt_lost() {
             None => panic!("neither given nor told of: {}\n{}", lab.session(&id), lab.screen(&id)),
         }
     }
-    panic!("its Return had gone in each time: nothing was seen of an agent killed before it");
+    panic!("its Return had gone in each time, dinod held up {after:?} after it was sent: nothing was seen of an agent killed before it");
 }
 
 /// A message an agent that hangs didn't read is given once it reads again, whatever dinod did
